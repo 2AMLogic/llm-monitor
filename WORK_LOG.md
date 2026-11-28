@@ -9,6 +9,12 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 - [2025-12](work_log/WORK_LOG_2025-12.md)
 
+### 2026-11-28
+
+- **Issue #388** (closed): WORK_PLAN.md plan-body region and render_plan_body() disagree, so each rewrites the other
+- **Issue #385** (closed): Prune two retired Loom surfaces the resync cannot reach: clean-labels.sh and loom-reference.md
+- **PR #386**: chore: drop orphaned Loom surfaces clean-labels.sh and loom-reference.md
+
 ### 2026-11-26
 
 - **PR #381**: chore: gitignore loom-daemon's account-ranking cache
