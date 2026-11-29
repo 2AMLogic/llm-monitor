@@ -9,6 +9,11 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 - [2025-12](work_log/WORK_LOG_2025-12.md)
 
+### 2026-11-29
+
+- **PR #366**: refactor!: remove the Claude Monitor compatibility shims
+- **Issue #210** (closed): Remove Claude Monitor → LLM Monitor compatibility shims (~/.claude-monitor symlink, claude-monitor alias)
+
 ### 2026-11-28
 
 - **Issue #388** (closed): WORK_PLAN.md plan-body region and render_plan_body() disagree, so each rewrites the other
