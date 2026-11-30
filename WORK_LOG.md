@@ -9,6 +9,47 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 - [2025-12](work_log/WORK_LOG_2025-12.md)
 
+### 2026-11-29
+
+- **PR #366**: refactor!: remove the Claude Monitor compatibility shims
+- **Issue #210** (closed): Remove Claude Monitor → LLM Monitor compatibility shims (~/.claude-monitor symlink, claude-monitor alias)
+
+### 2026-11-28
+
+- **Issue #388** (closed): WORK_PLAN.md plan-body region and render_plan_body() disagree, so each rewrites the other
+- **Issue #385** (closed): Prune two retired Loom surfaces the resync cannot reach: clean-labels.sh and loom-reference.md
+- **PR #386**: chore: drop orphaned Loom surfaces clean-labels.sh and loom-reference.md
+
+### 2026-11-26
+
+- **PR #381**: chore: gitignore loom-daemon's account-ranking cache
+- **Issue #380** (closed): check-main-clean.sh exits 3 on a clean main because loom-daemon writes .loom/account-ranking.codex there
+- **Issue #377** (closed): Describe Codex profile discovery in CLAUDE.md without naming the scan helper
+- **PR #378**: docs: drop CodexProfiles.scan() reference from CLAUDE.md
+- **Issue #375** (closed): CI flake in build-linux when the Ubuntu security index changes during SQLite setup
+- **PR #373**: fix: honor archived provider rejections in the popover pool tally
+- **Issue #372** (closed): Honor stored provider rejections in the popover pool tally
+- **PR #370**: fix: classify stored windows at their cap as spent in the export status path
+- **Issue #367** (closed): accounts list counts Codex seats at 100% weekly as usable while the popover counts them exhausted
+
+### 2026-11-23
+
+- **PR #360**: Dependabot: render dependabot.yml from the org policy
+- **PR #355**: chore: repo hygiene fixes and identifier scrub
+
+### 2026-11-22
+
+- **Issue #350** (closed): Record the #346 child-PATH invariant (CLAUDE.md + CHANGELOG), and dedup the tilde-expansion block
+- **PR #351**: refactor: share home expansion for Codex and Loom search paths
+- **PR #346**: Give the Loom live Codex check a PATH that reaches the container runtime
+
+### 2026-11-21
+
+- **PR #345**: fix: build Linux container binaries as the invoking user
+- **Issue #343** (closed): Linux container build writes root-owned .build into user checkouts (fleet clean residue)
+- **Issue #231** (closed): Live-verify LoomAccountsCheck against a populated 'accounts check --live' report
+- **Issue #341** (closed): ci: settle whether CodeQL swift/cleartext-storage-database is in scope for the by-design cleartext usage.db
+
 ### 2026-11-19
 
 - **Issue #333** (closed): Popover: compareRows re-derives effectiveSortBy/visibleProviders and rateLimit per comparison (residual of #330/#331)
@@ -153,18 +194,3 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 - **PR #223**: fix(chart): time-to-limit projection ignores the window's reset instant
 - **Issue #219** (closed): feat(monitoring): evaluate Stage-11-Agentics/glideslope as reference implementation for LLM monitoring
 - **PR #222**: docs: evaluate glideslope as a reference implementation (#219)
-
-### 2026-09-26
-
-- **PR #218**: feat: read rolled Claude tokens from ~/.claude-oauth and the Loom pool
-- **PR #216**: fix: persist Codex snapshot diagnostics; export ranking.json on launch
-- **PR #217**: fix(security): ignore sibling copies of the Loom token pool
-
-### 2026-09-25
-
-- **PR #207**: chore(deps): bump the github-actions group across 1 directory with 2 updates
-- **PR #214**: feat: read-only visibility into Loom's Codex profiles
-- **PR #211**: refactor!: rename Claude Monitor to LLM Monitor (2.0)
-- **PR #209**: feat: z.ai (GLM Coding Plan) accounts as a third provider
-- **Issue #212** (closed): Flaky selftest: CodexAppServer argfail-stub race under host load
-- **PR #213**: fix: surface codex's stderr when it exits before the handshake (#212)

@@ -29,8 +29,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "resets: unknown" in `accounts list`, never 0; the popover row shows only the
   actionable badges, not the unknown case.
 
+### Changed
+
+- **Popover sorting is 10-45× faster and deterministic for equal reset times**
+  (#330, #331, #333).
+
+### Removed
+
+- **The Claude Monitor → LLM Monitor compatibility shims** (#210). The 2.0
+  rename's transitional links are retired. On launch, `AppPaths` removes the
+  old relative link `~/.claude-monitor -> .llm-monitor`, preserves custom
+  symlinks, and ignores `CLAUDE_MONITOR_*` environment fallbacks.
+  `accounts push` and `accounts pull` call `llm-monitor` on peers. The
+  installer retires its legacy binary and data-directory links, and releases
+  attach only the `llm-monitor-linux-x64` asset. The one-time *move* of a real pre-2.0
+  `~/.claude-monitor` directory to `~/.llm-monitor` is kept, so a straggler
+  1.x host still upgrades cleanly. Older 2.x clients initiating account sync
+  with an upgraded peer need `--remote-bin llm-monitor`.
+
 ### Fixed
 
+- **Linux container builds no longer leave a root-owned `.build/`** (#343).
+  `install-linux.sh --from-source` and the README recipe build as the invoking
+  user from `scripts/Dockerfile.swift-linux`.
+- **Live Codex quota in the Mac menu bar** (#346). After login or reboot, the
+  app could fall back to older readings because its search path omitted Docker
+  Desktop. The live check now includes Docker Desktop’s command-line directories.
 - **Codex usage archives no longer truncate differently on every poll** (#301,
   #312). Over the 200-field cap, the archived field set depended on dictionary
   order; keys are now walked in sorted order.
@@ -147,8 +171,8 @@ token pool out of git.
 - **Sibling copies of the Loom token pool could be committed** (#217).
   `.loom/tokens.*/` and `.loom/tokens-*/` are now ignored in this public repo;
   a sibling copy is how the pool leaked into `rjwalters/loom`.
-- **A Claude account stored under the wrong org id** (agent-18: `7fe8a5ad`,
-  while its token reports `1fdc58c0`) is re-keyed with all its history, and a
+- **A Claude account stored under the wrong org id** (its token
+  reports a different one) is re-keyed with all its history, and a
   ping whose org doesn't match its row is now flagged as drift instead of
   being silently recorded there.
 - **`--db` runs read and rewrote the live `accounts.env`.** The account lists now

@@ -3,8 +3,7 @@
 Monitor your LLM subscription usage (**Claude**, **OpenAI Codex**, and **z.ai
 GLM Coding Plan** accounts, one or many) from a macOS menu-bar widget, or
 headless on Linux. It surfaces quota, reset times, and usage trends without
-leaving your menu bar. Formerly **Claude Monitor**; see
-[Upgrading to 2.0](#upgrading-to-20-claude-monitor--llm-monitor).
+leaving your menu bar. Formerly **Claude Monitor**.
 
 ![Menu bar popover with the summary table](docs/window.png)
 ![Per-account usage history chart](docs/plot_window.png)
@@ -64,8 +63,8 @@ OAuth tokens you provide, and renders the data locally on your Mac.
   point actually costs — in tokens, cost-equivalent tokens, and dollars —
   exportable as JSON or CSV for an external consumer to watch for step changes,
   plotted as its own chart mode on the per-account history window, and backed
-  by a built-in step-change alert (pool-wide tokens/point) that shows a small
-  badge on the menu-bar icon and is logged in headless mode. See
+  by a built-in step-change alert (pool-wide tokens/point) that shows a one-line
+  notice in the popover footer and is logged in headless mode. See
   [Quota Calibration](#quota-calibration-calibrate).
 - **All data stored locally** in SQLite at `~/.llm-monitor/usage.db`.
 
@@ -715,9 +714,11 @@ swift build
 .build/debug/LLMMonitor &
 ```
 
-CI (`.github/workflows/build.yml`) runs on pushes to `main` and on pull requests:
-two jobs build the package — macOS and a `swift:6.1` Linux container — and each
-runs `LLMMonitor selftest`, with the Linux job also smoke-running `--once`.
+CI (`.github/workflows/build.yml`) runs on pushes to `main`, pull requests,
+and merge-queue groups: two jobs build the package — macOS and a `swift:6.1`
+Linux container — and each runs `LLMMonitor selftest`, with the Linux job also
+smoke-running `--once`. A release-only job attaches the static Linux binary to
+a published GitHub Release.
 
 **Manually re-triggering CI.** The `push`/`pull_request` webhook deliveries
 that normally queue a run can silently stop firing for a stretch of time —
@@ -759,14 +760,15 @@ binary. See `CLAUDE.md` for the exact sequence.
 `permissions` block. Per-user permission preferences belong in
 `.claude/settings.local.json`, which stays git-ignored.
 
-- `SessionStart` (`startup` and `resume`) runs
-  `.claude/skills/repo/hooks/session-start-handoff.sh`.
-- `PreToolUse` on `Bash` runs `.loom/hooks/guard-destructive.sh` (Loom's guard).
+It registers the repo-skills session-start handoff hook
+(`.claude/skills/repo/hooks/session-start-handoff.sh`) plus Loom's hook set
+under `.loom/hooks/` (`SessionStart`, `PreToolUse`, `PostToolUse`,
+`UserPromptSubmit`, `Stop`). Read `.claude/settings.json` for the current list.
 
 Things to know before trusting the workspace:
 
 - **Hooks execute tracked code.** Once you trust the project, Claude Code runs
-  those two scripts from this checkout on your machine. Read them first.
+  those scripts from this checkout on your machine. Read them first.
 - **Handoff context.** On startup/resume the session-start hook may place the
   local handoff note into the agent's context.
 - **The Bash guard is not a sandbox.** It is a pattern-based check that fails
@@ -814,11 +816,24 @@ systemd user unit, seed accounts — in one idempotent, re-runnable command:
 ```
 
 Re-running the script upgrades an already-installed daemon in place and
-restarts the unit when a newer binary is available, and reports a no-op when
-the version is unchanged. It refuses to install a dynamically-linked binary
-(printing the `ldd` evidence) before touching the filesystem — the failure
-mode that leaves a host with a unit that can't start. Run
+restarts the unit when the binary changes, even if it has the same version.
+An identical binary skips reinstallation. The installer checks for unresolved
+dynamic dependencies with `ldd` before replacing the executable. Run
 `./scripts/install-linux.sh --help` for the full flag list.
+
+**Account sync during a rolling upgrade.** Before upgrading a remote host,
+update any scripts on older 2.x peers that initiate sync. Those clients call
+`claude-monitor` over SSH by default, and the upgrade removes that alias.
+Pass `--remote-bin llm-monitor` on the initiating host for both directions.
+
+```bash
+llm-monitor accounts push worker-1 --remote-bin llm-monitor --dry-run
+llm-monitor accounts pull worker-1 --remote-bin llm-monitor --dry-run
+```
+
+Remove `--dry-run` to sync after the check succeeds. If the SSH session
+cannot find `llm-monitor` on its PATH, pass the absolute path on the remote
+host. Once the initiating client is upgraded, it defaults to `llm-monitor`.
 
 The rest of this section explains what the script automates, for manual
 installs, upgrades, or troubleshooting.
@@ -851,17 +866,33 @@ self-contained apart from `libsqlite3-0` (see below).
 
 #### No toolchain on the host? Build in a container
 
-Build the deployable binary inside the `swift:6.1` image and copy the result
-out — no Swift install on either the build host or the target (verified
-2026-09-16, ~47 s):
+Build the deployable binary inside a `swift:6.1`-based image and copy the
+result out — no Swift install on either the build host or the target
+(verified 2026-09-16, ~47 s). `scripts/Dockerfile.swift-linux` is that image:
+`swift:6.1` plus the SQLite dev headers, the same image
+`install-linux.sh --from-source` builds. Installing the headers at
+*image-build* time is what lets the build itself run as your own user:
 
 ```bash
-docker run --rm -v "$PWD/menubar-app/LLMMonitor:/src" -w /src swift:6.1 bash -c \
-  'apt-get update -qq && apt-get install -y -qq libsqlite3-dev && swift build -c release --static-swift-stdlib'
+docker build -t llm-monitor-swift-linux:6.1 -f scripts/Dockerfile.swift-linux scripts
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -v "$PWD/menubar-app/LLMMonitor:/src" -w /src llm-monitor-swift-linux:6.1 \
+  swift build -c release --static-swift-stdlib
 sudo cp menubar-app/LLMMonitor/.build/release/LLMMonitor /usr/local/bin/llm-monitor
 ```
 
 Run it from the repository root (the bind mount is relative to `$PWD`).
+
+`--user "$(id -u):$(id -g)"` is not optional polish: without it the container
+runs as the image's default **root** user, and a bind-mounted checkout ends up
+with a root-owned `.build/` that cannot be deleted without sudo. `-e HOME=/tmp`
+gives the passwd-less uid a writable directory for the SwiftPM cache.
+
+**Build in a disposable checkout.** Never point the bind mount at a live Loom
+worktree (`.loom/worktrees/…`): fleet tooling sweeps those trees as the owning
+user, and stray build output there trips its scheduled cleanup into manual
+mode. Clone or copy the repo somewhere outside `.loom/worktrees/` and build
+from there; delete the whole checkout when done.
 
 #### Runtime requirement
 
@@ -934,16 +965,16 @@ macOS and Linux:
 
 ```bash
 # From the host that has the account: fan it out to the whole fleet.
-llm-monitor accounts push robb-pro loom-worker-1 loom-worker-2
+llm-monitor accounts push mac-mini worker-1 worker-2
 
 # Check reachability first, without sending anything:
-llm-monitor accounts push robb-pro loom-worker-1 --dry-run
+llm-monitor accounts push mac-mini worker-1 --dry-run
 
 # On a Loom host, chain the step that always follows an import:
-llm-monitor accounts push loom-worker-1 --then-loom
+llm-monitor accounts push worker-1 --then-loom
 
 # Bootstrapping a fresh host instead? Pull from a peer that already has them.
-llm-monitor accounts pull robb-studio
+llm-monitor accounts pull mac-studio
 ```
 
 - **Nothing is written to disk on either side.** `push` serializes the bundle
@@ -1048,7 +1079,7 @@ atomically, so a reader never sees a partial document.
   "accounts": [
     {
       "email":       "you@example.com",   // the join key
-      "provider":    "anthropic",         // "anthropic" | "openai"
+      "provider":    "anthropic",         // "anthropic" | "openai" | "zai"
       "plan":        "max_20x",
       "status":      "available",         // available | rate_limited | exhausted | blocked
       "utilization": { "5h": 0.12, "7d": 0.44 },   // 0.0–1.0
@@ -1080,7 +1111,7 @@ atomically, so a reader never sees a partial document.
 **Schema change for consumers (added with OpenAI support):**
 
 - **`provider` is new and additive.** It is emitted for *every* account and is
-  `"anthropic"` or `"openai"`; accounts that predate multi-provider support
+  `"anthropic"`, `"openai"`, or `"zai"`; accounts that predate multi-provider support
   report `"anthropic"`. `schema` stays **1** on purpose — the version number
   tracks breaking changes, and adding an optional key breaks nobody. A consumer
   that ignores `provider` behaves exactly as it did before. Treat an unrecognized
@@ -1118,6 +1149,11 @@ atomically, so a reader never sees a partial document.
   and OpenAI accounts can share an address, distinguished by `provider`.
 - No credential material ever appears in this file, and neither does a
   `CODEX_HOME` path.
+- **`reset_advice` is new and additive (#303).**
+  `{ "state": "use_now" | "expiring" | "expires_soon", "reason": "…", "expires_at": "…Z" }`,
+  present only when there is something to advise; `expires_at` only when the
+  reading reports the reset's own expiry. It is read-only advice: the app never
+  spends a reset. `schema` stays **1**.
 
 ## Transcript Token Ingest (`tokens sync`)
 
@@ -1191,7 +1227,7 @@ stripped, and hidden or malformed files are skipped. The pool's `index.json`
 
 | Variable | Effect |
 |---|---|
-| `LLM_MONITOR_CLAUDE_TOKEN_DIRS` | Colon-separated list that **replaces the whole default list**. `CLAUDE_MONITOR_CLAUDE_TOKEN_DIRS` is accepted as a fallback. |
+| `LLM_MONITOR_CLAUDE_TOKEN_DIRS` | Colon-separated list that **replaces the whole default list**. |
 | `LOOM_SHARED_TOKENS_DIR` | Replaces **only the pool entry** (`~/.claude-oauth` stays). Set it to an empty value to disable the pool entry. Ignored when `LLM_MONITOR_CLAUDE_TOKEN_DIRS` is set. |
 
 ```bash
@@ -1355,7 +1391,7 @@ sqlite3 ~/.llm-monitor/usage.db \
 
 ### Chart mode and the step-change alert
 
-The per-account history window (opened by clicking an account row) gains a
+The per-account history window (opened from the chart icon on an account's row) gains a
 **Tokens/Point** chart mode alongside % of Quota and Tokens — one point per UTC
 day, plotting that account's `raw_tokens_per_point`. Like the Tokens mode, it
 only appears in the mode picker once the account actually has calibration data
@@ -1377,12 +1413,9 @@ tokens/point that partially reverted ten days later):
   ratio stays depressed, and can only fire again after the ratio actually
   recovers back above the threshold and later drops a second time.
 
-On macOS this shows as a small distinct dot next to the menu-bar percentage —
-deliberately a different visual channel from the existing severity coloring
-(red/orange/black-or-white), not a fourth shade competing with it — and is
-suppressed under the same staleness rule that already blanks the percentage
-for a stale or drifted account. In headless mode there is no menu bar to draw
-into, so the alert is logged instead (`debug.log`, and stdout when run with
+On macOS this shows as a one-line notice in the popover footer (the ratio is
+the recent-window average ending on the alert day; visible for 7 days). In
+headless mode there is no popover, so the alert is logged instead (`debug.log`, and stdout when run with
 `--once`/foreground). The alert is re-evaluated on the same 1-hour cadence as
 the calibration recompute above.
 
@@ -1546,41 +1579,6 @@ rm -rf ~/.llm-monitor
 rm -rf /Applications/LLMMonitor.app
 ```
 
-### Upgrading to 2.0 (Claude Monitor → LLM Monitor)
-
-2.0 renames the tool. Most of the rename is automatic, and nothing that reads
-the old names breaks:
-
-| | 1.x | 2.0 | Compatibility |
-|---|---|---|---|
-| Data directory | `~/.claude-monitor/` | `~/.llm-monitor/` | Moved on first launch; `~/.claude-monitor` becomes a symlink to it (loom-daemon and `LOOM_CLAUDE_MONITOR_DIR` keep working) |
-| CLI | `claude-monitor` | `llm-monitor` | `install-linux.sh` keeps `claude-monitor` as a symlink alias; `accounts push` still calls `claude-monitor` on peers |
-| Env overrides | `CLAUDE_MONITOR_*` | `LLM_MONITOR_*` | Old names still honored (new ones win) |
-| systemd unit | `claude-monitor.service` | `llm-monitor.service` | `install-linux.sh` stops and removes the old unit |
-| macOS app | `ClaudeMonitor.app`, `com.claude-monitor.app` | `LLMMonitor.app`, `com.llm-monitor.app` | Manual (below) |
-| Linux release asset | `claude-monitor-linux-x64` | `llm-monitor-linux-x64` | Both are attached to each release |
-
-**Linux:** re-run `install-linux.sh --from-release` (or `--binary`). It handles
-the binary, the alias, the unit, and the data directory.
-
-**macOS:** the app bundle has a new name, so the old one is not replaced:
-
-```bash
-osascript -e 'quit app "Claude Monitor"'; sleep 2
-rm -rf /Applications/ClaudeMonitor.app
-cp -R build/LLMMonitor.app /Applications/LLMMonitor.app
-open /Applications/LLMMonitor.app     # moves ~/.claude-monitor on first launch
-```
-
-If you use the login LaunchAgent, unload `~/Library/LaunchAgents/com.claude-monitor.plist`,
-delete it, and recreate it under the new name ([Auto-Start on Login](#auto-start-on-login-optional)).
-If a CLI symlink points into the old bundle, re-point it at
-`/Applications/LLMMonitor.app/Contents/MacOS/LLMMonitor`.
-
-If the app finds both `~/.claude-monitor` and `~/.llm-monitor` as real
-directories, it moves and merges nothing. It uses `~/.llm-monitor` and logs the
-conflict to stderr, so merge or remove the old directory yourself.
-
 ### Upgrading from pre-1.8
 
 Versions before 1.8 shipped a Node CLI (`dist/cli.js`) that was removed in the v1.8 Swift rewrite. Its build artifacts are untracked, so they linger in old checkouts and fail confusingly if run (e.g. `node dist/cli.js` errors with `ERR_MODULE_NOT_FOUND` for `commander`). Clean them up:
@@ -1602,12 +1600,19 @@ llm-monitor/
 │       ├── HeadlessMain.swift      # Linux entry (always headless)
 │       ├── HeadlessRunner.swift    # UI-less poll loop (Linux daemon / --headless on macOS)
 │       ├── AccountSync.swift       # accounts export/import: multi-host record + credential sync
-│       ├── AccountSyncCLI.swift    # `llm-monitor accounts export|import` CLI surface
+│       ├── AccountSyncCLI.swift    # `llm-monitor accounts push|pull|export|import|list` CLI surface
+│       ├── AccountSyncRemote.swift # ssh transport for `accounts push|pull`
+│       ├── AppPaths.swift          # Data directory + LLM_MONITOR_* environment lookup
+│       ├── InstanceLock.swift      # Single-instance guard for the long-running modes
+│       ├── SubprocessIO.swift      # Shared SIGPIPE guard + pipe draining for child processes
 │       ├── CLIArgs.swift           # Shared --db/--help parsing for the subcommand CLIs
 │       ├── UsageStore.swift        # SQLite store, settings, primary-account pin
 │       ├── AccountFreshness.swift  # Single staleness rule shared by display/ranking paths
 │       ├── SQLiteDB.swift          # Minimal system-libsqlite3 wrapper (zero deps)
 │       ├── UsagePopoverView.swift  # Summary table, sortable headers, add-account dialog
+│       ├── PopoverSort.swift       # Summary-table sort pipeline (portable, self-tested)
+│       ├── ProviderPoolSummary.swift # Per-provider usable/exhausted tally + interval wording
+│       ├── ResetAdvisor.swift      # Read-only advice on when to spend a stored limit reset
 │       ├── PercentSeverity.swift   # Shared >95 / >=90 severity bands for popover, chart, menubar
 │       ├── UsageChartView.swift    # Per-account chart window
 │       ├── OAuthPoller.swift       # Per-provider polling, token add/import/refresh
@@ -1615,6 +1620,10 @@ llm-monitor/
 │       ├── OpenAIAPI.swift         # OpenAI/Codex client (wham/usage + token refresh)
 │       ├── CodexAppServer.swift    # Codex app-server JSON-RPC client (usage with no stored credential)
 │       ├── CodexCLI.swift          # `llm-monitor codex provision|add|list|import` CLI surface
+│       ├── CodexProfiles.swift     # Read-only view of Loom's pooled Codex profiles (rollout snapshots)
+│       ├── LoomAccountsCheck.swift # Live Codex limits via `loom-daemon accounts check --live`
+│       ├── ClaudeTokenFiles.swift  # Rolled Claude OAuth token files (read, not owned)
+│       ├── ClaudeCLI.swift         # `llm-monitor claude sync` CLI surface
 │       ├── ZaiAPI.swift            # z.ai GLM Coding Plan quota client + ~/.zai key-file scanner
 │       ├── ZaiCLI.swift            # `llm-monitor zai import|add|list` CLI surface
 │       ├── TranscriptImporter.swift # Incremental Claude Code transcript → token_usage/token_sessions ingest
@@ -1632,6 +1641,8 @@ llm-monitor/
 │       └── LinuxCompat.swift       # ObservableObject/@Published stand-ins for Linux
 ├── scripts/
 │   ├── build-macos-app.sh          # macOS release build script
+│   ├── install-linux.sh            # Linux headless install (release asset, source build, or binary)
+│   ├── Dockerfile.swift-linux      # Build image used by `install-linux.sh --from-source`
 │   └── llm-monitor.service      # Sample systemd user unit for Linux headless mode
 ├── docs/ROADMAP.md              # Human-maintained project direction (Now / Next / Later)
 ├── docs/spikes/                 # Investigation write-ups (e.g. the OpenAI usage-endpoint probe)
