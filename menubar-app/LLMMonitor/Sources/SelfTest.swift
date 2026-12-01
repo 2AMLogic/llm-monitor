@@ -46,6 +46,7 @@ enum SelfTest {
         ("ProviderParsing", { testProviderParsing() }),
         ("OpenAIUsageResponseMapping", { testOpenAIUsageResponseMapping() }),
         ("OpenAIResetCredits", { testOpenAIResetCredits() }),
+        ("CodexAppServerResetCredits", { testCodexAppServerResetCredits() }),
         ("OpenAIRawFieldRedaction", { testOpenAIRawFieldRedaction() }),
         ("OpenAIFlattenTruncationIsDeterministic", { testOpenAIFlattenTruncationIsDeterministic() }),
         ("OpenAITokenExpiryParsing", { testOpenAITokenExpiryParsing() }),
@@ -1218,14 +1219,14 @@ enum SelfTest {
 
         // The Codex mapping (#298): applicable > 0 is usable; absence stays nil.
         let codex = ResetAdvisor.resets(from: OpenAIUsageResponse.ResetCredits(
-            availableCount: 2, applicableAvailableCount: 1))
+            availableCount: 2, applicableAvailableCount: 1), now: now)
         expectEqual(codex.usableNow, true, "applicable_available_count 1 maps to usable now")
         expectEqual(codex.count, 2, "available_count passes through")
-        expectEqual(codex.endsAt, nil as Date?, "Codex reports no expiry — nil, never guessed")
+        expectEqual(codex.endsAt, nil as Date?, "the wham shape reports no expiry — nil, never guessed")
         let quiet = ResetAdvisor.resets(from: OpenAIUsageResponse.ResetCredits(
-            availableCount: 1, applicableAvailableCount: 0))
+            availableCount: 1, applicableAvailableCount: 0), now: now)
         expectEqual(quiet.usableNow, false, "applicable_available_count 0 maps to not usable now")
-        expect(!ResetAdvisor.resets(from: nil).isKnown,
+        expect(!ResetAdvisor.resets(from: nil, now: now).isKnown,
                "a reading without the object maps to unknown — never usable, never 0")
 
         // The record-based wiring the popover and menubar share: one stored
@@ -1251,14 +1252,14 @@ enum SelfTest {
         expect(ResetAdvisor.displayLine(
             usage: ResetAdvisor.Usage(weeklyUsedPercent: 98, weeklyResetsAt: now.addingTimeInterval(30 * 3600), sessionUsedPercent: nil),
             resets: ResetAdvisor.resets(from: OpenAIUsageResponse.ResetCredits(
-                availableCount: 1, applicableAvailableCount: 1)),
+                availableCount: 1, applicableAvailableCount: 1), now: now),
             pool: ResetAdvisor.Pool(usableFraction: 0.5),
             now: now)?.contains("spend a stored reset") == true,
             "the flagged line states the reason")
         expectEqual(ResetAdvisor.displayLine(
             usage: ResetAdvisor.Usage(weeklyUsedPercent: 10, weeklyResetsAt: nil, sessionUsedPercent: nil),
             resets: ResetAdvisor.resets(from: OpenAIUsageResponse.ResetCredits(
-                availableCount: 1, applicableAvailableCount: 0)),
+                availableCount: 1, applicableAvailableCount: 0), now: now),
             pool: ResetAdvisor.Pool(usableFraction: 1.0),
             now: now), nil, "a quiet account prints no advice line")
     }
@@ -1340,14 +1341,14 @@ enum SelfTest {
         expectEqual(
             ResetAdvisor.advise(record: record, poolTally: tally, now: now),
             ResetAdvisor.advise(usage: longhandUsage,
-                                resets: ResetAdvisor.resets(from: record.resetCredits),
+                                resets: ResetAdvisor.resets(from: record.resetCredits, now: now),
                                 pool: ResetAdvisor.Pool(tally: tally),
                                 now: now),
             "advise(record:) is the longhand advise(usage:resets:pool:) call verbatim")
         expectEqual(
             ResetAdvisor.displayLine(record: record, poolTally: tally, now: now),
             ResetAdvisor.displayLine(usage: longhandUsage,
-                                     resets: ResetAdvisor.resets(from: record.resetCredits),
+                                     resets: ResetAdvisor.resets(from: record.resetCredits, now: now),
                                      pool: ResetAdvisor.Pool(tally: tally),
                                      now: now),
             "displayLine(record:) is the longhand displayLine(usage:resets:pool:) call verbatim")
@@ -2635,6 +2636,385 @@ enum SelfTest {
         } catch {
             checks += 1
             failures.append("OpenAI reset-credits test threw: \(error)")
+        }
+    }
+
+    /// #392: `codex app-server`'s `account/rateLimits/read` carries
+    /// `rateLimitResetCredits` on codex-cli 0.171 — one object per credit
+    /// with its own `status` and `expiresAt` — and `snapshot` already
+    /// archives it under `rate_limits.`; only the reader was missing. This
+    /// drives the recorded (redacted) one-credit reply through the real
+    /// flatten → stored row → ranking path, and the shared advisor at fixed
+    /// instants, so the per-credit expiry the `wham/usage` shape never had
+    /// reaches the "expiring" / "expires soon" rules deterministically.
+    /// Nothing here spends a reset, and the credit id never reaches the
+    /// archive.
+    private static func testCodexAppServerResetCredits() {
+        // A `rateLimits` result shaped like `testCodexAppServerMapping`'s
+        // capture, with its `rateLimitResetCredits` object replaced (or
+        // removed entirely when `object` is nil — a pre-0.171 reply).
+        func rateLimitsFixture(resetCredits object: String?) -> String {
+            let marker = "\"rateLimitResetCredits\":{\"availableCount\":0,\"credits\":[]}"
+            guard let range = codexRateLimitsFixture.range(of: marker) else {
+                preconditionFailure("codexRateLimitsFixture's reset-credit marker moved")
+            }
+            guard let object else {
+                // Drop the object and the "," that precedes it.
+                let head: Substring = codexRateLimitsFixture[..<range.lowerBound]
+                let tail: Substring = codexRateLimitsFixture[range.upperBound...]
+                guard let separator = head.lastIndex(of: ",") else {
+                    preconditionFailure("codexRateLimitsFixture lost the comma before its reset-credit object")
+                }
+                return String(head[..<separator]) + String(tail)
+            }
+            return codexRateLimitsFixture.replacingCharacters(
+                in: range, with: "\"rateLimitResetCredits\":\(object)")
+        }
+
+        /// One archived credit, shaped like the recorded reply. `id` is a
+        /// fixture value standing in for the real one the archiver redacts.
+        func credit(_ status: String?, expiresAt: Int?, grantedAt: Int = 1795672504) -> String {
+            var fields = ["\"id\":\"RateLimitResetCredit_fixture\"",
+                          "\"resetType\":\"codexRateLimits\""]
+            if let status { fields.append("\"status\":\"\(status)\"") }
+            fields.append("\"grantedAt\":\(grantedAt)")
+            if let expiresAt { fields.append("\"expiresAt\":\(expiresAt)") }
+            fields.append("\"title\":\"Full reset\"")
+            return "{" + fields.joined(separator: ",") + "}"
+        }
+
+        /// The archive shape `writeUsageToDB` writes: a sorted-key JSON map.
+        func blob(_ fields: [String: String]) -> String {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return String(decoding: try! encoder.encode(fields), as: UTF8.self)
+        }
+
+        func storedCredits(_ reply: String) throws -> OpenAIUsageResponse.ResetCredits? {
+            let snapshot = try CodexAppServerClient.snapshot(
+                accountResult: nil, rateLimitsResult: Data(reply.utf8)
+            )
+            return OpenAIUsageResponse.parseStoredReading(blob(snapshot.rawFields)).credits
+        }
+
+        do {
+            // The recorded 0.171 reply, redacted: one available credit, epochs
+            // as reported. Through the real snapshot and stored-reading parser
+            // it yields count 1 and the credit's expiry — and the id is
+            // redacted at archive time, never stored.
+            let recordedExpiresAt: TimeInterval = 1798264504
+            let recorded = rateLimitsFixture(resetCredits:
+                "{\"availableCount\":1,\"credits\":["
+                + credit("available", expiresAt: Int(recordedExpiresAt)) + "]}")
+            let snapshot = try CodexAppServerClient.snapshot(
+                accountResult: Data(codexAccountFixture.utf8),
+                rateLimitsResult: Data(recorded.utf8)
+            )
+            expectEqual(snapshot.rawFields["rate_limits.rateLimitResetCredits.availableCount"], "1",
+                        "flatten archives the app-server availableCount under the rate_limits prefix")
+            expectEqual(snapshot.rawFields["rate_limits.rateLimitResetCredits.credits.0.status"], "available",
+                        "each credit's status is archived by array index")
+            expectEqual(snapshot.rawFields["rate_limits.rateLimitResetCredits.credits.0.expiresAt"], "1798264504",
+                        "each credit's expiresAt is archived as epoch seconds")
+            expectEqual(snapshot.rawFields["rate_limits.rateLimitResetCredits.credits.0.id"], "[redacted]",
+                        "the credit id is redacted at archive time")
+            let archived = blob(snapshot.rawFields)
+            expect(!archived.contains("RateLimitResetCredit_fixture"),
+                   "the credit id never reaches the stored blob")
+
+            let reading = OpenAIUsageResponse.parseStoredReading(archived)
+            expectEqual(reading.credits?.availableCount, 1, "the stored reader finds the app-server count")
+            expectEqual(reading.credits?.applicableAvailableCount, nil,
+                        "the app-server shape has no applicable count — unknown, never 0")
+            expectEqual(reading.credits?.availableExpiresAt, [Date(timeIntervalSince1970: recordedExpiresAt)],
+                        "the available credit's expiry is read back, paired by index")
+            expectEqual(reading.limitReached, false, "limitReached still rides the compact status keys")
+
+            // A known zero (the capture's `availableCount: 0, credits: []`)
+            // is distinct from a reply with no object at all (unknown).
+            let zero = try storedCredits(codexRateLimitsFixture)
+            expectEqual(zero?.availableCount, 0, "an empty credits list is a known 0")
+            expectEqual(zero?.availableExpiresAt, [],
+                        "a known 0 carries an empty expiry list, not nil — the shape is still app-server")
+            let none = try storedCredits(rateLimitsFixture(resetCredits: nil))
+            expect(none == nil, "a pre-0.171 reply with no object parses as unknown — omitted, never 0")
+
+            // The advisor at fixed instants. Ten days before the recorded
+            // expiry: the credit is usable, and with the weekly window spent
+            // the expiring rule fires carrying the credit's own expiry.
+            guard let credits = reading.credits else {
+                throw CheckFailed(message: "the recorded one-credit reply must parse to known credits before the advisor checks can run")
+            }
+            let expiringNow = Date(timeIntervalSince1970: recordedExpiresAt - 10 * 86400)
+            let resets = ResetAdvisor.resets(from: credits, now: expiringNow)
+            expectEqual(resets.usableNow, true, "an available credit with a future expiry is usable now")
+            expectEqual(resets.count, 1, "the reported count passes through")
+            expectEqual(resets.endsAt, Date(timeIntervalSince1970: recordedExpiresAt),
+                        "endsAt is the available credit's expiry")
+            let spentUsage = ResetAdvisor.Usage(
+                weeklyUsedPercent: 98, weeklyResetsAt: expiringNow.addingTimeInterval(30 * 3600),
+                sessionUsedPercent: nil)
+            let healthy = ResetAdvisor.Pool(usableFraction: 1.0)
+            let expiring = ResetAdvisor.advise(usage: spentUsage, resets: resets, pool: healthy, now: expiringNow)
+            expectEqual(expiring.state, .expiring,
+                        "rule 2 fires for an app-server credit within 14 days of its expiry")
+            expectEqual(expiring.expiresAt, Date(timeIntervalSince1970: recordedExpiresAt),
+                        "the advice carries the credit's expiry")
+
+            // Twenty days out — beyond the expiring horizon — with a short
+            // pool, rule 1 fires. An app-server reading could never pass the
+            // usable-now gate before: the shape has no applicable count.
+            let useNow = Date(timeIntervalSince1970: recordedExpiresAt - 20 * 86400)
+            let farResets = ResetAdvisor.resets(from: credits, now: useNow)
+            let farUsage = ResetAdvisor.Usage(
+                weeklyUsedPercent: 98, weeklyResetsAt: useNow.addingTimeInterval(30 * 3600),
+                sessionUsedPercent: nil)
+            expectEqual(
+                ResetAdvisor.advise(usage: farUsage, resets: farResets,
+                                    pool: ResetAdvisor.Pool(usableFraction: 0.5), now: useNow).state,
+                .useNow,
+                "rule 1 fires for an app-server credit: usable now, weekly spent, pool short")
+
+            // 47 h before expiry at 10% usage: the quiet notice, so nothing
+            // lapses unseen.
+            let soonNow = Date(timeIntervalSince1970: recordedExpiresAt - 47 * 3600)
+            let quietUsage = ResetAdvisor.Usage(weeklyUsedPercent: 10, weeklyResetsAt: nil, sessionUsedPercent: nil)
+            expectEqual(
+                ResetAdvisor.advise(usage: quietUsage, resets: ResetAdvisor.resets(from: credits, now: soonNow),
+                                    pool: healthy, now: soonNow).state,
+                .expiresSoon,
+                "the 48 h notice fires for an app-server credit regardless of usage")
+
+            // Mixed statuses and expiries at one fixed instant: lapsed,
+            // exactly now, non-available, two future, and an index missing
+            // either status or expiry. The earliest strictly-future
+            // *available* expiry wins.
+            let now = Date(timeIntervalSince1970: 1_797_000_000)
+            func epoch(_ offset: TimeInterval) -> Int { Int(now.timeIntervalSince1970 + offset) }
+            let mixed = rateLimitsFixture(resetCredits:
+                "{\"availableCount\":5,\"credits\":[" + [
+                    credit("available", expiresAt: epoch(-3600)),
+                    credit("available", expiresAt: epoch(0)),
+                    credit("used", expiresAt: epoch(60)),
+                    credit("available", expiresAt: epoch(3 * 86400)),
+                    credit("available", expiresAt: epoch(5 * 86400)),
+                    credit("available", expiresAt: nil),
+                    credit(nil, expiresAt: epoch(120)),
+                ].joined(separator: ",") + "]}")
+            let mixedCredits = try storedCredits(mixed)
+            expectEqual(mixedCredits?.availableCount, 5, "the mixed reply's reported count")
+            expectEqual(mixedCredits?.availableExpiresAt?.count, 4,
+                        "only the four available credits with an archived expiry are retained")
+            var mixedResets = ResetAdvisor.resets(from: mixedCredits, now: now)
+            expectEqual(mixedResets.endsAt, now.addingTimeInterval(3 * 86400),
+                        "the earliest strictly-future available expiry is endsAt — a lapsed, exactly-now, or non-available credit never is")
+            expectEqual(mixedResets.usableNow, true, "a future available credit is usable now")
+            // Re-evaluating the same reading after that expiry selects the
+            // next eligible credit; after the last, nothing — and the count
+            // stays as reported, never rewritten to 0.
+            mixedResets = ResetAdvisor.resets(from: mixedCredits, now: now.addingTimeInterval(4 * 86400))
+            expectEqual(mixedResets.endsAt, now.addingTimeInterval(5 * 86400),
+                        "after the first credit lapses, the next future one is endsAt")
+            let lapsed = ResetAdvisor.resets(from: mixedCredits, now: now.addingTimeInterval(6 * 86400))
+            expectEqual(lapsed.endsAt, nil as Date?, "once every credit has lapsed, endsAt is nil")
+            expectEqual(lapsed.usableNow, false, "and nothing is usable now")
+            expectEqual(lapsed.count, 5, "the reported count is preserved after every credit lapsed")
+            expectEqual(ResetAdvisor.advise(usage: spentUsage, resets: lapsed, pool: healthy,
+                                            now: now.addingTimeInterval(6 * 86400)).state, .none,
+                        "a fully-lapsed reading advises nothing")
+
+            // A partial `wham/usage` archive is untouched by the app-server
+            // keys: usability and expiry stay unknown without the applicable
+            // count, and an explicit 0 still maps to false.
+            let partialWham = OpenAIUsageResponse.parseStoredReading(
+                #"{"overall_status":"allowed","rate_limit_reset_credits.available_count":"2"}"#)
+            expectEqual(partialWham.credits?.availableExpiresAt, nil,
+                        "a wham reading never gains an app-server expiry list")
+            let partialResets = ResetAdvisor.resets(from: partialWham.credits, now: now)
+            expectEqual(partialResets.usableNow, nil,
+                        "a wham reading with only available_count has unknown usability")
+            expectEqual(partialResets.endsAt, nil, "a wham reading has unknown expiry")
+            let zeroApplicable = OpenAIUsageResponse.parseStoredReading(
+                #"{"overall_status":"allowed","rate_limit_reset_credits.available_count":"2","rate_limit_reset_credits.applicable_available_count":"0"}"#)
+            expectEqual(ResetAdvisor.resets(from: zeroApplicable.credits, now: now).usableNow, false,
+                        "an explicit applicable count of 0 maps to false")
+
+            // The 200-field cap cannot crowd the credit out of a real reply:
+            // the sorted walk visits `rateLimitResetCredits` before
+            // `rateLimits`/`rateLimitsByLimitId`, so a reply with 40
+            // per-model sub-limits (well over the cap) still archives every
+            // credit field.
+            let subLimits = (0..<40).map { i -> String in
+                "\"limit_\(i)\":{\"limitId\":\"limit_\(i)\",\"limitName\":\"L\(i)\","
+                + "\"primary\":{\"usedPercent\":\(i),\"windowDurationMins\":10080,\"resetsAt\":1785967226},"
+                + "\"secondary\":null,\"credits\":null,\"individualLimit\":null,"
+                + "\"spendControlReached\":null,\"planType\":\"pro\",\"rateLimitReachedType\":null}"
+            }.joined(separator: ",")
+            let crowded = rateLimitsFixture(resetCredits:
+                "{\"availableCount\":1,\"credits\":["
+                + credit("available", expiresAt: Int(recordedExpiresAt)) + "]}")
+                .replacingOccurrences(
+                    of: "\"rateLimitsByLimitId\":{", with: "\"rateLimitsByLimitId\":{" + subLimits + ",")
+            let crowdedSnapshot = try CodexAppServerClient.snapshot(
+                accountResult: nil, rateLimitsResult: Data(crowded.utf8))
+            let archivedLimits = Set(crowdedSnapshot.rawFields.keys
+                .filter { $0.hasPrefix("rate_limits.rateLimitsByLimitId.") }
+                .map { String($0.split(separator: ".")[2]) })
+            expect(archivedLimits.count < 42,
+                   "40 sub-limits push the archive past the 200-field cap (\(archivedLimits.count) of 42 archived)")
+            expectEqual(crowdedSnapshot.rawFields["rate_limits.rateLimitResetCredits.credits.0.expiresAt"],
+                        "1798264504",
+                        "the credits are archived before the windows, so the cap cannot crowd them out")
+            expectEqual(crowdedSnapshot.rawFields["rate_limits.rateLimitResetCredits.credits.0.status"],
+                        "available", "the credit's status survives the same capped archive")
+
+            // When the cap itself falls inside the credits array, pairing is
+            // still by index: a credit the cap left with an expiry but no
+            // status is skipped, never paired with a neighbour's.
+            let many = rateLimitsFixture(resetCredits:
+                "{\"availableCount\":40,\"credits\":["
+                + (0..<40).map { credit("available", expiresAt: epoch(Double($0 + 1) * 3600)) }.joined(separator: ",")
+                + "]}")
+            let manySnapshot = try CodexAppServerClient.snapshot(
+                accountResult: nil, rateLimitsResult: Data(many.utf8))
+            let creditKey = "rate_limits.rateLimitResetCredits.credits."
+            expect(manySnapshot.rawFields["\(creditKey)39.expiresAt"] == nil,
+                   "the cap dropped the tail of the 40-credit array")
+            expect((0..<40).contains { i in
+                manySnapshot.rawFields["\(creditKey)\(i).expiresAt"] != nil
+                    && manySnapshot.rawFields["\(creditKey)\(i).status"] == nil
+            }, "the cap left one credit with an expiry but no status")
+            let pairedExpiries = (0..<40).compactMap { i -> Date? in
+                guard manySnapshot.rawFields["\(creditKey)\(i).status"] == "available",
+                      let raw = manySnapshot.rawFields["\(creditKey)\(i).expiresAt"],
+                      let seconds = Double(raw) else { return nil }
+                return Date(timeIntervalSince1970: seconds)
+            }
+            expect(pairedExpiries.count > 0 && pairedExpiries.count < 40,
+                   "the fixture straddles the cap (\(pairedExpiries.count) credits fully archived)")
+            let manyCredits = OpenAIUsageResponse.parseStoredReading(blob(manySnapshot.rawFields)).credits
+            expectEqual(manyCredits?.availableCount, 40, "the reported count survives the truncation")
+            expectEqual(manyCredits?.availableExpiresAt, pairedExpiries,
+                        "pairing is by index: a credit the cap left without its status is never paired with another's expiry")
+            expectEqual(ResetAdvisor.resets(from: manyCredits, now: now).endsAt,
+                        now.addingTimeInterval(3600),
+                        "the earliest fully-archived credit's expiry is endsAt")
+
+            // The real write path → `ranking.json`. Rows are archived by
+            // `writeUsageToDB` exactly as a poll archives them, and the export
+            // carries the count plus advice with the credit's UTC expiry.
+            // `exportNow` reads the clock, so the credit expires ten days
+            // from the real now — inside the expiring horizon.
+            try withSelfTestTempDir("app-server-reset-credits") { dir in
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let outPath = dir.appendingPathComponent("ranking.json").path
+                UsageStore(dbPath: dbPath).ensureDatabase()
+                let poller = OAuthPoller(dbPath: dbPath)
+                let db = try openDatabase(dbPath)
+                // Two seconds back, like `testPoolTallyHonorsStoredRejection`:
+                // `loadFromDatabase` compares ISO strings as text with a
+                // fractional-seconds cutoff, so a row written in this same
+                // wall-clock second (`…:06Z`) would sort above it.
+                let liveNow = Date().addingTimeInterval(-2)
+                let iso = ISO8601DateFormatter().string(from: liveNow)
+
+                /// Archives one app-server reply the way a poll would: the
+                /// account row, then `writeSnapshotToDB`'s exact write.
+                @MainActor
+                func archive(_ accountId: String, email: String, reply: String) throws {
+                    let snapshot = try CodexAppServerClient.snapshot(
+                        accountResult: nil, rateLimitsResult: Data(reply.utf8))
+                    try db.run("""
+                        INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider)
+                        VALUES (?, ?, ?, 'pro', ?, 0, 'openai')
+                    """, accountId, email, email, iso)
+                    let windows = snapshot.rateLimit
+                    poller.writeUsageToDB(
+                        accountId: accountId,
+                        sessionPercent: windows.session?.usedPercent,
+                        weeklyPercent: windows.weekly?.usedPercent,
+                        sessionReset: windows.session?.resetAtISO,
+                        weeklyReset: windows.weekly?.resetAtISO,
+                        rawFields: snapshot.rawFields, probeModel: "openai-usage",
+                        httpStatus: snapshot.httpStatus,
+                        namedLimits: windows.named, observedAt: liveNow
+                    )
+                }
+
+                // Three seats: one credit at 98% weekly, the capture's known
+                // zero, and a pre-0.171 reply with no object at all.
+                let liveExpiry = Int(liveNow.addingTimeInterval(10 * 86400).timeIntervalSince1970.rounded(.down))
+                let accountId = "user-appserver"
+                try archive(accountId, email: "a@example.com", reply: rateLimitsFixture(resetCredits:
+                    "{\"availableCount\":1,\"credits\":[" + credit("available", expiresAt: liveExpiry) + "]}")
+                    .replacingOccurrences(of: "\"usedPercent\":37", with: "\"usedPercent\":98"))
+                try archive("user-zero", email: "z@example.com", reply: codexRateLimitsFixture)
+                try archive("user-pre171", email: "p@example.com", reply: rateLimitsFixture(resetCredits: nil))
+
+                // The shared stored-reading result: the record the popover
+                // and `accounts list` read, and `codex list`'s source.
+                let store = UsageStore(dbPath: dbPath)
+                store.loadFromDatabase()
+                guard let record = store.latestUsage[accountId] else {
+                    checks += 1
+                    failures.append("the archived app-server row did not load as the account's latest usage record")
+                    return
+                }
+                expectEqual(record.resetCredits?.availableCount, 1,
+                            "the latest-usage record carries the app-server count")
+                expectEqual(record.resetCredits?.availableExpiresAt, [Date(timeIntervalSince1970: Double(liveExpiry))],
+                            "the latest-usage record carries the app-server expiry")
+                let line = ResetAdvisor.displayLine(record: record, poolTally: nil, now: liveNow)
+                expect(line?.contains("stored reset expires in") == true,
+                      "the record-based display line names the expiry: \(line ?? "nil")")
+                let listed = UsageStore(dbPath: dbPath).latestResetCredits(accountId: accountId)
+                expectEqual(CodexCLI.resetCreditsSummary(listed), "  → 1 unused limit reset",
+                            "codex list's source reads the app-server count")
+                expectEqual(CodexCLI.resetCreditsSummary(
+                    UsageStore(dbPath: dbPath).latestResetCredits(accountId: "user-zero")),
+                    "  → 0 unused limit resets",
+                    "codex list's source reads the app-server known zero")
+
+                RankingExporter.exportNow(dbPath: dbPath, outputPath: outPath)
+                guard let data = FileManager.default.contents(atPath: outPath),
+                      let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let accounts = root["accounts"] as? [[String: Any]] else {
+                    checks += 1
+                    failures.append("app-server reset-credits export produced no readable accounts")
+                    return
+                }
+                func exported(_ email: String) -> [String: Any]? {
+                    accounts.first { ($0["email"] as? String) == email }
+                }
+
+                let flagged = exported("a@example.com")
+                let credits = flagged?["reset_credits"] as? [String: Any]
+                expectEqual(credits?["available_count"] as? Int, 1, "ranking.json carries the app-server available_count")
+                expect(credits?["applicable_available_count"] == nil,
+                       "ranking.json omits applicable_available_count — the shape has none")
+                let advice = flagged?["reset_advice"] as? [String: Any]
+                expectEqual(advice?["state"] as? String, "expiring",
+                            "ranking.json advises expiring for an app-server credit within 14 days")
+                expectEqual(UsageRecord.parseISO(advice?["expires_at"] as? String),
+                            Date(timeIntervalSince1970: Double(liveExpiry)),
+                            "reset_advice.expires_at is the credit's expiry in UTC")
+                expect((advice?["expires_at"] as? String)?.hasSuffix("Z") == true,
+                       "expires_at is normalized to UTC")
+
+                // The known zero exports as 0 — never omitted — and advises
+                // nothing; the pre-0.171 reply omits the key entirely.
+                let zero = exported("z@example.com")
+                expectEqual((zero?["reset_credits"] as? [String: Any])?["available_count"] as? Int, 0,
+                            "ranking.json carries the app-server known zero as 0")
+                expect(zero?["reset_advice"] == nil, "a known-zero account omits reset_advice")
+                let pre171 = exported("p@example.com")
+                expect(pre171?["reset_credits"] == nil,
+                       "a pre-0.171 reply with no object omits reset_credits — unknown, never 0")
+                expect(pre171?["reset_advice"] == nil, "a reading with no reset data omits reset_advice")
+            }
+        } catch {
+            checks += 1
+            failures.append("codex app-server reset-credits test threw: \(error)")
         }
     }
 
@@ -4695,6 +5075,14 @@ enum SelfTest {
 
     private struct SelfTestTimeout: Error, LocalizedError {
         var errorDescription: String? { "the async operation did not finish inside the self-test budget" }
+    }
+
+    /// Thrown by a check that cannot continue once a load-bearing assertion
+    /// has failed, so the rest of the test reports one clear failure instead
+    /// of crashing on a force-unwrap.
+    private struct CheckFailed: Error, LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
     }
 
     /// Run an async operation to completion from `main()`'s synchronous thread.

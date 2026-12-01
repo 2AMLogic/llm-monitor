@@ -295,10 +295,13 @@ llm-monitor codex list
 #   → llm-monitor codex add --home <path>
 ```
 
-An account whose latest `wham/usage` reading carried reset credits also prints
-an unused-reset line, e.g. `  → 1 unused limit reset` (with `· limit reached —
-1 applicable now` appended when the account is cut off and a reset is
-spendable). Accounts whose readings carry no reset credits print nothing extra.
+An account whose latest reading carried reset credits — from `wham/usage` or
+from `codex app-server` (codex-cli 0.171+, whose reply also carries each
+credit's own expiry) — also prints an unused-reset line, e.g.
+`  → 1 unused limit reset` (with `· limit reached — 1 applicable now` appended
+when the account is cut off and a reset is spendable; that marker is
+`wham/usage`-only, since the `app-server` reply reports no applicable count).
+Accounts whose readings carry no reset credits print nothing extra.
 
 `list` reports each home's live state: **logged in**, **needs login** (the home
 exists but `codex login` hasn't been run in it), **home missing** (the directory
@@ -1092,16 +1095,21 @@ atomically, so a reader never sees a partial document.
   for that identity" (`blocked` + `absent`), which is what makes a fleet-wide
   "who is missing which account?" view possible at all. `schema` stays **1**.
 - **`reset_credits` is new and additive (#298).** The unused limit resets a
-  Codex subscription carries, read from the latest `wham/usage` reading's
-  `rate_limit_reset_credits` object. `available_count` is how many unused
-  resets the account holds; `applicable_available_count` is how many could be
-  spent right now (0 while no limit has been reached). The object appears only
-  when the latest reading carried it, and each count is omitted when unknown —
-  absence always means **unknown**, never 0. Anthropic accounts and Codex
-  readings taken through `codex app-server` or rollout snapshots never carry
-  the object, so they simply omit it. The interpretation is unverified (no
-  reset has actually been spent to confirm it), so treat the numbers as "unused
-  resets on the account", nothing stronger. `schema` stays **1**.
+  Codex subscription carries, read from the latest reading. Two shapes feed
+  it: `wham/usage`'s `rate_limit_reset_credits` object, and — on codex-cli
+  0.171+ — `codex app-server`'s `account/rateLimits/read` reply, whose
+  `rateLimitResetCredits` object lists each credit with its own `status` and
+  `expiresAt` (#392). `available_count` is how many unused resets the account
+  holds (both shapes); `applicable_available_count` is how many could be spent
+  right now (0 while no limit has been reached) and appears only for the
+  `wham/usage` shape, which is the only one that reports it. The object
+  appears only when the latest reading carried it, and each count is omitted
+  when unknown — absence always means **unknown**, never 0. Anthropic accounts
+  and Codex readings taken through rollout snapshots or loom-daemon's live
+  check never carry the object, so they simply omit it. The interpretation is
+  unverified (no reset has actually been spent to confirm it), so treat the
+  numbers as "unused resets on the account", nothing stronger. `schema` stays
+  **1**.
 - Accounts with a `NULL` email are still excluded entirely; `email` remains the
   sole join key, and it is not unique across providers — one person's Anthropic
   and OpenAI accounts can share an address, distinguished by `provider`.
@@ -1110,8 +1118,12 @@ atomically, so a reader never sees a partial document.
 - **`reset_advice` is new and additive (#303).**
   `{ "state": "use_now" | "expiring" | "expires_soon", "reason": "…", "expires_at": "…Z" }`,
   present only when there is something to advise; `expires_at` only when the
-  reading reports the reset's own expiry. It is read-only advice: the app never
-  spends a reset. `schema` stays **1**.
+  reading reports the reset's own expiry — a `codex app-server` credit does
+  (#392), the `wham/usage` shape does not. For the `app-server` shape, which
+  reports no applicable count, an `available` credit whose expiry is still in
+  the future is read as usable now; that is this app's reading of the
+  provider's own status word, unverified by spending one. It is read-only
+  advice: the app never spends a reset. `schema` stays **1**.
 
 ## Transcript Token Ingest (`tokens sync`)
 
