@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-01T05:34:08Z (snapshot; compare against live labels)_
+_Generated: 2026-12-01T18:11:58Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -47,6 +47,7 @@ Issues currently being built (`loom:building`).
 - **#320**: Codex accounts show "usage unknown" on a host that no longer runs Codex, though other hosts hold fresh readings
 - **#323**: Offer an in-app "Update now" when a newer release is available
 - **#368**: Register new Loom Codex profiles on a poll tick, not only at launch or by codex list
+- **#392**: Codex app-server readings drop reset credits: parse rateLimitResetCredits, including each credit's expiry
 
 ## PRs Awaiting Review
 
@@ -71,6 +72,7 @@ Issues carrying `loom:curated`.
 - **#323**: Offer an in-app "Update now" when a newer release is available *(curated)*
 - **#338**: Per-account scope (personal | work): push/export skip personal accounts; popover marks them *(curated)*
 - **#368**: Register new Loom Codex profiles on a poll tick, not only at launch or by codex list *(curated)*
+- **#392**: Codex app-server readings drop reset credits: parse rateLimitResetCredits, including each credit's expiry *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -88,11 +90,11 @@ _None._
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 4 |
-| Held, no other bucket | 6 |
+| In Progress (`loom:building`) | 5 |
+| Held, no other bucket | 7 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 6 |
+| Curated | 7 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
