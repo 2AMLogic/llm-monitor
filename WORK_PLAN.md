@@ -8,15 +8,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-11-28T13:05:00Z (snapshot; compare against live labels)_
+_Generated: 2026-12-01T05:34:08Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#325**: feat: add in-app update check and one-click self-install for macOS *(held: champion merge-risk hold: human evidence gate)*
-- **#366**: refactor!: remove the Claude Monitor compatibility shims *(held: champion merge-risk hold)*
 - **#371**: feat: register Loom Codex profiles discovered mid-run on the poll tick *(held: champion merge-risk hold)*
-- **#384**: chore: resync installed Loom surfaces *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -46,7 +43,6 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#210**: Remove Claude Monitor → LLM Monitor compatibility shims (~/.claude-monitor symlink, claude-monitor alias)
 - **#285**: Show each account's available usage-limit resets (weekly and per-model) alongside utilization
 - **#320**: Codex accounts show "usage unknown" on a host that no longer runs Codex, though other hosts hold fresh readings
 - **#323**: Offer an in-app "Update now" when a newer release is available
@@ -62,10 +58,8 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#325**: feat: add in-app update check and one-click self-install for macOS — closes #323 *(held: champion merge-risk hold: human evidence gate)*
-- **#366**: refactor!: remove the Claude Monitor compatibility shims — closes #210 *(held: champion merge-risk hold)*
+- **#325**: feat: add in-app update check and one-click self-install for macOS — closes #323
 - **#371**: feat: register Loom Codex profiles discovered mid-run on the poll tick — closes #368 *(held: champion merge-risk hold)*
-- **#384**: chore: resync installed Loom surfaces *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -90,14 +84,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 4 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 5 |
+| In Progress (`loom:building`) | 4 |
 | Held, no other bucket | 6 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 4 |
+| Approved PRs awaiting merge | 2 |
 | Curated | 6 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
