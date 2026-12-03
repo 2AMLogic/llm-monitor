@@ -4,10 +4,18 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Archives
 
+- [2026-10](work_log/WORK_LOG_2026-10.md)
 - [2026-09](work_log/WORK_LOG_2026-09.md)
 - [2026-08](work_log/WORK_LOG_2026-08.md)
 - [2026-07](work_log/WORK_LOG_2026-07.md)
 - [2025-12](work_log/WORK_LOG_2025-12.md)
+
+## Entries
+
+### 2026-12-03
+
+- **PR #371**: feat: register Loom Codex profiles discovered mid-run on the poll tick
+- **Issue #368** (closed): Register new Loom Codex profiles on a poll tick, not only at launch or by codex list
 
 ### 2026-11-29
 
@@ -158,39 +166,3 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 - **PR #237**: feat(ui): say why a stale or never-read row is blank
 - **PR #241**: fix: keep a stored 401 sticky and stop treating a missing credential as one
 - **PR #240**: fix: persist 401 poll failures and export revoked credentials as blocked
-
-### 2026-10-03
-
-- **Issue #238** (closed): Second launch of LLMMonitor should not start a second instance
-- **PR #239**: Refuse a second LLMMonitor instance on the same data directory
-
-### 2026-10-02
-
-- **PR #236**: Resizable popover, no empty launch window, drop even-burn mark
-
-### 2026-10-01
-
-- **Issue #234** (closed): selftest push: stub ssh re-execs Bundle.main.executablePath → unbounded recursion when suite runs from a standalone binary
-- **PR #235**: fix(selftest): stop the push check re-execing a non-CLI host (#234)
-
-### 2026-09-30
-
-- **PR #229**: fix: don't compare a legacy user- Codex id with a workspace id
-- **Issue #226** (closed): UI: Add Account provider picker (Claude / z.ai / Codex)
-- **Issue #227** (closed): UI: hide Anthropic-only columns when no visible account uses them
-- **Issue #225** (closed): UI: provider-neutral copy (popover title, empty state, chart, Roll Token, Auth column)
-- **PR #228**: feat(ui): provider-neutral UI for v3 (copy, Add Account picker, column hiding)
-
-### 2026-09-29
-
-- **Issue #230** (closed): Read Loom-profile Codex usage from 'accounts check --live' instead of rollout snapshots
-- **PR #232**: feat(codex): prefer loom-daemon's live rate-limit check over rollout snapshots
-
-### 2026-09-27
-
-- **Issue #220** (closed): feat(ui): show elapsed-time-normalized 'even burn' position (glide-slope mark) per rate-limit window
-- **PR #224**: feat: show elapsed-time-normalized even-burn mark per rate-limit window
-- **Issue #221** (closed): fix(chart): time-to-limit projection ignores the window's reset instant
-- **PR #223**: fix(chart): time-to-limit projection ignores the window's reset instant
-- **Issue #219** (closed): feat(monitoring): evaluate Stage-11-Agentics/glideslope as reference implementation for LLM monitoring
-- **PR #222**: docs: evaluate glideslope as a reference implementation (#219)
