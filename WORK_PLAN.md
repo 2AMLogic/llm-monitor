@@ -8,12 +8,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-01T18:11:58Z (snapshot; compare against live labels)_
+_Generated: 2026-12-03T07:08:54Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#371**: feat: register Loom Codex profiles discovered mid-run on the poll tick *(held: champion merge-risk hold)*
+_None._
 
 ## Very Important
 
@@ -46,7 +46,6 @@ Issues currently being built (`loom:building`).
 - **#285**: Show each account's available usage-limit resets (weekly and per-model) alongside utilization
 - **#320**: Codex accounts show "usage unknown" on a host that no longer runs Codex, though other hosts hold fresh readings
 - **#323**: Offer an in-app "Update now" when a newer release is available
-- **#368**: Register new Loom Codex profiles on a poll tick, not only at launch or by codex list
 - **#392**: Codex app-server readings drop reset credits: parse rateLimitResetCredits, including each credit's expiry
 
 ## PRs Awaiting Review
@@ -60,7 +59,6 @@ _None._
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#325**: feat: add in-app update check and one-click self-install for macOS — closes #323
-- **#371**: feat: register Loom Codex profiles discovered mid-run on the poll tick — closes #368 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -71,7 +69,6 @@ Issues carrying `loom:curated`.
 - **#320**: Codex accounts show "usage unknown" on a host that no longer runs Codex, though other hosts hold fresh readings *(curated)*
 - **#323**: Offer an in-app "Update now" when a newer release is available *(curated)*
 - **#338**: Per-account scope (personal | work): push/export skip personal accounts; popover marks them *(curated)*
-- **#368**: Register new Loom Codex profiles on a poll tick, not only at launch or by codex list *(curated)*
 - **#392**: Codex app-server readings drop reset credits: parse rateLimitResetCredits, including each credit's expiry *(curated)*
 
 ## Proposed (Architect / Hermit)
@@ -86,15 +83,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 1 |
+| Operator merge-risk holds | 0 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 5 |
+| In Progress (`loom:building`) | 4 |
 | Held, no other bucket | 7 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 2 |
-| Curated | 7 |
+| Approved PRs awaiting merge | 1 |
+| Curated | 6 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
