@@ -99,10 +99,11 @@ struct UsageRecord: Identifiable {
     var overageDisabledReason: String? = nil
     /// Whether the account is currently drawing on extra usage.
     var overageInUse: Bool? = nil
-    /// Unused Codex limit resets (`wham/usage`'s `rate_limit_reset_credits`),
-    /// parsed out of this row's `raw_data` archive (#298). nil = unknown —
-    /// never 0 — because most readings (Anthropic, `app-server`, rollout
-    /// snapshots) carry no such object.
+    /// Unused Codex limit resets (`wham/usage`'s `rate_limit_reset_credits`,
+    /// or `codex app-server`'s `rateLimitResetCredits` with each credit's
+    /// own expiry, #392), parsed out of this row's `raw_data` archive
+    /// (#298). nil = unknown — never 0 — because most readings (Anthropic,
+    /// rollout / loom-live snapshots) carry no such object.
     var resetCredits: OpenAIUsageResponse.ResetCredits? = nil
 
     /// Overall and per-window provider verdicts from this reading's raw_data.
