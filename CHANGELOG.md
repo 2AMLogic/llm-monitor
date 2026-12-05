@@ -27,7 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in `ranking.json` (`reset_advice`), an `accounts list` column, the popover row,
   and an orange marker on the menu-bar percentage. Unknown reset data reads
   "resets: unknown" in `accounts list`, never 0; the popover row shows only the
-  actionable badges, not the unknown case.
+  actionable badges, not the unknown case (#329).
+- **A Loom Codex profile that appears while the monitor runs is registered on
+  the next poll tick** (#368, #371). A new profile directory under the profile
+  root used to be registered only at launch or on a `codex list` run. It is now
+  discovered on every usage poll, in the GUI and in the headless loop, and is
+  polled on the tick that finds it. Discovery is add-only, costs one directory
+  listing when nothing has changed, and never lets an account id take over a
+  row that already owns a different home.
 
 ### Changed
 
@@ -49,6 +56,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A Codex account at its weekly cap is no longer reported usable by
+  `accounts list` and `ranking.json`** (#367, #370). The popover counted such
+  an account exhausted, but the CLI tally and the exported `status` said
+  `available`, because a Codex snapshot archives no per-window status. A window
+  at its cap is now classified as spent by the same rule the popover uses, so
+  the three surfaces agree; rows stored before the fix reclassify when read.
+- **The popover no longer counts a below-cap provider rejection as usable**
+  (#372, #373). A provider can reject an account before its reported usage
+  reaches the cap. `accounts list` and `ranking.json` already treated that
+  reading as not usable, but the popover, reading only the stored percentages,
+  counted it usable. It now applies the same status precedence to the archived
+  verdicts, and still falls back to the percentages when the archive is missing
+  or malformed.
 - **Linux container builds no longer leave a root-owned `.build/`** (#343).
   `install-linux.sh --from-source` and the README recipe build as the invoking
   user from `scripts/Dockerfile.swift-linux`.
@@ -61,6 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The latest reading no longer shows 0% right after a reset** (#310, #311).
   The synthetic reset row could share a timestamp with the real row and win the
   "newest row" read; reads now tie-break on insertion order.
+- **`install-linux.sh --from-release` refuses non-x86_64 hosts** (#289, #294).
+  On arm64 it installed the x86_64 release binary, which cannot run there. It
+  now exits before any download, names the architecture, and points at
+  `--from-source` or `--binary`.
 
 ## [2.2.0] - 2026-11-14
 
