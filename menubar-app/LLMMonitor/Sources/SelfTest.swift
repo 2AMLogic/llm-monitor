@@ -2695,8 +2695,10 @@ enum SelfTest {
             expectEqual(weeklyRows().last?.0, snapshotISO, "…and the row keeps the snapshot's own timestamp")
 
             // 2. A newer live reading wins, and carries its own observation time.
-            let liveAt = snapshotAt.addingTimeInterval(3600)
-            let liveISO = ISO8601DateFormatter().string(from: liveAt)
+            // Distinct observations within one second must survive the timestamp dedup.
+            let observationSecond = ISO8601DateFormatter().string(from: snapshotAt.addingTimeInterval(3600))
+            let liveISO = observationSecond.replacingOccurrences(of: "Z", with: ".250Z")
+            let liveAt = UsageRecord.parseISO(liveISO)!
             poller.setLoomCodexLiveReadings(["agent-1": reading(at: liveAt, weekly: 61)])
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(weeklyRows().last?.1, 61, "a newer live reading is preferred over the snapshot")
@@ -2737,15 +2739,19 @@ enum SelfTest {
             poller.setCodexQuotaContainerReading(quota(at: liveAt.addingTimeInterval(-60), weekly: 9), home: profileHome)
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(weeklyRows().last?.1, 61, "an older quota-container reading never displaces a newer one")
-            let quotaAt = liveAt.addingTimeInterval(1800)
+            let quotaISO = observationSecond.replacingOccurrences(of: "Z", with: ".750Z")
+            let quotaAt = UsageRecord.parseISO(quotaISO)!
             poller.setCodexQuotaContainerReading(quota(at: quotaAt, weekly: 88), home: profileHome)
             poller.setCodexQuotaContainerReading(quota(at: quotaAt, weekly: 21), home: "/p/\u{e9}")
             expect(poller.codexQuotaContainerReading(home: "/p/e\u{301}") == nil,
                    "a byte-distinct home cannot inherit another home's cached reading")
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(weeklyRows().last?.1, 88, "the newest of the three sources is the quota container")
-            expectEqual(weeklyRows().last?.0, ISO8601DateFormatter().string(from: quotaAt),
+            expectEqual(weeklyRows().last?.0, quotaISO,
                         "…and the row carries the container probe's own timestamp")
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(weeklyRows().map { $0.0 }, [snapshotISO, liveISO, quotaISO],
+                        "each distinct observation is stored once after polling the same container reading again")
             expectEqual(try! openDatabase(dbPath).scalar(
                 "SELECT plan FROM accounts WHERE id = 'acct-agent-1'") as? String,
                 "promax", "the container reading supplies the plan the live check cannot")
