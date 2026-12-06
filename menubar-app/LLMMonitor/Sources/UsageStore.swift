@@ -1615,21 +1615,30 @@ class UsageStore: ObservableObject {
         return nil
     }
 
-    /// The newest real (non-synthetic) stored reading for one account, paired
-    /// with its archived `raw_data["source"]` tag when present. Read-only,
-    /// never spawns a subprocess, and returns nil when no row exists or the
+    /// The stored reading `codex list` should report for one account, paired
+    /// with its archived `raw_data["source"]` tag when present: the newest real
+    /// (non-synthetic) row that still has a current window (reset in the
+    /// future or unknown) — so a newer reading whose only window has rolled
+    /// over cannot hide an older source whose window is still running. When
+    /// every row has fully expired, the newest row is returned so the caller
+    /// can still report its age and source. Read-only, never spawns a
+    /// subprocess, and returns nil when no row exists or the newest row's
     /// timestamp cannot be parsed.
-    nonisolated func latestStoredCodexReading(accountId: String) -> StoredCodexReading? {
+    nonisolated func latestStoredCodexReading(accountId: String, now: Date = Date()) -> StoredCodexReading? {
         guard FileManager.default.fileExists(atPath: dbPath),
               let db = try? openDatabase(dbPath, readonly: true),
               let stmt = try? db.prepare("""
                   SELECT timestamp, session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
                   FROM usage_history
                   WHERE account_id = ? AND is_synthetic = 0
-                  ORDER BY julianday(timestamp) DESC, id DESC LIMIT 1
+                  ORDER BY julianday(timestamp) DESC, id DESC LIMIT 1000
               """) else { return nil }
+        var newest: StoredCodexReading?
         for row in stmt.bind(accountId) {
-            guard let observedAt = UsageRecord.parseISO(row[0] as? String) else { return nil }
+            guard let observedAt = UsageRecord.parseISO(row[0] as? String) else {
+                if newest == nil { return nil }
+                continue
+            }
             let session = (row[1] as? Double).map {
                 RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(row[3] as? String))
             }
@@ -1642,13 +1651,19 @@ class UsageStore: ObservableObject {
                let rawSource = obj["source"] as? String, !rawSource.isEmpty {
                 source = rawSource
             }
-            return StoredCodexReading(
+            let reading = StoredCodexReading(
                 observedAt: observedAt,
                 rateLimit: RateLimitSnapshot(session: session, weekly: weekly),
                 source: source
             )
+            if newest == nil { newest = reading }
+            let hasCurrentWindow = [session, weekly].contains { w in
+                guard let w = w else { return false }
+                return w.resetAt.map { $0 > now } ?? true
+            }
+            if hasCurrentWindow { return reading }
         }
-        return nil
+        return newest
     }
 
     /// Load hourly token usage for an account from Claude Code data

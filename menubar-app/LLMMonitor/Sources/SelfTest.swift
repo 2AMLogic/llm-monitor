@@ -2964,6 +2964,42 @@ enum SelfTest {
                 expect(expiredSummary.contains("2.0d ago") && expiredSummary.contains("via quota container")
                        && expiredSummary.contains("has rolled over; usage unknown"),
                        "fully rolled-over stored reading reports usage unknown instead of expired percentages")
+
+                // A newer stored reading whose only window has expired must not hide an
+                // older stored reading whose weekly window is still running (DB-level).
+                let mixedId = "acct-mixed-sources"
+                let mixedDb = try openDatabase(dbPath)
+                func insertStored(_ ageSeconds: Double, session: String?, weekly: String?, source: String) throws {
+                    let at = iso.string(from: now.addingTimeInterval(-ageSeconds))
+                    let sess = session.map { "'\($0)'" } ?? "NULL"
+                    let wk = weekly.map { "'\($0)'" } ?? "NULL"
+                    try mixedDb.execute("""
+                        INSERT INTO usage_history (account_id, timestamp, session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data, is_synthetic)
+                        VALUES ('\(mixedId)', '\(at)', \(session == nil ? "NULL" : "20.0"), \(weekly == nil ? "NULL" : "43.0"), \(sess), \(wk), '{"source":"\(source)"}', 0)
+                    """)
+                }
+                try insertStored(7 * 3600, session: nil, weekly: iso.string(from: weeklyReset), source: "codex-quota-container")
+                try insertStored(6 * 3600, session: iso.string(from: now.addingTimeInterval(-3600)), weekly: nil, source: "loom-accounts-check-live")
+                let mixedStored = store.latestStoredCodexReading(accountId: mixedId, now: now)
+                expectEqual(mixedStored?.source, "codex-quota-container",
+                            "latestStoredCodexReading skips a newer fully-expired row for an older current one")
+                let mixedSummary = CodexCLI.snapshotSummary(home: emptyHome, stored: mixedStored, now: now)
+                expect(mixedSummary.contains("weekly 43%") && mixedSummary.contains("via quota container")
+                       && !mixedSummary.contains("usage unknown"),
+                       "codex list shows 43% via quota container when a newer live row has expired")
+
+                // When every stored row has expired, the newest one is kept for the diagnostic.
+                let allExpiredId = "acct-all-expired"
+                let expiredAt = iso.string(from: now.addingTimeInterval(-6 * 3600))
+                let pastReset = iso.string(from: now.addingTimeInterval(-3600))
+                try mixedDb.execute("""
+                    INSERT INTO usage_history (account_id, timestamp, session_percent, session_reset, raw_data, is_synthetic)
+                    VALUES ('\(allExpiredId)', '\(expiredAt)', 20.0, '\(pastReset)', '{"source":"loom-accounts-check-live"}', 0)
+                """)
+                let allExpired = store.latestStoredCodexReading(accountId: allExpiredId, now: now)
+                expectEqual(allExpired?.source, "loom-accounts-check-live", "all-expired account keeps its newest row")
+                expect(CodexCLI.snapshotSummary(home: emptyHome, stored: allExpired, now: now).contains("via loom live check"),
+                       "all-expired stored rows still report the newest source for the diagnostic")
             }
         } catch {
             expect(false, "codex list snapshot summary fixture failed: \(error)")
