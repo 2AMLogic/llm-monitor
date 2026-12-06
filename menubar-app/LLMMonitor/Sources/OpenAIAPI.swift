@@ -151,9 +151,29 @@ struct OpenAIUsageResponse: Decodable {
     /// by spending one, so every surface labels the number "unused" rather
     /// than promising what spending it does. Both fields optional: a partial
     /// object still decodes, and an absent sibling stays unknown, never 0.
+    ///
+    /// The `codex app-server` shape (#392, codex-cli 0.171) is a sibling,
+    /// not a replacement: `account/rateLimits/read` reports
+    /// `rateLimitResetCredits` as `availableCount` plus a per-credit
+    /// `credits[]` list, each entry carrying its own `status` and
+    /// `expiresAt` — and **no** applicable count. `parseStoredReading` fills
+    /// `availableExpiresAt` for that shape only, which is how
+    /// `ResetAdvisor.resets(from:now:)` tells the two usability rules apart.
     struct ResetCredits: Decodable, Equatable {
         let availableCount: Int?
         let applicableAvailableCount: Int?
+        /// The expiry of every `available` credit the app-server reply
+        /// described, in array order. nil = not the app-server shape (a
+        /// `wham` reading, or no credits at all); `[]` = that shape with no
+        /// available credit — a known "none", not an unknown. Derived from
+        /// the stored archive by `parseStoredReading` only; never decoded
+        /// from the wire, which carries a list of objects rather than dates.
+        var availableExpiresAt: [Date]? = nil
+
+        /// Only the two `wham/usage` counts are wire-decoded.
+        private enum CodingKeys: String, CodingKey {
+            case availableCount, applicableAvailableCount
+        }
     }
 
     /// The reset-credit half of a **stored** reading, parsed back out of a
@@ -165,8 +185,8 @@ struct OpenAIUsageResponse: Decodable {
     /// nowhere else, so the key spellings cannot drift apart.
     struct StoredResetCredits: Equatable {
         /// nil when the blob carries no reset-credit keys at all: pre-feature
-        /// rows, `app-server`/rollout/loom-live Codex readings (none of those
-        /// shapes carry the object), non-OpenAI rows.
+        /// rows, rollout-snapshot / loom-live Codex readings (those archives
+        /// hold only `source`/`observed_at`), non-OpenAI rows.
         let credits: ResetCredits?
         /// The reading's compact status was `rejected` — for Codex that is
         /// `rate_limit.limit_reached`, the condition under which an applicable
@@ -180,6 +200,11 @@ struct OpenAIUsageResponse: Decodable {
     /// known count.
     private static let storedAvailableCountKey = "rate_limit_reset_credits.available_count"
     private static let storedApplicableCountKey = "rate_limit_reset_credits.applicable_available_count"
+    /// The app-server shape's paths (#392): `CodexAppServerClient.snapshot`
+    /// flattens the reply under `rate_limits.`, and arrays archive by index,
+    /// so credit *i* is `…credits.<i>.status` / `…credits.<i>.expiresAt`.
+    private static let storedAppServerCountKey = "rate_limits.rateLimitResetCredits.availableCount"
+    private static let storedAppServerCreditsPrefix = "rate_limits.rateLimitResetCredits.credits."
 
     /// Parse a stored `usage_history.raw_data` blob. Never fails: a missing,
     /// non-JSON, or credit-less blob yields `credits: nil` ("unknown"), never
@@ -197,17 +222,63 @@ struct OpenAIUsageResponse: Decodable {
             if let s = obj[key] as? String { return Int(s) }
             return nil
         }
+        func number(_ key: String) -> Double? {
+            if let i = obj[key] as? Int { return Double(i) }
+            if let d = obj[key] as? Double { return d }
+            if let s = obj[key] as? String { return Double(s) }
+            return nil
+        }
+        func epoch(_ key: String) -> Date? {
+            guard let raw = number(key), raw > 0 else { return nil }
+            // Defensive, as `CodexWire.Window.resolvedResetAt`: a provider
+            // that switches to milliseconds must not yield a year-56000 date.
+            return Date(timeIntervalSince1970: raw > 1e12 ? raw / 1000 : raw)
+        }
+        let appServer = parseStoredAppServerCredits(obj, count: count, epoch: epoch)
         let credits = ResetCredits(
-            availableCount: count(storedAvailableCountKey),
-            applicableAvailableCount: count(storedApplicableCountKey)
+            availableCount: appServer?.availableCount ?? count(storedAvailableCountKey),
+            applicableAvailableCount: count(storedApplicableCountKey),
+            availableExpiresAt: appServer?.expiresAt
         )
         let known = credits.availableCount != nil || credits.applicableAvailableCount != nil
+            || credits.availableExpiresAt != nil
         let weekly = obj["weekly_status"] as? String
         let overall = obj["overall_status"] as? String
         return StoredResetCredits(
             credits: known ? credits : nil,
             limitReached: weekly == "rejected" || overall == "rejected"
         )
+    }
+
+    /// The app-server shape's reset credits (#392), or nil when the archive
+    /// carries none of its keys — a `wham` blob, or a reading with no object.
+    /// Status and expiry are paired **by array index**: an entry the archive
+    /// cap or the wire left without either is skipped, never paired with a
+    /// neighbour's. Only `available` entries are kept, and only their
+    /// expiries — never the credit id, which the archiver has redacted.
+    private static func parseStoredAppServerCredits(
+        _ obj: [String: Any],
+        count: (String) -> Int?,
+        epoch: (String) -> Date?
+    ) -> (availableCount: Int?, expiresAt: [Date])? {
+        let availableCount = count(storedAppServerCountKey)
+        let indices = Set(obj.keys.compactMap { key -> Int? in
+            guard key.hasPrefix(storedAppServerCreditsPrefix) else { return nil }
+            let rest = key.dropFirst(storedAppServerCreditsPrefix.count)
+            let digits = rest.prefix { $0.isNumber }
+            guard !digits.isEmpty, let index = Int(digits) else { return nil }
+            return index
+        })
+        guard availableCount != nil || !indices.isEmpty else { return nil }
+        var expiresAt: [Date] = []
+        for index in indices.sorted() {
+            let entry = storedAppServerCreditsPrefix + "\(index)."
+            if obj[entry + "status"] as? String == "available",
+               let date = epoch(entry + "expiresAt") {
+                expiresAt.append(date)
+            }
+        }
+        return (availableCount, expiresAt)
     }
 
     // MARK: Mapping to the shared model
@@ -746,11 +817,11 @@ enum CodexAuth {
     /// created but not logged into. This returns nil for every "can't tell"
     /// case instead, so registration can fall back to matching on email.
     static func accountId(inHome home: String?) -> String? {
-        let path = authPath(inHome: home)
-        guard let data = FileManager.default.contents(atPath: path),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tokens = root["tokens"] as? [String: Any],
-              let id = (tokens["account_id"] as? String)?
+        accountId(in: authTokens(inHome: home))
+    }
+
+    private static func accountId(in tokens: [String: Any]?) -> String? {
+        guard let id = (tokens?["account_id"] as? String)?
                   .trimmingCharacters(in: .whitespacesAndNewlines),
               !id.isEmpty else { return nil }
         return id
@@ -764,11 +835,23 @@ enum CodexAuth {
     /// JWT is decoded locally; its signature is irrelevant here because the
     /// claim only names a row and authenticates nothing.
     static func email(inHome home: String?) -> String? {
-        let path = authPath(inHome: home)
-        guard let data = FileManager.default.contents(atPath: path),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tokens = root["tokens"] as? [String: Any],
-              let idToken = tokens["id_token"] as? String else { return nil }
+        email(in: authTokens(inHome: home))
+    }
+
+    /// Take both identity fields from one file read, even if a login replaces auth.json.
+    static func profileIdentity(inHome home: String) -> (accountId: String?, email: String?) {
+        let tokens = authTokens(inHome: home)
+        return (accountId(in: tokens), email(in: tokens))
+    }
+
+    private static func authTokens(inHome home: String?) -> [String: Any]? {
+        guard let data = FileManager.default.contents(atPath: authPath(inHome: home)),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return root["tokens"] as? [String: Any]
+    }
+
+    private static func email(in tokens: [String: Any]?) -> String? {
+        guard let idToken = tokens?["id_token"] as? String else { return nil }
         let parts = idToken.split(separator: ".")
         guard parts.count >= 2 else { return nil }
         var payload = String(parts[1]).replacingOccurrences(of: "-", with: "+")

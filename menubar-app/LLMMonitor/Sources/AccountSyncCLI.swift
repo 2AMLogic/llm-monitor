@@ -379,7 +379,7 @@ enum AccountSyncCLI {
         // provider's pool tally — the record-based entry point the popover
         // tooltip and menubar marker also use (#305), so reset credits come
         // from this same row (`usage.resetCredits`). An unknown reading (e.g.
-        // an `app-server` or rollout Codex reading, or a provider whose feed
+        // a rollout or loom-live Codex reading, or a provider whose feed
         // has not landed) says "resets: unknown" — never 0, never silence
         // that reads as 0.
         let advice = ResetAdvisor.displayLine(record: usage, poolTally: poolTally, now: Date()) ?? "—"
