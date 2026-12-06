@@ -1549,7 +1549,8 @@ struct SummaryRow: View {
                 // apply to the weekly window, and every other provider's
                 // readings carry no counts, so the suffix never appears there.
                 percentText(displayUsage?.rateLimit.weekly?.usedPercent,
-                            resetCount: displayUsage?.resetCredits?.availableCount)
+                            resetCount: displayUsage.flatMap { ResetAdvisor.resets(for: $0, now: Date()).count },
+                            resetHelp: displayUsage?.claudeResets.map { ClaudeResetCredits.summaryLine($0) })
                     .frame(width: SummaryColumns.percent, alignment: .trailing)
 
                 if SummaryColumns.shows(.premium, among: visibleProviders) {
@@ -1679,7 +1680,7 @@ struct SummaryRow: View {
     /// unknown and 0 render the bare percentage, so the fixed-width column
     /// (and the row) never widens for them.
     @ViewBuilder
-    private func percentText(_ value: Double?, resetCount: Int? = nil) -> some View {
+    private func percentText(_ value: Double?, resetCount: Int? = nil, resetHelp: String? = nil) -> some View {
         if let pct = value {
             if let count = resetCount, count > 0 {
                 HStack(spacing: 2) {
@@ -1690,7 +1691,7 @@ struct SummaryRow: View {
                         .foregroundColor(.secondary)
                 }
                 .lineLimit(1)
-                .help("\(count) unused rate-limit reset\(count == 1 ? "" : "s") available")
+                .help(resetHelp ?? "\(count) unused rate-limit reset\(count == 1 ? "" : "s") available")
             } else {
                 Text("\(Int(pct))%")
                     .foregroundColor(PercentSeverity(percent: pct).color)
