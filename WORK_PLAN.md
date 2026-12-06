@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-06T10:17:52Z (snapshot; compare against live labels)_
+_Generated: 2026-12-06T12:17:50Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -43,21 +43,20 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#285**: Show each account's available usage-limit resets (weekly and per-model) alongside utilization
 - **#320**: Codex accounts show "usage unknown" on a host that no longer runs Codex, though other hosts hold fresh readings
 - **#323**: Offer an in-app "Update now" when a newer release is available
+- **#358**: Codex quota container hardening: build retry, tarball pin, partial subprocess output
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#321**: feat: mirror Codex readings from peer hosts over ssh, read-only
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#321**: feat: mirror Codex readings from peer hosts over ssh, read-only — closes #320
 - **#325**: feat: add in-app update check and one-click self-install for macOS — closes #323
 - **#340**: feat: exclude personal accounts from sync and clipboard exports — closes #338 *(held: champion merge-risk hold)*
 
@@ -66,11 +65,12 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 Issues carrying `loom:curated`.
 
 - **#249**: Opt in to selected Z.ai shared-pool seats and show sub-1% quota usage *(curated)* *(held)*
-- **#285**: Show each account's available usage-limit resets (weekly and per-model) alongside utilization *(curated)*
+- **#285**: Show each account's available usage-limit resets (weekly and per-model) alongside utilization *(curated)* *(held)*
 - **#320**: Codex accounts show "usage unknown" on a host that no longer runs Codex, though other hosts hold fresh readings *(curated)*
 - **#323**: Offer an in-app "Update now" when a newer release is available *(curated)*
 - **#338**: Per-account scope (personal | work): push/export skip personal accounts; popover marks them *(curated)*
 - **#358**: Codex quota container hardening: build retry, tarball pin, partial subprocess output *(curated)*
+- **#404**: Two seats in the same organization collapse into one account (account id = organization id) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -90,9 +90,9 @@ _None._
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 3 |
 | Held, no other bucket | 3 |
-| PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 3 |
-| Curated | 6 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 2 |
+| Curated | 7 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
