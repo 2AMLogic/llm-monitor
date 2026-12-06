@@ -231,7 +231,11 @@ manually before removing it by ID.
   feature is silently off.
 - **The image is built automatically** the first time it is missing: Alpine,
   CA certificates and the static Codex release binary, nothing else. The
-  first build downloads the Codex release from GitHub. Set
+  build downloads the Codex release from GitHub and checks it against the
+  SHA-256 pinned in the app before extracting it, so a corrupt or tampered
+  download fails the build. A failed build, a network error for example, is
+  retried after 30 minutes, then with the wait doubling up to six hours;
+  each failure is a line in `debug.log`. Set
   `LLM_MONITOR_CODEX_QUOTA_IMAGE` to run an image of your own that has
   `codex` on its `PATH`; that image is never built by the app. The image may
   be a tag or a digest reference. An existing quota container is kept while it
