@@ -233,7 +233,10 @@ manually before removing it by ID.
   CA certificates and the static Codex release binary, nothing else. The
   first build downloads the Codex release from GitHub. Set
   `LLM_MONITOR_CODEX_QUOTA_IMAGE` to run an image of your own that has
-  `codex` on its `PATH`; that image is never built by the app.
+  `codex` on its `PATH`; that image is never built by the app. The image may
+  be a tag or a digest reference. An existing quota container is kept while it
+  was created from the same reference and replaced when the reference or the
+  profile home changes.
 - **A Loom session reserves its profile even while stopped.** If
   `docker ps -a` lists either `loom-codex-session-<profile>` or the container
   named in the profile’s `.session-managed.json`, LLM Monitor leaves that
@@ -722,6 +725,29 @@ Both authenticate with the **claude.ai web session cookie**
 browser console on a logged-in claude.ai page, never from the app itself.
 Minting can't be automated either: `claude setup-token` requires interactive
 browser OAuth.
+
+#### Limit resets (`cedar_ember`, undocumented)
+
+Per-account limit resets come from the same usage call the claude.ai Usage
+page makes, with one extra query parameter (undocumented; observed
+2026-11-17, not guaranteed stable):
+
+- `GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1` with
+  `Authorization: Bearer <token>` and `anthropic-beta: oauth-2025-04-20`
+  (the claude.ai form, `GET https://claude.ai/api/organizations/{org}/usage?cedar_ember=1`,
+  is from a public report and unverified here).
+- Fields used: `cedar_ember.grants[]` with `id`, `label`, `type`
+  (`weekly`/`full`), `resets_left`, `resets_total`, `ends_at`, `usable_now`,
+  `clears[]`. Without the parameter `cedar_ember` is `null`.
+- A fleet **setup token** gets `403 OAuth token does not meet scope
+  requirement user:profile`; only a full `claude` login token works.
+
+The app never calls either endpoint and never spends a reset. Paste a saved
+body in by hand: `llm-monitor claude resets import --account <id|email> body.json`
+(or `-` for stdin). Only the grant fields above are stored. `accounts list`
+(`--json` too), `ranking.json` (`reset_credits`/`reset_advice`) and the popover
+show the count, scope and expiry with the paste's age, labelled stale when
+old; an account with no import reads `resets: unknown`.
 
 The script is defensive about known flakiness: it re-lists live tokens between
 revoke rounds and retries stragglers for up to 10 rounds, and a 403 on the
