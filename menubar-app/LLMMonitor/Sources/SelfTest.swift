@@ -3942,15 +3942,17 @@ enum SelfTest {
                 let sourceDir = dir.appendingPathComponent("source")
                 try fm.createDirectory(at: sourceDir, withIntermediateDirectories: true)
                 let path = sourceDir.appendingPathComponent("usage.db").path
-                @MainActor func export() -> CodexPeerReadings.Document? {
-                    CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: path), host: "worker-3")
+                @MainActor func export(_ targetPath: String = path) -> CodexPeerReadings.Document? {
+                    CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: targetPath), host: "worker-3")
                 }
                 expectEqual(export()?.readings.count, 0, "a missing database serves an empty document")
+                expect(!fm.fileExists(atPath: path), "querying a missing database creates nothing")
                 let iso = ISO8601DateFormatter()
                 let second = iso.string(from: Date().addingTimeInterval(-120))
                 let observed = second.replacingOccurrences(of: "Z", with: ".900Z")
                 let later = iso.string(from: Date().addingTimeInterval(-60))
 
+                // 1. Open-writer case: uncheckpointed rows live in -wal while the writer holds the DB open.
                 UsageStore(dbPath: path).ensureDatabase()
                 do {
                     let writer = try openDatabase(path)
@@ -3972,6 +3974,7 @@ enum SelfTest {
                             ('loom', ?, NULL, 97, NULL, 1, NULL),
                             ('standalone', ?, NULL, 13, NULL, 0, NULL)
                         """, observed, second, later, second, later, later, later)
+                    expect(fm.fileExists(atPath: path + "-wal"), "the open writer holds an active WAL")
                     let data = CodexCLI.readingsDocument(dbPath: path)
                     let text = String(decoding: data, as: UTF8.self)
                     expect(!text.lowercased().contains("token") && !text.contains("/pool"),
@@ -4025,13 +4028,42 @@ enum SelfTest {
                         expect(line.contains("weekly 43%") && line.contains("via worker-3"),
                                "the recipient displays the Loom reading despite the newer standalone namesake")
                     }
+
+                    // Flush the WAL into usage.db before closing so the sidecar-free copy below holds every row.
+                    try writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 }
-                let filesBefore = try fm.contentsOfDirectory(atPath: sourceDir.path)
-                expectEqual(filesBefore, ["usage.db"], "the closed WAL database has checkpointed")
+
+                // 2. Closed in-place database (Apple's libsqlite3 keeps persistent -wal/-shm on close;
+                //    Linux unlinks them — either way, exporting must serve 43% and leave the dir untouched).
+                let closedBefore = try fm.contentsOfDirectory(atPath: sourceDir.path).sorted()
                 expectEqual(export()?.readings.first?.rateLimit.weekly?.usedPercent, 43,
-                            "a checkpointed WAL database still serves its latest usable reading")
-                let filesAfter = try fm.contentsOfDirectory(atPath: sourceDir.path)
-                expectEqual(filesAfter, filesBefore, "exporting the closed database creates no WAL or SHM file")
+                            "a closed WAL database still serves its latest usable reading")
+                let closedAfter = try fm.contentsOfDirectory(atPath: sourceDir.path).sorted()
+                expectEqual(closedAfter, closedBefore,
+                            "exporting the closed in-place database leaves its directory unchanged")
+
+                // 3. Checkpointed, sidecar-free WAL database (exercises the no-sidecar path on macOS too).
+                let checkpointedPath = try copyDatabase(from: path, into: dir, named: "checkpointed", withWAL: false)
+                let checkpointedDir = (checkpointedPath as NSString).deletingLastPathComponent
+                let filesBefore = try fm.contentsOfDirectory(atPath: checkpointedDir).sorted()
+                expectEqual(filesBefore, ["usage.db"], "the checkpointed WAL fixture has no sidecar files")
+                expectEqual(export(checkpointedPath)?.readings.first?.rateLimit.weekly?.usedPercent, 43,
+                            "a checkpointed sidecar-free WAL database serves its latest usable reading")
+                if let cli = resolveCLIBinary() {
+                    let coldStub = try writeStub(in: dir, name: "ssh-cold", body: """
+                        #!/bin/sh
+                        export \(reentryGuardEnvKey)=1
+                        exec \(AccountSyncRemote.shellQuote(cli)) codex readings --db \(AccountSyncRemote.shellQuote(checkpointedPath))
+                        """)
+                    let coldDoc = runBlockingDocument({
+                        await CodexPeerReadings.run(host: "worker-3", sshBinary: coldStub)
+                    })
+                    expectEqual(coldDoc?.readings.first?.rateLimit.weekly?.usedPercent, 43,
+                                "SSH export reads the checkpointed sidecar-free WAL database")
+                }
+                let filesAfter = try fm.contentsOfDirectory(atPath: checkpointedDir).sorted()
+                expectEqual(filesAfter, filesBefore,
+                            "exporting the checkpointed database creates no WAL or SHM file")
             }
         } catch {
             expect(false, "peer export fixture failed: \(error)")
