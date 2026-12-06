@@ -5650,8 +5650,14 @@ enum SelfTest {
                 /// account row, then `writeSnapshotToDB`'s exact write.
                 @MainActor
                 func archive(_ accountId: String, email: String, reply: String) throws {
+                    // The capture's static weekly reset is long past; an expired
+                    // window is dropped as unknown, so move it ahead of the
+                    // observation like a live reading's would be.
+                    let liveReset = Int(liveNow.addingTimeInterval(4 * 86400).timeIntervalSince1970.rounded(.down))
+                    let live = reply.replacingOccurrences(
+                        of: "\"resetsAt\":1785967226", with: "\"resetsAt\":\(liveReset)")
                     let snapshot = try CodexAppServerClient.snapshot(
-                        accountResult: nil, rateLimitsResult: Data(reply.utf8))
+                        accountResult: nil, rateLimitsResult: Data(live.utf8))
                     try db.run("""
                         INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider)
                         VALUES (?, ?, ?, 'pro', ?, 0, 'openai')
