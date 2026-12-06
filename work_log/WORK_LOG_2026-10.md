@@ -2,6 +2,11 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-05
+
+- **PR #237**: feat(ui): say why a stale or never-read row is blank
+- **PR #241**: fix: keep a stored 401 sticky and stop treating a missing credential as one
+- **PR #240**: fix: persist 401 poll failures and export revoked credentials as blocked
 ### 2026-10-03
 
 - **Issue #238** (closed): Second launch of LLMMonitor should not start a second instance

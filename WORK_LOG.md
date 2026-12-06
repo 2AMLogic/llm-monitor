@@ -12,6 +12,22 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-06
+
+- **PR #393**: feat: read app-server reset credits with per-credit expiry into ResetAdvisor
+- **PR #356**: Read Codex quota through persistent per-profile containers
+- **Issue #392** (closed): Codex app-server readings drop reset credits: parse rateLimitResetCredits, including each credit's expiry
+- **Issue #379** (closed): Loom config resolver exits 126 once defaults.json is over 128 KB; create-pr.sh stops after the push
+
+### 2026-12-05
+
+- **PR #401**: docs: backfill CHANGELOG Unreleased entries since 2.2.0
+- **PR #402**: docs: refresh roadmap for 2.2.0 prep and current issue states
+- **Issue #397** (closed): Backfill CHANGELOG [Unreleased] with the user-visible fixes and feature merged since 2026-11-23
+- **Issue #399** (closed): Refresh docs/ROADMAP.md: all three Now items and most of "Blocked and waiting" are done or closed
+- **Issue #400** (closed): Refresh docs/ROADMAP.md: all three Now items and most of "Blocked and waiting" are done or closed
+- **Issue #398** (closed): Backfill CHANGELOG [Unreleased] with the user-visible fixes and feature merged since 2026-11-23
+
 ### 2026-12-03
 
 - **PR #371**: feat: register Loom Codex profiles discovered mid-run on the poll tick
@@ -161,8 +177,3 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 - **Issue #243** (closed): Calibration alert: replace menu-bar dot with popover footer notice; ignore near-empty token days
 - **PR #244**: Calibration alert: popover footer notice; ignore near-empty token days (#243)
 
-### 2026-10-05
-
-- **PR #237**: feat(ui): say why a stale or never-read row is blank
-- **PR #241**: fix: keep a stored 401 sticky and stop treating a missing credential as one
-- **PR #240**: fix: persist 401 poll failures and export revoked credentials as blocked
