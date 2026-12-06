@@ -911,11 +911,15 @@ struct UsagePopoverView: View {
                 // **Personal accounts (#338) are never removed**: Copy omits
                 // them, so their absence from a paste is not a request to
                 // delete them (see `PasteReplacement`).
-                let toRemove = PasteReplacement.accountsToRemove(from: store.accounts, results: results)
-                for account in toRemove { removeAccount(account) }
-                if !toRemove.isEmpty { store.loadFromDatabase() }
+                let candidates = PasteReplacement.accountsToRemove(from: store.accounts, results: results)
+                var removed = 0
+                for account in candidates {
+                    if store.deleteAccount(accountId: account.id, preservingPersonal: true) {
+                        removed += 1
+                    }
+                }
 
-                let removedNote = toRemove.isEmpty ? "" : " · removed \(toRemove.count)"
+                let removedNote = removed == 0 ? "" : " · removed \(removed)"
                 flashTransferStatus("Imported \(ok) of \(results.count)\(removedNote)")
             }
         }

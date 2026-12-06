@@ -1872,22 +1872,20 @@ class UsageStore: ObservableObject {
     /// a partial delete strands a plaintext OAuth token that nothing in the
     /// app can see (every UI/export query joins through `accounts`), so it is
     /// never rotated and never revoked.
-    func deleteAccount(accountId: String) {
+    @discardableResult
+    func deleteAccount(accountId: String, preservingPersonal: Bool = false) -> Bool {
         do {
-            guard FileManager.default.fileExists(atPath: dbPath) else {
-                return
-            }
+            guard FileManager.default.fileExists(atPath: dbPath) else { return false }
 
             let db = try openDatabase(dbPath)
-            try UsageStore.deleteAccountRows(db, accountId: accountId)
-
-            // Reload to reflect the change
+            let removed = try UsageStore.deleteAccountRows(db, accountId: accountId, preservingPersonal: preservingPersonal)
             loadFromDatabase()
-
+            return removed
         } catch {
             DispatchQueue.main.async {
                 self.error = "Failed to remove account: \(error.localizedDescription)"
             }
+            return false
         }
     }
 
@@ -1898,9 +1896,19 @@ class UsageStore: ObservableObject {
     // Pure function of its arguments — touches no instance/class main-actor
     // state, matching `mergeAccountRow`, so the row-level work stays callable
     // from non-UI contexts.
-    private nonisolated static func deleteAccountRows(_ db: Connection, accountId: String) throws {
+    private nonisolated static func deleteAccountRows(
+        _ db: Connection, accountId: String, preservingPersonal: Bool
+    ) throws -> Bool {
         do {
-            try db.execute("BEGIN")
+            // A separate process can change scope after Paste selects its candidates.
+            // Hold the write lock from this check through the last delete.
+            try db.execute("BEGIN IMMEDIATE")
+            if preservingPersonal,
+               try db.scalar("SELECT 1 FROM accounts WHERE id = ? AND scope IS NOT ?",
+                             accountId, AccountScope.personal.rawValue) == nil {
+                try db.execute("ROLLBACK")
+                return false
+            }
             try db.run("DELETE FROM usage_history WHERE account_id = ?", accountId)
             try db.run("DELETE FROM probe_snapshots WHERE account_id = ?", accountId)
             try db.run("DELETE FROM named_limits WHERE account_id = ?", accountId)
@@ -1913,7 +1921,9 @@ class UsageStore: ObservableObject {
             try db.run("DELETE FROM settings WHERE key = ? AND value = ?",
                        primaryAccountSettingKey, accountId)
             try db.run("DELETE FROM accounts WHERE id = ?", accountId)
+            let removed = try db.scalar("SELECT changes()") as? Int64 == 1
             try db.execute("COMMIT")
+            return removed
         } catch {
             try? db.execute("ROLLBACK")
             throw error

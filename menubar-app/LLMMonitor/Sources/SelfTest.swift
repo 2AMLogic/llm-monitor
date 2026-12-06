@@ -157,6 +157,7 @@ enum SelfTest {
         ("AccountScopeTransfers", { testAccountScopeTransfers() }),
         ("AccountScopePull", { testAccountScopePull() }),
         ("AccountScopePasteKeepsPersonal", { testAccountScopePasteKeepsPersonal() }),
+        ("AccountScopePasteRechecksScope", { testAccountScopePasteRechecksScope() }),
         ("AccountSyncExcludesOpenAIAccounts", { testAccountSyncExcludesOpenAIAccounts() }),
         ("AccountSyncExportHasUniqueEmailsAndNoOpenAI", { testAccountSyncExportHasUniqueEmailsAndNoOpenAI() }),
         ("AccountImportCreatesMissingDatabase", { testAccountImportCreatesMissingDatabase() }),
@@ -8871,6 +8872,48 @@ enum SelfTest {
         declared.identityOnly = true
         expectEqual(PasteReplacement.accountsToRemove(from: accounts, results: [declared]).count, 0,
                     "identity-only paste removes nothing")
+    }
+
+    private static func testAccountScopePasteRechecksScope() {
+        withSelfTestTempDir("paste-scope") { dir in
+            do {
+                let path = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: path)
+                store.ensureDatabase()
+                let writer = try openDatabase(path)
+                try writer.execute("""
+                    INSERT INTO accounts (id) VALUES ('home'), ('old-work'), ('gone');
+                    INSERT INTO oauth_credentials (account_id, label, created_at, updated_at)
+                    VALUES ('home', 'fixture', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+                    INSERT INTO usage_history (account_id, timestamp) VALUES ('home', '2026-06-01T00:00:00Z');
+                    """)
+                store.loadFromDatabase()
+                let results = [EnvImportResult(email: "work@example.test", success: true, error: nil)]
+                let candidates = PasteReplacement.accountsToRemove(from: store.accounts, results: results)
+                expectEqual(candidates.map { $0.id }.sorted(), ["gone", "home", "old-work"],
+                            "all three omitted work accounts are initially eligible")
+
+                // Commit both external changes after selection and before Paste starts deleting.
+                try writer.run("UPDATE accounts SET scope = 'personal' WHERE id = 'home'")
+                try writer.run("DELETE FROM accounts WHERE id = 'gone'")
+                let removed = candidates.filter { store.deleteAccount(accountId: $0.id, preservingPersonal: true) }
+                expectEqual(removed.map { $0.id }, ["old-work"], "only the committed work deletion counts")
+                expectEqual(try writer.scalar("SELECT scope FROM accounts WHERE id = 'home'") as? String,
+                            "personal", "Paste keeps the newly personal account")
+                expectEqual(try writer.scalar("SELECT label FROM oauth_credentials WHERE account_id = 'home'") as? String,
+                            "fixture", "Paste keeps its credential")
+                expectEqual(try writer.scalar("SELECT COUNT(*) FROM usage_history WHERE account_id = 'home'") as? Int64,
+                            1, "Paste keeps its usage history")
+                expectEqual(try writer.scalar("SELECT COUNT(*) FROM accounts WHERE id = 'old-work'") as? Int64,
+                            0, "Paste still removes the omitted work account")
+
+                store.deleteAccount(accountId: "home")
+                expectEqual(try writer.scalar("SELECT COUNT(*) FROM accounts WHERE id = 'home'") as? Int64,
+                            0, "explicit Remove can delete a personal account")
+            } catch {
+                expect(false, "Paste scope recheck threw: \(error)")
+            }
+        }
     }
 
     private static func testAccountScopePull() {

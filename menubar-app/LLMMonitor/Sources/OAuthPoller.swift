@@ -160,8 +160,8 @@ struct EnvImportResult {
     var identityOnly: Bool = false
 }
 
-/// Paste Accounts' replace semantics, as one pure rule (#338). The view only
-/// executes the answer, so a regression test can pin it without SwiftUI.
+/// Selects removal candidates for Paste Accounts (#338). The store rechecks
+/// each candidate's scope under the write lock before deleting it.
 enum PasteReplacement {
     /// Accounts a paste removes: those of a provider the paste described with
     /// a credentialed entry, whose email the paste does not list. A
