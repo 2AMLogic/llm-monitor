@@ -3258,6 +3258,32 @@ enum SelfTest {
                 .expiresSoon,
                 "the 48 h notice fires for an app-server credit regardless of usage")
 
+            // #392: usable needs BOTH a positive reported count and an
+            // unexpired available credit. Only the count varies below, with
+            // the same 98%-spent weekly window, healthy pool and 10-day expiry
+            // as the positive control above.
+            let countOnly = try storedCredits(rateLimitsFixture(resetCredits:
+                "{\"credits\":[" + credit("available", expiresAt: Int(recordedExpiresAt)) + "]}"))
+            let zeroCount = try storedCredits(rateLimitsFixture(resetCredits:
+                "{\"availableCount\":0,\"credits\":["
+                + credit("available", expiresAt: Int(recordedExpiresAt)) + "]}"))
+            let zeroResets = ResetAdvisor.resets(from: zeroCount, now: expiringNow)
+            expectEqual(zeroResets.usableNow, false, "a reported count of 0 is not usable, whatever the entries say")
+            expectEqual(zeroResets.count, 0, "the reported 0 is preserved")
+            expectEqual(zeroResets.endsAt, nil as Date?, "a zero count advertises no expiry")
+            expectEqual(ResetAdvisor.advise(usage: spentUsage, resets: zeroResets, pool: healthy, now: expiringNow).state,
+                        .none, "a zero count advises nothing")
+            let missingResets = ResetAdvisor.resets(from: countOnly, now: expiringNow)
+            expectEqual(missingResets.usableNow, nil as Bool?, "a missing count leaves usability unknown, never usable")
+            expectEqual(missingResets.count, nil as Int?, "a missing count stays unknown, never 0")
+            expect(!missingResets.isKnown, "a reading with entries but no count is unknown")
+            expectEqual(ResetAdvisor.advise(usage: spentUsage, resets: missingResets, pool: healthy, now: expiringNow).state,
+                        .none, "a missing count advises nothing")
+            expectEqual(
+                ResetAdvisor.advise(usage: farUsage, resets: ResetAdvisor.resets(from: zeroCount, now: useNow),
+                                    pool: ResetAdvisor.Pool(usableFraction: 0.5), now: useNow).state,
+                .none, "rule 1 also needs the positive count")
+
             // Mixed statuses and expiries at one fixed instant: lapsed,
             // exactly now, non-available, two future, and an index missing
             // either status or expiry. The earliest strictly-future

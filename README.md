@@ -1120,8 +1120,9 @@ atomically, so a reader never sees a partial document.
   present only when there is something to advise; `expires_at` only when the
   reading reports the reset's own expiry — a `codex app-server` credit does
   (#392), the `wham/usage` shape does not. For the `app-server` shape, which
-  reports no applicable count, an `available` credit whose expiry is still in
-  the future is read as usable now; that is this app's reading of the
+  reports no applicable count, a reported `availableCount` above zero **and**
+  an `available` credit whose expiry is still in the future are both required
+  to read it as usable now (a zero or missing count advises nothing); that is this app's reading of the
   provider's own status word, unverified by spending one. It is read-only
   advice: the app never spends a reset. `schema` stays **1**.
 

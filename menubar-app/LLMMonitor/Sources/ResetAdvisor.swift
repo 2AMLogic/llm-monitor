@@ -155,11 +155,12 @@ enum ResetAdvisor {
     ///   count is absent), and `endsAt` stays nil.
     /// - `codex app-server` (codex-cli 0.171) reports each credit's own
     ///   `status` and `expiresAt` and **no** applicable count, so usability
-    ///   is **inferred**: an `available` credit whose expiry is strictly
-    ///   after `now` is taken as spendable, and `endsAt` is the earliest such
-    ///   expiry. The reported `availableCount` is the count whatever the
-    ///   expiries say — a reading whose credits have all lapsed keeps its
-    ///   count, reports nothing usable, and advises nothing.
+    ///   is **inferred**: it needs a reported `availableCount` > 0 **and** an
+    ///   `available` credit whose expiry is strictly after `now`; `endsAt` is
+    ///   the earliest such expiry. A zero count reports nothing usable, a
+    ///   missing count is unknown (`usableNow` nil), and a reading whose
+    ///   credits have all lapsed keeps its count, reports nothing usable, and
+    ///   advises nothing.
     ///
     /// That inference is this app's reading of the provider's own `status`
     /// word — no reset has been spent to confirm it — so it gates advice
@@ -171,10 +172,20 @@ enum ResetAdvisor {
             return Resets(usableNow: nil, count: nil, endsAt: nil)
         }
         if let expiries = credits.availableExpiresAt {
+            // Usable needs BOTH inputs (#392): a positive reported count and
+            // an unexpired `available` credit. A zero count reports nothing
+            // usable whatever the entries say; a missing count is unknown,
+            // never "usable" — the same absent-is-unknown rule as `wham`.
+            guard let count = credits.availableCount else {
+                return Resets(usableNow: nil, count: nil, endsAt: nil)
+            }
             let unexpired = expiries.filter { $0 > now }
+            guard count > 0 else {
+                return Resets(usableNow: false, count: count, endsAt: nil)
+            }
             return Resets(
                 usableNow: !unexpired.isEmpty,
-                count: credits.availableCount,
+                count: count,
                 endsAt: unexpired.min()
             )
         }
