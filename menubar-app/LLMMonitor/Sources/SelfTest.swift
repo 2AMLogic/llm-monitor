@@ -3060,6 +3060,34 @@ enum SelfTest {
                     .replace("abc123"), "a moved profile root replaces the container")
         expectEqual(installation.action(existing: nil, home: "/p/agent-3", image: "img:1"),
                     .create, "a profile with no container gets one")
+
+        // `docker ps` renders a digest-pinned image as a short digest unless
+        // `--no-trunc` is passed (measured on a worker: `6cbf5a8e1a8a`), so
+        // the listing's image is display only. `action` compares the
+        // reference the container was created from, which `docker container
+        // inspect` reports whatever the listing displays (#357).
+        let registry = "221082181346.dkr.ecr.us-east-1.amazonaws.com/2am/loom-worker-session"
+        let digest = registry + "@sha256:6cbf5a8e1a8a8a20c8cce0a6c502596eec7548bb49b13b04f30d0994e49923d8"
+        let otherDigest = registry + "@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        let pinned = CodexQuotaContainer.ContainerInfo(
+            id: "abc123", name: name, state: "running", image: "6cbf5a8e1a8a", home: "/p/agent-1", owner: owner)
+        expectEqual(CodexQuotaContainer.inspectArguments(id: "abc123"),
+                    ["container", "inspect", "--format", "{{.Config.Image}}", "abc123"],
+                    "the create-time reference is read from the container itself, by its listed ID")
+        expectEqual(CodexQuotaContainer.parseCreatedImage(digest + "\n"), digest,
+                    "the reference is taken verbatim, without the trailing newline")
+        expectEqual(CodexQuotaContainer.parseCreatedImage(" \n"), nil, "an empty reference is no answer")
+        let inspected = pinned.created(from: digest)
+        expectEqual(inspected.image, digest, "inspection supplies the image the listing shortened")
+        expectEqual(inspected.id, "abc123", "…and changes nothing else about the row")
+        expectEqual(installation.action(existing: inspected, home: "/p/agent-1", image: digest),
+                    .none, "a digest-pinned container is kept once its create-time reference is known")
+        expectEqual(installation.action(existing: inspected, home: "/p/agent-1", image: otherDigest),
+                    .replace("abc123"), "a different configured digest replaces it")
+        expectEqual(installation.action(
+            existing: pinned.created(from: digest), home: "/elsewhere/agent-1", image: digest),
+            .replace("abc123"), "a different profile home replaces it, digest or not")
+
         var checkedHomes: [String] = []
         let plan = installation.plan(homes: homes, containers: listed) { home in
             checkedHomes.append(home)
@@ -3138,6 +3166,10 @@ enum SelfTest {
                 let listing = dir.appendingPathComponent("listing")
                 let afterCreate = dir.appendingPathComponent("after-create")
                 let afterExec = dir.appendingPathComponent("after-exec")
+                // What `docker container inspect` reports as each container's
+                // create-time reference, and a marker that makes it fail.
+                let createdImage = dir.appendingPathComponent("created-image")
+                let inspectFailure = dir.appendingPathComponent("inspect-fails")
                 let stoppedHome = profileRoot.appendingPathComponent("reserved-stopped").path
                 let reserved = [
                     "aaa111\tloom-codex-session-reserved-running\trunning\tloom:1\t",
@@ -3155,6 +3187,7 @@ enum SelfTest {
                 }
                 try writeListing(initial, to: listing)
                 try writeListing(provisioned, to: afterCreate)
+                try Data("img:1\n".utf8).write(to: createdImage)
                 let oneLine: (String) -> String = { $0.replacingOccurrences(of: "\n", with: "") }
                 let rateReply = dir.appendingPathComponent("rate-reply")
                 @MainActor func writeRateReply(reset: Date) throws {
@@ -3170,6 +3203,10 @@ enum SelfTest {
                   ps)
                     [ "$2" = "-a" ] || exit 1
                     cat '\(listing.path)' ;;
+                  container)
+                    [ "$2" = "inspect" ] || exit 1
+                    [ -f '\(inspectFailure.path)' ] && exit 1
+                    cat '\(createdImage.path)' ;;
                   rm|start) exit 0 ;;
                   run) cp '\(afterCreate.path)' '\(listing.path)' && echo abc123 ;;
                   exec)
@@ -3263,12 +3300,124 @@ enum SelfTest {
                 expect(try onlyListedContainers(), "a foreign replacement with the same mount is never probed")
 
                 let outdated = "ddd333\tllm-monitor-codex-quota-agent-1\trunning\timg:old\t\(home)\t\(owner)"
+                // Whether a container is outdated is decided by the reference it
+                // was created from, not by what the listing displays.
+                try Data("img:old\n".utf8).write(to: createdImage)
                 try writeListing(reserved + [outdated, foreignOrphan], to: listing)
                 try Data().write(to: URL(fileURLWithPath: log))
                 expectEqual(refresh(environment: environment), 1, "a labeled, outdated quota container is replaced")
                 let removals = try String(contentsOfFile: log, encoding: .utf8)
                     .split(whereSeparator: \.isNewline).filter { $0.hasPrefix("rm ") }
                 expectEqual(removals, ["rm -f ddd333"], "only the verified ID is removed during replacement")
+                expect(try String(contentsOfFile: log, encoding: .utf8)
+                        .contains("container inspect --format {{.Config.Image}} ddd333"),
+                        "the existing container's own reference is what was compared")
+
+                // #357: the reference a container was created from is read
+                // from the container itself, so a listing that shows only a
+                // short digest (how `docker ps` renders one without
+                // `--no-trunc`) is still matched; comparing the listing alone
+                // would replace it on every cycle.
+                let registry = "221082181346.dkr.ecr.us-east-1.amazonaws.com/2am/loom-worker-session"
+                let digest = registry + "@sha256:6cbf5a8e1a8a8a20c8cce0a6c502596eec7548bb49b13b04f30d0994e49923d8"
+                let otherDigest = registry + "@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                let quotaName = "llm-monitor-codex-quota-agent-1"
+                let runningHome = profileRoot.appendingPathComponent("reserved-running").path
+                let inspectCommand = "container inspect --format {{.Config.Image}} abc123"
+                func quotaRow(_ state: String, image: String, home mountedHome: String) -> String {
+                    "abc123\t\(quotaName)\t\(state)\t\(image)\t\(mountedHome)\t\(owner)"
+                }
+                func logLines() throws -> [String] {
+                    try String(contentsOfFile: log, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+                }
+                func truncateLog() throws { try Data().write(to: URL(fileURLWithPath: log)) }
+                // One `reconcile` pass over a listing, planned as the poller
+                // plans it: every registered profile names its container.
+                @MainActor func reconcilePass(
+                    _ rows: [String], image: String
+                ) -> (ready: [String], failures: [String: String])? {
+                    blockOnQuotaProbe {
+                        let containers = CodexQuotaContainer.parseContainerList(rows.joined(separator: "\n")) ?? [:]
+                        let plan = installation.plan(
+                            homes: [home, runningHome, stoppedHome], containers: containers)
+                        return await installation.reconcile(
+                            docker: stub, image: image, plan: plan, containers: containers)
+                    }
+                }
+
+                // Pass one: nothing exists yet, so the configured reference is used as given.
+                try Data((digest + "\n").utf8).write(to: createdImage)
+                try truncateLog()
+                let firstPass = reconcilePass(reserved, image: digest)
+                expectEqual(firstPass?.ready, [home], "the first pass creates the digest-pinned container")
+                expectEqual(firstPass?.failures, [:], "…without recording a failure")
+                // Pass two: the listing shows only the short digest.
+                let pinnedRow = quotaRow("running", image: "6cbf5a8e1a8a", home: home)
+                let secondPass = reconcilePass(reserved + [pinnedRow], image: digest)
+                expectEqual(secondPass?.ready, [home], "the second pass accepts the running container as ready")
+                expectEqual(secondPass?.failures, [:], "…without recording a failure")
+                let twoPasses = try logLines()
+                expectEqual(twoPasses.filter { $0.hasPrefix("run -d") }.count, 1,
+                            "one container is created across both passes")
+                expectEqual(twoPasses.filter { $0.hasPrefix("rm ") }.count, 0, "and none is removed")
+                expectEqual(twoPasses.filter { $0 == inspectCommand }.count, 1,
+                            "only the existing container is inspected; an absent one is created directly")
+
+                // A stopped container with the matching reference and home starts in place.
+                try truncateLog()
+                let stoppedPass = reconcilePass(
+                    reserved + [quotaRow("exited", image: "6cbf5a8e1a8a", home: home)], image: digest)
+                expectEqual(stoppedPass?.ready, [home],
+                            "a stopped container with the matching reference and home is started")
+                expectEqual(try logLines(), [inspectCommand, "start abc123"],
+                            "it is started in place, neither removed nor recreated")
+
+                // A different configured digest, or a different profile home, replaces it.
+                let replacedCases: [(rows: [String], image: String, label: String)] = [
+                    (reserved + [pinnedRow], otherDigest, "a different configured digest"),
+                    (reserved + [quotaRow("running", image: "6cbf5a8e1a8a", home: "/elsewhere/agent-1")],
+                     digest, "a different profile home"),
+                ]
+                for replacedCase in replacedCases {
+                    try truncateLog()
+                    let replacedPass = reconcilePass(replacedCase.rows, image: replacedCase.image)
+                    expectEqual(replacedPass?.ready, [home], "\(replacedCase.label) still brings the profile up")
+                    let replaced = try logLines()
+                    expectEqual(Array(replaced.prefix(2)), [inspectCommand, "rm -f abc123"],
+                                "\(replacedCase.label): the existing container is inspected, then removed by its listed ID")
+                    expect(replaced.count == 3
+                           && replaced[2].hasPrefix("run -d --init --restart unless-stopped --name \(quotaName)")
+                           && replaced[2].hasSuffix(" \(replacedCase.image) sleep infinity"),
+                           "\(replacedCase.label): it is recreated from the configured reference, nothing else")
+                }
+
+                // Matching tags go on reusing their container, built-in or override.
+                for tag in ["img:1", CodexQuotaContainer.builtInImage] {
+                    try Data((tag + "\n").utf8).write(to: createdImage)
+                    try truncateLog()
+                    let taggedPass = reconcilePass(
+                        reserved + [quotaRow("running", image: tag, home: home)], image: tag)
+                    expectEqual(taggedPass?.ready, [home], "a matching \(tag) container stays ready")
+                    expectEqual(taggedPass?.failures, [:], "…without recording a failure")
+                    expectEqual(try logLines(), [inspectCommand],
+                                "a matching \(tag) costs one inspection and no lifecycle command")
+                }
+
+                // An inspection that fails leaves the container in place and
+                // records a failure for the profile instead of guessing.
+                try Data((digest + "\n").utf8).write(to: createdImage)
+                try Data().write(to: inspectFailure)
+                try truncateLog()
+                let unreadablePass = reconcilePass(reserved + [pinnedRow], image: digest)
+                expectEqual(unreadablePass?.ready, [], "a container whose reference cannot be read is not probed")
+                expectEqual(unreadablePass?.failures.keys.sorted(), [home], "the profile records a failure")
+                expectEqual(try logLines(), [inspectCommand],
+                            "it is left in place: nothing is started, created or removed")
+                if let reason = unreadablePass?.failures[home] {
+                    expect(!reason.contains(home), "the failure never carries the home path")
+                }
+                try FileManager.default.removeItem(at: inspectFailure)
+                try Data("img:1\n".utf8).write(to: createdImage)
 
                 let marker = URL(fileURLWithPath: home).appendingPathComponent(".session-managed.json")
                 try Data("{}".utf8).write(to: marker)
