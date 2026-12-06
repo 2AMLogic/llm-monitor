@@ -102,12 +102,13 @@ import Foundation
 /// spends resets by hand; nothing in this app calls anything that spends one.
 ///
 /// The key is **omitted entirely** when the advice is `none` or the reading
-/// carries no reset-credit data at all (unknown — e.g. an `app-server` or
-/// rollout reading, a non-OpenAI account until its feed lands) — absence is
+/// carries no reset-credit data at all (unknown — e.g. a rollout / loom-live
+/// reading, a non-OpenAI account until its feed lands) — absence is
 /// "nothing to advise" or "unknown", never 0. `expires_at` is present only
-/// when the reading reports the reset's own expiry (Codex reports none, so
-/// until the Claude feed (#285) lands it never appears). Additive within
-/// schema 1 like every other optional key here.
+/// when the reading reports the reset's own expiry: a `codex app-server`
+/// credit carries one (#392), the `wham/usage` shape does not, and the Claude
+/// feed (#285) will. Additive within schema 1 like every other optional key
+/// here.
 enum RankingExporter {
     static let schemaVersion = 1
 
@@ -344,13 +345,16 @@ enum RankingExporter {
         if let w = normalizedISO(reading.weeklyReset) { resets["7d"] = w }
         if !resets.isEmpty { obj["resets"] = resets }
 
-        // reset_credits (#298): the unused Codex limit resets the latest
-        // reading carried (`wham/usage`'s `rate_limit_reset_credits`, archived
-        // verbatim in `raw_data`). Additive within schema 1 on the same
-        // reasoning as `absent`: the object is omitted entirely when the
-        // reading carries none, and each count omitted when unknown — absence
-        // is "unknown", never 0. Non-OpenAI and `app-server`/rollout readings
-        // never carry the object, so they simply omit it.
+        // reset_credits (#298, #392): the unused Codex limit resets the
+        // latest reading carried, archived verbatim in `raw_data` —
+        // `wham/usage`'s `rate_limit_reset_credits` (both counts) or
+        // `codex app-server`'s `rateLimitResetCredits` (count only; that
+        // shape reports no applicable count). Additive within schema 1 on
+        // the same reasoning as `absent`: the object is omitted entirely
+        // when the reading carries none, and each count omitted when
+        // unknown — absence is "unknown", never 0. Non-OpenAI and
+        // rollout/loom-live readings never carry the object, so they simply
+        // omit it.
         if let credits = reading.resetCredits {
             var resetCredits: [String: Any] = [:]
             if let available = credits.availableCount { resetCredits["available_count"] = available }
@@ -395,15 +399,20 @@ enum RankingExporter {
         from reading: AccountStatusReading,
         pool: ResetAdvisor.Pool
     ) -> ResetAdvisor.Advice {
-        ResetAdvisor.advise(
+        // One instant for the mapping and the rule (#392): the app-server
+        // shape's per-credit expiries are filtered against `now` when the
+        // reading is mapped, so a second clock read here could judge a
+        // different credit than the one the mapping selected.
+        let now = Date()
+        return ResetAdvisor.advise(
             usage: ResetAdvisor.Usage(
                 weeklyUsedPercent: reading.weeklyPercent,
                 weeklyResetsAt: UsageRecord.parseISO(reading.weeklyReset),
                 sessionUsedPercent: reading.sessionPercent
             ),
-            resets: ResetAdvisor.resets(from: reading.resetCredits),
+            resets: ResetAdvisor.resets(from: reading.resetCredits, now: now),
             pool: pool,
-            now: Date()
+            now: now
         )
     }
 
@@ -420,9 +429,9 @@ enum RankingExporter {
         let sessionReset: String?
         let weeklyReset: String?
         let updatedAt: String?
-        /// The unused Codex limit resets the latest reading carried (#298);
-        /// `nil` is "unknown", never 0. Non-OpenAI and `app-server`/rollout
-        /// readings never carry credits.
+        /// The unused Codex limit resets the latest reading carried (#298,
+        /// #392); `nil` is "unknown", never 0. Non-OpenAI and
+        /// rollout/loom-live readings never carry credits.
         let resetCredits: OpenAIUsageResponse.ResetCredits?
 
         /// The reading as a minimal `UsageRecord`, for pool-eligibility
@@ -489,10 +498,11 @@ enum RankingExporter {
             credentialRejected: credential.rejected
         )
 
-        // reset credits (#298): the unused Codex limit resets the latest
-        // reading carried (`wham/usage`'s `rate_limit_reset_credits`, archived
-        // verbatim in `raw_data`). `nil` is "unknown", never 0. Non-OpenAI and
-        // `app-server`/rollout readings never carry credits.
+        // reset credits (#298, #392): the unused Codex limit resets the
+        // latest reading carried — `wham/usage`'s `rate_limit_reset_credits`
+        // or `codex app-server`'s `rate_limits.rateLimitResetCredits`,
+        // archived verbatim in `raw_data`. `nil` is "unknown", never 0.
+        // Non-OpenAI and rollout/loom-live readings never carry credits.
         let resetCredits = OpenAIUsageResponse.parseStoredReading(rawData).credits
 
         return AccountStatusReading(

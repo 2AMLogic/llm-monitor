@@ -425,11 +425,8 @@ enum CodexCLI {
                         print(resetLine)
                     }
                     if account.isSnapshotOnly, let profileHome = account.codexHome {
-                        let summary = snapshotSummary(
-                            home: profileHome,
-                            stored: poller.latestCodexReading(accountId: account.accountId)
-                        )
-                        print("  → \(summary)")
+                        let stored = store.latestStoredCodexReading(accountId: account.accountId)
+                        print("  → \(snapshotSummary(home: profileHome, stored: stored))")
                     }
                     if account.isAbsent {
                         let remediation = account.provisionLabel.map {
@@ -486,15 +483,18 @@ enum CodexCLI {
         dispatchMain()
     }
 
-    /// One line describing an account's unused limit resets (#298), parsed
-    /// from its latest stored reading (`wham/usage`'s
-    /// `rate_limit_reset_credits`, archived in `usage_history.raw_data`).
+    /// One line describing an account's unused limit resets (#298, #392),
+    /// parsed from its latest stored reading — `wham/usage`'s
+    /// `rate_limit_reset_credits` or `codex app-server`'s
+    /// `rateLimitResetCredits`, archived in `usage_history.raw_data`.
     /// nil when the reading carried no counts — an account with no
     /// reset-credit reading prints nothing extra. The count is labeled
     /// "unused" because that is all the wire states; what spending one does
     /// is unverified, so the line claims nothing beyond the count. A reached
     /// limit with an applicable reset is called out, since that is the one
-    /// case where a reset is spendable right now.
+    /// case where a reset is spendable right now (the `wham` shape only —
+    /// `app-server` reports no applicable count; its per-credit expiry
+    /// reaches the RESET ADVICE column instead).
     static func resetCreditsSummary(_ reading: OpenAIUsageResponse.StoredResetCredits?) -> String? {
         guard let credits = reading?.credits else { return nil }
         var parts: [String] = []
@@ -509,54 +509,90 @@ enum CodexCLI {
         return "  → " + parts.joined(separator: " · ")
     }
 
-    /// One line describing a Loom profile's latest rate-limit picture, from
-    /// whichever source this host knows to be freshest (#320): a stored
-    /// reading newer than the local rollout snapshot (usually a peer's, but
-    /// also this host's own live check), else the rollout snapshot itself
-    /// (never by probing the home).
-    ///
-    /// The stored reading names its origin — `via <host>` for a peer, `live
-    /// check` for the live probe — so a mirrored reading never masquerades as
-    /// local, and its age is stated beside it.
-    static func snapshotSummary(
-        home: String,
-        stored: OAuthPoller.CodexReadingSummary? = nil,
-        now: Date = Date()
-    ) -> String {
-        let local = CodexProfiles.latestSnapshot(home: home, now: now)
-        // Compare usable readings only, as `pollCodexSnapshot` does: expired
-        // windows are dropped independently on each side, and a stored reading
-        // wins only when strictly newer (an exact tie keeps the rollout).
-        let usableLocal = local.flatMap { $0.rateLimit.isEmpty ? nil : $0 }
-        let storedPercents = stored?.usablePercents(now: now)
-        if let stored = stored, let percents = storedPercents,
-           percents.session != nil || percents.weekly != nil,
-           usableLocal.map({ stored.observedAt > $0.observedAt }) ?? true {
-            let hours = now.timeIntervalSince(stored.observedAt) / 3600
-            let age = hours < 48 ? String(format: "%.0fh ago", hours) : String(format: "%.1fd ago", hours / 24)
-            func pct(_ value: Double?) -> String { value.map { String(format: "%.0f%%", $0) } ?? "—" }
-            var line = "5h \(pct(percents.session)) · weekly \(pct(percents.weekly)) as of \(age)"
-            if let host = stored.peerHost {
-                line += " · via \(host)"
-            } else if stored.source == "loom-accounts-check-live" {
-                line += " · live check"
+    /// Human-readable source name for a stored or rollout Codex profile reading.
+    static func snapshotSourceLabel(_ source: String?) -> String {
+        switch source {
+        case "codex-quota-container": return "quota container"
+        case "loom-accounts-check-live": return "loom live check"
+        case let peer? where peer.hasPrefix(CodexPeerReadings.peerSourcePrefix)
+            && peer.count > CodexPeerReadings.peerSourcePrefix.count:
+            // A reading mirrored from a peer host (#320) names that host.
+            return String(peer.dropFirst(CodexPeerReadings.peerSourcePrefix.count))
+        case "codex-rollout-snapshot": return "rollout snapshot"
+        case let other? where !other.isEmpty: return other
+        default: return "stored reading"
+        }
+    }
+
+    /// One line describing a Loom profile's newest rate-limit reading across
+    /// the database (quota container, Loom live check, or prior rollout) and
+    /// the on-disk rollout logs — never by probing or spawning `codex`.
+    static func snapshotSummary(home: String, stored: StoredCodexReading? = nil, now: Date = Date()) -> String {
+        func activeWindows(_ snapshot: RateLimitSnapshot) -> RateLimitSnapshot {
+            func active(_ w: RateLimitWindow) -> Bool { w.resetAt.map { $0 > now } ?? true }
+            return RateLimitSnapshot(
+                session: snapshot.session.flatMap { active($0) ? $0 : nil },
+                weekly: snapshot.weekly.flatMap { active($0) ? $0 : nil }
+            )
+        }
+        func formatAge(_ observedAt: Date) -> String {
+            let elapsed = max(0, now.timeIntervalSince(observedAt))
+            if elapsed < 60 { return "<1m ago" }
+            if elapsed < 3600 { return "\(Int(elapsed / 60))m ago" }
+            let hours = elapsed / 3600
+            return hours < 48 ? String(format: "%.0fh ago", hours) : String(format: "%.1fd ago", hours / 24)
+        }
+
+        let rollout = CodexProfiles.latestSnapshot(home: home, now: now)
+        let usableRollout: (observedAt: Date, rateLimit: RateLimitSnapshot, source: String?)? = rollout.flatMap { snap in
+            snap.rateLimit.isEmpty ? nil : (snap.observedAt, snap.rateLimit, "codex-rollout-snapshot")
+        }
+        let usableStored: (observedAt: Date, rateLimit: RateLimitSnapshot, source: String?)? = stored.flatMap { rec in
+            let active = activeWindows(rec.rateLimit)
+            return active.isEmpty ? nil : (rec.observedAt, active, rec.source)
+        }
+
+        let chosen: (observedAt: Date, rateLimit: RateLimitSnapshot, source: String?)?
+        switch (usableRollout, usableStored) {
+        case (let r?, let s?):
+            if s.observedAt > r.observedAt || (s.observedAt == r.observedAt && s.source != nil) {
+                chosen = s
+            } else {
+                chosen = r
             }
-            return line
+        case (let r?, nil):
+            chosen = r
+        case (nil, let s?):
+            chosen = s
+        case (nil, nil):
+            chosen = nil
         }
-        guard let snap = local else {
-            return "no rate-limit snapshot yet (one Codex turn on this account records one)"
+
+        if let chosen = chosen {
+            func pct(_ w: RateLimitWindow?) -> String { w.map { String(format: "%.0f%%", $0.usedPercent) } ?? "—" }
+            let age = formatAge(chosen.observedAt)
+            let source = snapshotSourceLabel(chosen.source)
+            let reset = chosen.rateLimit.weekly?.resetAt.map { " (weekly resets \(ISO8601DateFormatter().string(from: $0)))" } ?? ""
+            return "5h \(pct(chosen.rateLimit.session)) · weekly \(pct(chosen.rateLimit.weekly)) as of \(age) via \(source)\(reset)"
         }
-        let hours = now.timeIntervalSince(snap.observedAt) / 3600
-        let age = hours < 48 ? String(format: "%.0fh ago", hours) : String(format: "%.1fd ago", hours / 24)
-        guard !snap.rateLimit.isEmpty else {
-            // "Inactive on this host", not "usage unknown" (#320): the account
-            // may simply be used on another host — point at the peer list
-            // instead of implying the numbers are a mystery.
-            return "last snapshot \(age) has rolled over — inactive on this host"
+
+        let staleRollout: (observedAt: Date, source: String?)? = rollout.map { ($0.observedAt, "codex-rollout-snapshot") }
+        let staleStored: (observedAt: Date, source: String?)? = stored.map { ($0.observedAt, $0.source) }
+        let latestStale: (observedAt: Date, source: String?)?
+        switch (staleRollout, staleStored) {
+        case (let r?, let s?):
+            latestStale = (s.observedAt > r.observedAt || (s.observedAt == r.observedAt && s.source != nil)) ? s : r
+        case (let r?, nil):
+            latestStale = r
+        case (nil, let s?):
+            latestStale = s
+        case (nil, nil):
+            latestStale = nil
         }
-        func pct(_ w: RateLimitWindow?) -> String { w.map { String(format: "%.0f%%", $0.usedPercent) } ?? "—" }
-        let reset = snap.rateLimit.weekly?.resetAt.map { " (weekly resets \(ISO8601DateFormatter().string(from: $0)))" } ?? ""
-        return "5h \(pct(snap.rateLimit.session)) · weekly \(pct(snap.rateLimit.weekly)) as of \(age)\(reset)"
+        guard let stale = latestStale else {
+            return "no rate-limit reading yet (one Codex turn or a live/container poll records one)"
+        }
+        return "last reading \(formatAge(stale.observedAt)) via \(snapshotSourceLabel(stale.source)) has rolled over; usage unknown"
     }
 
     // MARK: - codex readings

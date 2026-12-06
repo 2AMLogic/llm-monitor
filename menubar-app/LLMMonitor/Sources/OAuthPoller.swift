@@ -79,9 +79,8 @@ struct OAuthCredential {
     /// (the ambient `$CODEX_HOME`, else `~/.codex`).
     let codexHome: String?
     /// `accounts.codex_home_mode`. `CodexProfiles.snapshotMode` means this
-    /// home is owned by a Loom session container and must only ever be read
-    /// from its rollout snapshots — never by spawning `codex`, never by
-    /// reading its bearer.
+    /// is a pooled profile. Its quota comes from `pollCodexSnapshot`, which
+    /// compares rollout data with the cached Loom and opt-in container readings.
     let codexHomeMode: String?
 
     init(
@@ -908,31 +907,35 @@ class OAuthPoller: ObservableObject {
         return rolledOver ? rolledOverCodexSnapshotMessage : noCodexSnapshotMessage
     }
 
-    /// Read one Loom profile's current rate limits, from whichever of the three
-    /// read-only sources saw the account most recently. Never spawns `codex`,
-    /// never reads a credential (see `CodexProfiles` / `LoomAccountsCheck` /
-    /// `CodexPeerReadings`).
+    /// Read one Loom profile's current rate limits, from whichever of the four
+    /// sources saw the account most recently. The host reads identity
+    /// metadata to check the registration (see `CodexProfiles` / `LoomAccountsCheck` /
+    /// `CodexQuotaContainer` / `CodexPeerReadings`); the probed and mirrored
+    /// sources are cached per cycle.
     ///
     /// 1. **Loom's live check** (`LoomAccountsCheck`, #230) — measured inside
     ///    the profile's own session container by the process that owns its
     ///    refresh chain, and cached by `refreshLoomCodexLiveReadings`.
     /// 2. **The profile's rollout snapshot** (`CodexProfiles`) — whatever Codex
     ///    itself last recorded on disk during normal use.
-    /// 3. **A peer host's reading** (`CodexPeerReadings`, #320) — mirrored over
+    /// 3. **This app's own quota container** (`CodexQuotaContainer`) — run only
+    ///    for a profile with no Loom session container, and cached by
+    ///    `refreshCodexQuotaContainerReadings`.
+    /// 4. **A peer host's reading** (`CodexPeerReadings`, #320) — mirrored over
     ///    ssh from a host where the account is still active, cached by
     ///    `refreshCodexPeerReadings`. This is what keeps the pool visible on a
     ///    host Codex no longer runs on.
     ///
-    /// **Newer-wins, strictly.** The freshest observation takes the row, and a
-    /// candidate displaces an equally-old one only in list order (live →
-    /// rollout → peer), so a source wins only when it is genuinely newer than
-    /// what is already chosen — never merely because it is live, local, or a
-    /// peer: a host whose container is down reports `session_unavailable` with
-    /// no measurement at all, and a peer that measured nothing carries no
-    /// evidence about the account. Letting either displace a good reading is
-    /// precisely the stale-overwrite the freshness rules (#148) exist to
-    /// prevent. Either way the row carries *the observation's own* timestamp,
-    /// so `AccountFreshness`'s backstop applies unchanged.
+    /// **Newer-wins, strictly.** A source wins only when it is genuinely newer
+    /// than what is already chosen (a tie keeps the incumbent, in the order
+    /// rollout → live → container → peer), never merely because it is live,
+    /// local, or a peer: a host whose container is down reports
+    /// `session_unavailable` with no measurement at all, and a peer that
+    /// measured nothing carries no evidence about the account. Letting either
+    /// displace a good reading is precisely the stale-overwrite the freshness
+    /// rules (#148) exist to prevent. Either way the row carries *the
+    /// observation's own* timestamp, so `AccountFreshness`'s backstop applies
+    /// unchanged.
     // Not private: SelfTest drives it directly (it is synchronous, so the
     // real poll path runs without an async hop), like `updateCredentialStatus`.
     func pollCodexSnapshot(_ credential: OAuthCredential) {
@@ -944,22 +947,32 @@ class OAuthPoller: ObservableObject {
         // pre-snapshot "Token refresh failed"), which read as the cause.
         // `persistCredentialError` deliberately leaves `last_poll_at` alone,
         // so the staleness backstop still sees an unpolled row (#148).
+        let login = CodexAuth.profileIdentity(inHome: home)
         func reportNoReading(rolledOver: Bool) {
             let message = Self.codexSnapshotDiagnostic(home: home, rolledOver: rolledOver)
-            let loggedOut = CodexAuth.accountId(inHome: home) == nil
-            updateCredentialStatus(credential, status: loggedOut || !rolledOver ? .missing : .valid, error: message)
+            updateCredentialStatus(credential, status: login.accountId == nil || !rolledOver ? .missing : .valid, error: message)
             if let id = credential.id { persistCredentialError(id: id, error: message) }
+        }
+        guard let registration = profileRegistration(accountId: accountId, home: home, login: login) else { return }
+        let nativeKey = registration.id.hasPrefix(CodexProfiles.accountIdPrefix) ? nil : login.accountId
+        if login.accountId != nil, case .drifted = Self.codexHomeDrift(
+            registeredAccountId: registration.id, registeredEmail: registration.email,
+            homeAccountId: nativeKey, homeEmail: login.email
+        ) {
+            // A rollout or live result for this home could also belong to the new login.
+            let message = "The Loom profile is logged in to a different account than its registration."
+            updateCredentialStatus(credential, status: .drifted, error: message)
+            if let id = credential.id { persistCredentialError(id: id, error: message) }
+            return
         }
         let rollout = CodexProfiles.latestSnapshot(home: home)
         let usableRollout = rollout.flatMap { $0.rateLimit.isEmpty ? nil : $0 }
         let live = loomCodexLiveReading(home: home)
         let peer = codexPeerReading(home: home)
 
-        // Candidates in precedence order (rollout → live → peer, the pre-peer
-        // tie rule: an exact tie keeps the rollout); each displaces the incumbent only
-        // when strictly newer (an equal timestamp keeps the incumbent), which
-        // reproduces the pre-peer two-source rule exactly and adds the peer as
-        // the last-resort claim.
+        // Candidates in precedence order (rollout → live → container → peer);
+        // each displaces the incumbent only when strictly newer, so an exact tie
+        // keeps the earlier source.
         var best: (observedAt: Date, rateLimit: RateLimitSnapshot, plan: String?, source: String)?
         func prefer(observedAt: Date, rateLimit: RateLimitSnapshot, plan: String?, source: String) {
             if let current = best, current.observedAt >= observedAt { return }
@@ -973,6 +986,13 @@ class OAuthPoller: ObservableObject {
             prefer(observedAt: live.observedAt, rateLimit: live.rateLimit,
                    plan: nil,  // `accounts check` reports availability, not the plan name.
                    source: "loom-accounts-check-live")
+        }
+        if let quota = codexQuotaContainerReading(home: home),
+           quota.accountId == login.accountId,
+           Self.compareProfileIdentity(storedID: registration.id, storedEmail: registration.email,
+                                       loginID: quota.accountId, email: quota.email) == .match {
+            prefer(observedAt: quota.observedAt, rateLimit: quota.rateLimit,
+                   plan: quota.plan, source: "codex-quota-container")
         }
         if let peer = peer {
             prefer(observedAt: peer.observedAt, rateLimit: peer.rateLimit,
@@ -1193,71 +1213,180 @@ class OAuthPoller: ObservableObject {
         return merged.count
     }
 
-    // MARK: - Stored Codex reading summary (for `codex list`)
+    // MARK: - Codex quota containers
 
-    /// One account's newest stored reading, reduced to what `codex list`'s
-    /// snapshot line prints. The raw `source` tag is what names a peer-fed
-    /// reading's origin host (#320).
-    struct CodexReadingSummary {
-        let observedAt: Date
-        let sessionPercent: Double?
-        let weeklyPercent: Double?
-        let source: String?
-        var sessionReset: Date? = nil
-        var weeklyReset: Date? = nil
-
-        /// The percentages still describing a live window at `now`: a window
-        /// whose reset has passed is dropped independently of the other, the
-        /// rule `pollCodexSnapshot` applies to every source.
-        func usablePercents(now: Date) -> (session: Double?, weekly: Double?) {
-            func live(_ percent: Double?, _ reset: Date?) -> Double? {
-                guard let percent = percent else { return nil }
-                if let reset = reset, reset <= now { return nil }
-                return percent
+    /// A profile discovered before login has a local database key. Bind it once
+    /// the current host login agrees with the ID captured during the probe and
+    /// the email returned by the app server. Keep the credential and history on
+    /// their original key and compare subsequent readings to the persisted ID.
+    private func profileRegistration(
+        accountId: String, home: String, login: (accountId: String?, email: String?)
+    ) -> (id: String, email: String?)? {
+        do {
+            let db = try openDatabase(dbPath)
+            guard let row = try db.prepare("""
+                SELECT codex_profile_account_id, email FROM accounts WHERE id = ? AND codex_home = ?
+                """).bind(accountId, home).next() else { return nil }
+            let boundID = row[0] as? String
+            let storedEmail = row[1] as? String
+            guard boundID == nil, accountId.hasPrefix(CodexProfiles.accountIdPrefix),
+                  let quota = codexQuotaContainerReading(home: home), quota.accountId == login.accountId,
+                  let email = login.email,
+                  Self.compareIdentities(reported: quota.email, stored: email) == .match,
+                  !Self.identitiesConflict(email, storedEmail) else {
+                return (boundID ?? accountId, storedEmail)
             }
-            return (live(sessionPercent, sessionReset), live(weeklyPercent, weeklyReset))
-        }
-
-        /// The peer host when this reading was mirrored from one
-        /// (`source` = `peer:<host>`), else nil.
-        var peerHost: String? {
-            guard let source = source,
-                  source.hasPrefix(CodexPeerReadings.peerSourcePrefix) else { return nil }
-            let host = String(source.dropFirst(CodexPeerReadings.peerSourcePrefix.count))
-            return host.isEmpty ? nil : host
+            // Another poller may have bound the placeholder since our read.
+            try db.run("""
+                UPDATE accounts SET codex_profile_account_id = ?, email = ?
+                WHERE id = ? AND codex_home = ? AND codex_profile_account_id IS NULL AND email IS ?
+                """, quota.accountId, email, accountId, home, storedEmail)
+            guard try db.scalar("SELECT changes()") as? Int64 == 1 else { return nil }
+            return (quota.accountId, email)
+        } catch {
+            flog.error("Could not read or bind the Codex profile registration: \(error.localizedDescription)", category: fcat)
+            return nil
         }
     }
 
-    /// The newest non-synthetic `usage_history` row for an account, as a
-    /// `CodexReadingSummary`. Nil when the row (or the database) is absent.
-    /// Read-only, resolved against the same database the poller writes.
-    func latestCodexReading(accountId: String) -> CodexReadingSummary? {
-        guard FileManager.default.fileExists(atPath: dbPath),
-              let db = try? openDatabase(dbPath, readonly: true) else { return nil }
-        do {
-            let stmt = try db.prepare("""
-                SELECT timestamp, session_percent, weekly_all_percent, raw_data,
-                       session_reset, weekly_reset
-                FROM usage_history WHERE account_id = ? AND is_synthetic = 0
-                ORDER BY timestamp DESC, rowid DESC LIMIT 1
-            """)
-            for row in stmt.bind(accountId) {
-                guard let timestamp = UsageRecord.parseISO(row[0] as? String) else { return nil }
-                let source = OpenAIUsageResponse.storedReadingSource(row[3] as? String)
-                return CodexReadingSummary(
-                    observedAt: timestamp,
-                    sessionPercent: row[1] as? Double,
-                    weeklyPercent: row[2] as? Double,
-                    source: source,
-                    sessionReset: UsageRecord.parseISO(row[4] as? String),
-                    weeklyReset: UsageRecord.parseISO(row[5] as? String)
-                )
-            }
-            return nil
-        } catch {
-            flog.error("latestCodexReading failed: \(error.localizedDescription)", category: fcat)
-            return nil
+    /// How often the quota containers run, in seconds — the usage cadence,
+    /// for the same reason as `loomLiveCheckInterval`.
+    var codexQuotaContainerInterval: TimeInterval = 600
+
+    private var lastCodexQuotaContainerRun: Date?
+    /// The newest container reading per profile home. Kept across a failed
+    /// run like `loomLiveReadings`: it carries its own timestamp, so the
+    /// newer-wins rule and the staleness backstop retire it.
+    /// UTF-8 keys preserve distinct filesystem paths through quota attribution.
+    private var codexQuotaContainerReadings: [Data: CodexQuotaContainer.Reading] = [:]
+    private enum CodexQuotaImageState { case unknown, building, ready, failed }
+    private var codexQuotaImageState = CodexQuotaImageState.unknown
+    /// Last thing said about the feature as a whole and about each profile,
+    /// so a steady state is logged once rather than every ten minutes.
+    private var lastCodexQuotaContainerNotice: String?
+    private var lastCodexQuotaProbeFailure: [String: String] = [:]
+
+    /// Snapshot registrations can use a profile-generated or legacy key. When
+    /// the native IDs cannot be compared, only matching email confirms identity.
+    nonisolated static func compareProfileIdentity(
+        storedID: String, storedEmail: String?, loginID: String, email: String?
+    ) -> CodexIdentityComparison {
+        let emailMatch = compareIdentities(reported: email, stored: storedEmail)
+        if case .conflict = emailMatch { return emailMatch }
+        if !storedID.hasPrefix(CodexProfiles.accountIdPrefix), accountIdsComparable(stored: storedID, reported: loginID) {
+            return compareIdentities(reported: loginID, stored: storedID)
         }
+        return emailMatch
+    }
+
+    func codexQuotaContainerReading(home: String, now: Date = Date()) -> CodexQuotaContainer.Reading? {
+        codexQuotaContainerReadings[Data(home.utf8)]?.current(at: now)
+    }
+
+    func setCodexQuotaContainerReading(_ reading: CodexQuotaContainer.Reading, home: String) {
+        codexQuotaContainerReadings[Data(home.utf8)] = reading
+    }
+
+    private func noteCodexQuotaContainer(_ notice: String, warning: Bool = false) {
+        guard lastCodexQuotaContainerNotice != notice else { return }
+        lastCodexQuotaContainerNotice = notice
+        if warning { flog.warning(notice, category: fcat) } else { flog.info(notice, category: fcat) }
+    }
+
+    /// When enabled, maintain a quota container and read quota for each logged-in
+    /// snapshot-mode profile without a Loom session container.
+    /// Returns how many were measured.
+    ///
+    /// Called after `refreshLoomCodexLiveReadings` and throttled the same way.
+    /// Every failure leaves the cache alone and the other two sources in
+    /// charge. The built-in image is built in the background the first time
+    /// it is found missing, so a slow first build never holds up a poll.
+    @discardableResult
+    func refreshCodexQuotaContainerReadings(
+        for credentials: [OAuthCredential], force: Bool = false,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async -> Int {
+        let homes = credentials.filter { $0.isCodexSnapshotOnly }.compactMap { $0.codexHome }
+        guard !homes.isEmpty, CodexQuotaContainer.isEnabled(environment: environment) else { return 0 }
+        let now = Date()
+        if !force, let last = lastCodexQuotaContainerRun,
+           now.timeIntervalSince(last) < codexQuotaContainerInterval {
+            return 0
+        }
+        lastCodexQuotaContainerRun = now
+        guard let docker = CodexQuotaContainer.resolveDocker(environment: environment) else {
+            noteCodexQuotaContainer("Codex quota containers unavailable: no docker binary found")
+            return 0
+        }
+        guard let containers = await CodexQuotaContainer.listContainers(docker: docker) else {
+            noteCodexQuotaContainer("Codex quota containers skipped: the container runtime is not answering",
+                                    warning: true)
+            return 0
+        }
+        let dataDirectory = URL(fileURLWithPath: dbPath).deletingLastPathComponent()
+        guard let installation = CodexQuotaContainer.installation(in: dataDirectory) else {
+            noteCodexQuotaContainer("Codex quota containers skipped: installation ID unavailable", warning: true)
+            return 0
+        }
+        let plan = installation.plan(homes: homes, containers: containers)
+        let image = CodexQuotaContainer.image(environment: environment)
+        if !plan.eligibleHomes.isEmpty, image.isBuiltIn, codexQuotaImageState != .ready {
+            if await CodexQuotaContainer.imageExists(docker: docker, image: image.name) {
+                codexQuotaImageState = .ready
+            } else {
+                if codexQuotaImageState == .unknown {
+                    codexQuotaImageState = .building
+                    noteCodexQuotaContainer("Codex quota container image \(image.name) not found — building it")
+                    Task { [weak self] in
+                        let failure = await CodexQuotaContainer.buildImage(docker: docker)
+                        guard let self = self else { return }
+                        self.codexQuotaImageState = failure == nil ? .ready : .failed
+                        if let failure = failure {
+                            self.noteCodexQuotaContainer(
+                                "Codex quota container image build failed: \(failure)", warning: true)
+                        } else {
+                            self.noteCodexQuotaContainer("Codex quota container image \(image.name) built")
+                            // Do not make the first reading wait a whole cadence.
+                            self.lastCodexQuotaContainerRun = nil
+                        }
+                    }
+                }
+                return 0
+            }
+        }
+
+        let reconciled = await installation.reconcile(
+            docker: docker, image: image.name, plan: plan, containers: containers)
+        for (home, reason) in reconciled.failures {
+            let profile = (home as NSString).lastPathComponent
+            let message = "container could not be started: \(reason)"
+            if lastCodexQuotaProbeFailure[profile] != message {
+                lastCodexQuotaProbeFailure[profile] = message
+                flog.warning("Codex quota container for profile \(profile): \(message)", category: fcat)
+            }
+        }
+        let ready = reconciled.ready
+        guard !ready.isEmpty else { return 0 }
+        let results = await installation.probeAll(docker: docker, homes: ready)
+        var measured = 0
+        for (home, result) in results {
+            let profile = (home as NSString).lastPathComponent
+            switch result {
+            case .reading(let reading):
+                setCodexQuotaContainerReading(reading, home: home)
+                lastCodexQuotaProbeFailure[profile] = nil
+                measured += 1
+            case .failed(let reason):
+                if lastCodexQuotaProbeFailure[profile] != reason {
+                    lastCodexQuotaProbeFailure[profile] = reason
+                    flog.warning("Codex quota container for profile \(profile) measured nothing: \(reason)",
+                                 category: fcat)
+                }
+            }
+        }
+        noteCodexQuotaContainer("Codex quota containers: \(measured)/\(ready.count) profile(s) measured "
+                                + "(profiles without a Loom session container)")
+        return measured
     }
 
     /// Whether `home` lives under Loom's Codex profile root, i.e. is owned by
@@ -1335,8 +1464,8 @@ class OAuthPoller: ObservableObject {
         // the row belonging to a profile later in directory order. Only the
         // opaque account ID and email claim are used for registration.
         let logins = profiles.map { profile in
-            (profile: profile, nativeId: CodexAuth.accountId(inHome: profile.home),
-             email: CodexAuth.email(inHome: profile.home))
+            let (nativeId, email) = CodexAuth.profileIdentity(inHome: profile.home)
+            return (profile: profile, nativeId: nativeId, email: email)
         }
         let pendingNativeIDs = Set(logins.compactMap { $0.nativeId.map(identityKey) })
         var registered = 0
@@ -1348,11 +1477,17 @@ class OAuthPoller: ObservableObject {
                 try db.execute("BEGIN IMMEDIATE")
                 // Holding the write lock keeps the home lookup, account and token-free
                 // credential consistent across concurrent startup, CLI and tick syncs.
-                let owners = try db.prepare("SELECT id, email, codex_home_mode FROM accounts WHERE codex_home = ?")
-                    .bind(profile.home)
+                // Rediscovery retains any existing binding; an unbound placeholder
+                // stays indeterminate until a verified handshake identifies it.
+                let owners = try db.prepare("""
+                    SELECT COALESCE(codex_profile_account_id, id), email, codex_home_mode
+                    FROM accounts WHERE codex_home = ?
+                    """).bind(profile.home)
                 if let owner = try owners.stepRow() {
                     let hasMultipleOwners = try owners.stepRow() != nil
-                    let identity = Self.compareCodexHomeIdentity(storedAccountId: owner[0] as? String ?? "",
+                    let storedId = owner[0] as? String ?? ""
+                    let effectiveId = storedId.hasPrefix(CodexProfiles.accountIdPrefix) ? "" : storedId
+                    let identity = Self.compareCodexHomeIdentity(storedAccountId: effectiveId,
                                                                  storedEmail: owner[1] as? String,
                                                                  reportedAccountId: nativeId, reportedEmail: email)
                     let needsConversion = owner[2] as? String != CodexProfiles.snapshotMode
@@ -1371,8 +1506,11 @@ class OAuthPoller: ObservableObject {
                         break
                     }
                     if needsConversion {
-                        try db.run("UPDATE accounts SET codex_home_mode = ? WHERE codex_home = ?",
-                                   CodexProfiles.snapshotMode, profile.home)
+                        try db.run("""
+                            UPDATE accounts SET codex_home_mode = ?,
+                                codex_profile_account_id = COALESCE(codex_profile_account_id, ?)
+                            WHERE codex_home = ?
+                            """, CodexProfiles.snapshotMode, nativeId, profile.home)
                     }
                     try db.execute("COMMIT")
                     settledCodexProfiles.insert(profile)
@@ -1380,17 +1518,20 @@ class OAuthPoller: ObservableObject {
                 }
                 // Resolve existing owners before considering a home-less email
                 // match. A linked legacy row keeps its historical primary key,
-                // so its home's login can be the only record of its native ID.
+                // so its bound profile ID or home login can be the only record
+                // of its native ID.
                 var target: String?
                 let candidates = try db.prepare("""
-                    SELECT id, email, CASE WHEN TRIM(codex_home) != '' THEN codex_home END AS owned_home
+                    SELECT id, email, CASE WHEN TRIM(codex_home) != '' THEN codex_home END AS owned_home,
+                           codex_profile_account_id
                     FROM accounts WHERE COALESCE(provider, 'anthropic') = 'openai'
                     ORDER BY (owned_home IS NOT NULL) DESC, sort_order, id
                 """)
                 for row in candidates {
                     guard let id = row[0] as? String else { continue }
                     let key = identityKey(id)
-                    if key == nativeKey {
+                    let boundKey = (row[3] as? String).map(identityKey)
+                    if let nativeKey, key == nativeKey || boundKey == nativeKey {
                         target = id
                         break
                     }
@@ -1414,15 +1555,16 @@ class OAuthPoller: ObservableObject {
                 let accountId = target ?? nativeId ?? CodexProfiles.accountIdPrefix + profile.name
                 let now = ISO8601DateFormatter().string(from: Date())
                 try db.run("""
-                    INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider, codex_home, codex_home_mode)
-                    VALUES (?, ?, ?, NULL, NULL, COALESCE((SELECT MAX(sort_order) + 1 FROM accounts), 0), 'openai', ?, ?)
+                    INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider, codex_home, codex_home_mode, codex_profile_account_id)
+                    VALUES (?, ?, ?, NULL, NULL, COALESCE((SELECT MAX(sort_order) + 1 FROM accounts), 0), 'openai', ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         email = COALESCE(accounts.email, excluded.email),
                         provider = 'openai',
                         codex_home = excluded.codex_home,
-                        codex_home_mode = excluded.codex_home_mode
+                        codex_home_mode = excluded.codex_home_mode,
+                        codex_profile_account_id = COALESCE(accounts.codex_profile_account_id, excluded.codex_profile_account_id)
                     WHERE accounts.codex_home IS NULL OR TRIM(accounts.codex_home) = ''
-                """, accountId, profile.name, email, profile.home, CodexProfiles.snapshotMode)
+                """, accountId, profile.name, email, profile.home, CodexProfiles.snapshotMode, nativeId)
                 // A matched owner or a colliding fallback key leaves the
                 // original account and its credential untouched.
                 if try db.scalar("SELECT changes()") as? Int64 == 0 {
@@ -2396,6 +2538,7 @@ class OAuthPoller: ObservableObject {
         await refreshLoomCodexLiveReadings(for: credentials)
         // And the peers fetched once per cycle too, not once per account (#320).
         await refreshCodexPeerReadings(for: credentials)
+        await refreshCodexQuotaContainerReadings(for: credentials)
 
         for credential in credentials {
             await pollWithRetry(credential)
@@ -2422,6 +2565,7 @@ class OAuthPoller: ObservableObject {
         // when it is not due (#230).
         await refreshLoomCodexLiveReadings(for: credentials, environment: environment)
         await refreshCodexPeerReadings(for: credentials, environment: environment)
+        await refreshCodexQuotaContainerReadings(for: credentials, environment: environment)
 
         let now = Date()
         var polled = 0
