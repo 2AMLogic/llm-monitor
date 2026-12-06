@@ -479,15 +479,18 @@ enum CodexCLI {
         dispatchMain()
     }
 
-    /// One line describing an account's unused limit resets (#298), parsed
-    /// from its latest stored reading (`wham/usage`'s
-    /// `rate_limit_reset_credits`, archived in `usage_history.raw_data`).
+    /// One line describing an account's unused limit resets (#298, #392),
+    /// parsed from its latest stored reading — `wham/usage`'s
+    /// `rate_limit_reset_credits` or `codex app-server`'s
+    /// `rateLimitResetCredits`, archived in `usage_history.raw_data`.
     /// nil when the reading carried no counts — an account with no
     /// reset-credit reading prints nothing extra. The count is labeled
     /// "unused" because that is all the wire states; what spending one does
     /// is unverified, so the line claims nothing beyond the count. A reached
     /// limit with an applicable reset is called out, since that is the one
-    /// case where a reset is spendable right now.
+    /// case where a reset is spendable right now (the `wham` shape only —
+    /// `app-server` reports no applicable count; its per-credit expiry
+    /// reaches the RESET ADVICE column instead).
     static func resetCreditsSummary(_ reading: OpenAIUsageResponse.StoredResetCredits?) -> String? {
         guard let credits = reading?.credits else { return nil }
         var parts: [String] = []
