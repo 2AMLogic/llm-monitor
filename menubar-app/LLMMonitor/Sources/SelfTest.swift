@@ -64,6 +64,7 @@ enum SelfTest {
         ("CodexQuotaContainerRules", { testCodexQuotaContainerRules() }),
         ("CodexQuotaContainerFirstLogin", { testCodexQuotaContainerFirstLogin() }),
         ("CodexQuotaContainerProbeAgainstStub", { testCodexQuotaContainerProbeAgainstStub() }),
+        ("CodexListSnapshotSummary", { testCodexListSnapshotSummary() }),
         ("ClaudeTokenFileScanning", { testClaudeTokenFileScanning() }),
         ("ClaudeTokenTargetAndAccountsEnv", { testClaudeTokenTargetAndAccountsEnv() }),
         ("ClaudeAccountRekey", { testClaudeAccountRekey() }),
@@ -2842,6 +2843,130 @@ enum SelfTest {
             }
         } catch {
             expect(false, "first-login fixture failed: \(error)")
+        }
+    }
+
+    private static func testCodexListSnapshotSummary() {
+        do {
+            try withSelfTestTempDir("codex-list-summary") { dir in
+                let fm = FileManager.default
+                let root = dir.appendingPathComponent("profiles")
+                let home = root.appendingPathComponent("agent-1")
+                let sessionsDir = home.appendingPathComponent("sessions/2026/11/01")
+                try fm.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+                let claims = try JSONSerialization.data(withJSONObject: ["email": "agent-1@example.com"]).base64EncodedString()
+                let auth = try JSONSerialization.data(withJSONObject: [
+                    "tokens": ["account_id": "acct-agent-1", "id_token": "e30.\(claims).sig"]
+                ])
+                try auth.write(to: home.appendingPathComponent("auth.json"), options: .atomic)
+
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let poller = OAuthPoller(dbPath: dbPath)
+                expectEqual(poller.syncCodexProfiles(root: root.path), 1, "snapshot profile registers")
+                guard let credential = poller.loadActiveCredentials().first(where: { $0.isCodexSnapshotOnly }) else {
+                    expect(false, "snapshot profile has a credential")
+                    return
+                }
+
+                let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+                let iso = ISO8601DateFormatter()
+
+                let noData = CodexCLI.snapshotSummary(
+                    home: home.path, stored: store.latestStoredCodexReading(accountId: "acct-agent-1"), now: now
+                )
+                expect(noData.contains("no rate-limit reading yet"), "profile with neither rollout nor DB row reports no reading yet")
+
+                // Rolled-over rollout 43.7d ago with no stored reading yet.
+                let oldRolloutAt = now.addingTimeInterval(-43.7 * 86400)
+                let expiredReset = Int(now.timeIntervalSince1970) - 86400
+                let oldLine = #"{"timestamp":"\#(iso.string(from: oldRolloutAt))","payload":{"rate_limits":{"primary":{"used_percent":90.0,"window_minutes":10080,"resets_at":\#(expiredReset)}}}}"#
+                let rolloutFile = sessionsDir.appendingPathComponent("rollout-2026-10-01T00-00-00-a.jsonl")
+                try Data((oldLine + "\n").utf8).write(to: rolloutFile)
+                try fm.setAttributes([.modificationDate: oldRolloutAt], ofItemAtPath: rolloutFile.path)
+
+                let rolledOverOnly = CodexCLI.snapshotSummary(
+                    home: home.path, stored: store.latestStoredCodexReading(accountId: "acct-agent-1"), now: now
+                )
+                expect(rolledOverOnly.contains("43.7d ago") && rolledOverOnly.contains("via rollout snapshot")
+                       && rolledOverOnly.contains("has rolled over; usage unknown"),
+                       "rolled-over rollout alone reports age, source, and unknown usage")
+
+                // A fresh quota-container reading stored in usage.db supersedes the rolled-over rollout.
+                let containerAt = now.addingTimeInterval(-300)
+                let sessionReset = now.addingTimeInterval(3600)
+                let weeklyReset = now.addingTimeInterval(3 * 86400)
+                poller.setCodexQuotaContainerReading(.init(
+                    observedAt: containerAt, accountId: "acct-agent-1", email: "agent-1@example.com",
+                    rateLimit: RateLimitSnapshot(
+                        session: RateLimitWindow(kind: .session, usedPercent: 12, resetAt: sessionReset),
+                        weekly: RateLimitWindow(kind: .weekly, usedPercent: 43, resetAt: weeklyReset)
+                    ),
+                    plan: "pro"
+                ), home: home.path)
+                poller.pollCodexSnapshot(credential)
+
+                let storedContainer = store.latestStoredCodexReading(accountId: "acct-agent-1")
+                expectEqual(storedContainer?.source, "codex-quota-container", "latestStoredCodexReading preserves raw_data source")
+                let containerSummary = CodexCLI.snapshotSummary(home: home.path, stored: storedContainer, now: now)
+                expect(containerSummary.contains("5h 12% · weekly 43%") && containerSummary.contains("5m ago")
+                       && containerSummary.contains("via quota container") && !containerSummary.contains("usage unknown"),
+                       "codex list reports a fresh stored quota-container reading instead of a rolled-over rollout")
+
+                // A stored Loom live reading reports its own source.
+                let liveStored = StoredCodexReading(
+                    observedAt: now.addingTimeInterval(-600),
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 61, resetAt: weeklyReset)),
+                    source: "loom-accounts-check-live"
+                )
+                let liveSummary = CodexCLI.snapshotSummary(home: home.path, stored: liveStored, now: now)
+                expect(liveSummary.contains("5h — · weekly 61%") && liveSummary.contains("10m ago")
+                       && liveSummary.contains("via loom live check"),
+                       "codex list names the Loom live check source")
+
+                // A newer current rollout on disk beats an older stored container reading.
+                let freshRolloutAt = now.addingTimeInterval(-120)
+                let freshReset = Int(weeklyReset.timeIntervalSince1970)
+                let freshLine = #"{"timestamp":"\#(iso.string(from: freshRolloutAt))","payload":{"rate_limits":{"primary":{"used_percent":55.0,"window_minutes":10080,"resets_at":\#(freshReset)}}}}"#
+                try Data((freshLine + "\n").utf8).write(to: sessionsDir.appendingPathComponent("rollout-2026-12-01T00-00-00-b.jsonl"))
+                let olderStored = StoredCodexReading(
+                    observedAt: now.addingTimeInterval(-1800),
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 43, resetAt: weeklyReset)),
+                    source: "codex-quota-container"
+                )
+                let newerRolloutSummary = CodexCLI.snapshotSummary(home: home.path, stored: olderStored, now: now)
+                expect(newerRolloutSummary.contains("weekly 55%") && newerRolloutSummary.contains("2m ago")
+                       && newerRolloutSummary.contains("via rollout snapshot"),
+                       "a newer on-disk rollout beats an older stored reading")
+
+                // Partial expiry and full expiry on stored readings when no rollout exists.
+                let emptyHome = root.appendingPathComponent("empty").path
+                try fm.createDirectory(atPath: emptyHome, withIntermediateDirectories: true)
+                let partialStored = StoredCodexReading(
+                    observedAt: now.addingTimeInterval(-600),
+                    rateLimit: RateLimitSnapshot(
+                        session: RateLimitWindow(kind: .session, usedPercent: 80, resetAt: now.addingTimeInterval(-60)),
+                        weekly: RateLimitWindow(kind: .weekly, usedPercent: 30, resetAt: weeklyReset)
+                    ),
+                    source: nil
+                )
+                let partialSummary = CodexCLI.snapshotSummary(home: emptyHome, stored: partialStored, now: now)
+                expect(partialSummary.contains("5h — · weekly 30%") && partialSummary.contains("via stored reading"),
+                       "expired 5h window is dropped while active weekly window and untagged source label remain")
+
+                let expiredStored = StoredCodexReading(
+                    observedAt: now.addingTimeInterval(-2 * 86400),
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 30, resetAt: now.addingTimeInterval(-3600))),
+                    source: "codex-quota-container"
+                )
+                let expiredSummary = CodexCLI.snapshotSummary(home: emptyHome, stored: expiredStored, now: now)
+                expect(expiredSummary.contains("2.0d ago") && expiredSummary.contains("via quota container")
+                       && expiredSummary.contains("has rolled over; usage unknown"),
+                       "fully rolled-over stored reading reports usage unknown instead of expired percentages")
+            }
+        } catch {
+            expect(false, "codex list snapshot summary fixture failed: \(error)")
         }
     }
 

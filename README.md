@@ -190,7 +190,9 @@ Snapshots have trade-offs:
 - **Registration is refused.** `codex add --home` rejects a profile path; a
   profile needs no registration.
 
-`llm-monitor codex list` shows each profile's latest snapshot and its age.
+`llm-monitor codex list` shows each profile's newest current reading (from
+rollout logs or the database), its age, and its source, without probing the
+home.
 
 #### Optional quota containers
 

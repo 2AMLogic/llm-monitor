@@ -380,6 +380,15 @@ struct CalibrationDataPoint: Identifiable {
     let tokensPerPoint: Double
 }
 
+/// The latest non-synthetic `usage_history` row for a Codex account, carrying
+/// its archived source tag (`raw_data["source"]`) so `codex list` can report
+/// quota-container and Loom live readings alongside rollout logs.
+struct StoredCodexReading: Sendable {
+    let observedAt: Date
+    let rateLimit: RateLimitSnapshot
+    let source: String?
+}
+
 // `@Published`-driven state is only ever read/written from the main thread
 // today (SwiftUI views on macOS; a single Task-driven headless loop that
 // pumps via `dispatchMain()` on Linux) — @MainActor isolation matches actual
@@ -1602,6 +1611,42 @@ class UsageStore: ObservableObject {
               """) else { return nil }
         for row in stmt.bind(accountId) {
             return OpenAIUsageResponse.parseStoredReading(row[0] as? String)
+        }
+        return nil
+    }
+
+    /// The newest real (non-synthetic) stored reading for one account, paired
+    /// with its archived `raw_data["source"]` tag when present. Read-only,
+    /// never spawns a subprocess, and returns nil when no row exists or the
+    /// timestamp cannot be parsed.
+    nonisolated func latestStoredCodexReading(accountId: String) -> StoredCodexReading? {
+        guard FileManager.default.fileExists(atPath: dbPath),
+              let db = try? openDatabase(dbPath, readonly: true),
+              let stmt = try? db.prepare("""
+                  SELECT timestamp, session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
+                  FROM usage_history
+                  WHERE account_id = ? AND is_synthetic = 0
+                  ORDER BY julianday(timestamp) DESC, id DESC LIMIT 1
+              """) else { return nil }
+        for row in stmt.bind(accountId) {
+            guard let observedAt = UsageRecord.parseISO(row[0] as? String) else { return nil }
+            let session = (row[1] as? Double).map {
+                RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(row[3] as? String))
+            }
+            let weekly = (row[2] as? Double).map {
+                RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(row[4] as? String))
+            }
+            var source: String?
+            if let raw = row[5] as? String, let data = raw.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let rawSource = obj["source"] as? String, !rawSource.isEmpty {
+                source = rawSource
+            }
+            return StoredCodexReading(
+                observedAt: observedAt,
+                rateLimit: RateLimitSnapshot(session: session, weekly: weekly),
+                source: source
+            )
         }
         return nil
     }
