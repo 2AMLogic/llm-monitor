@@ -24,8 +24,10 @@ import Foundation
 /// Unknown stays unknown: a nil input means "this reading did not report it",
 /// never 0 — an account whose credential cannot read reset data (e.g. a
 /// Claude token rejected on scope, #285) advises nothing and surfaces read
-/// "resets: unknown". Codex carries no expiry (#298), so until the Claude
-/// feed lands only rule 1 can fire from live data.
+/// "resets: unknown". Of the Codex shapes, `wham/usage` carries no expiry
+/// (#298), so only rule 1 fires from it; `codex app-server` carries each
+/// credit's own expiry (#392), so rules 2 and the notice fire from it too.
+/// The Claude feed will add a third source for the same struct.
 ///
 /// Portable core: Foundation only, no AppKit / SwiftUI / Combine / os.Logger
 /// — builds and tests on Linux.
@@ -48,17 +50,21 @@ enum ResetAdvisor {
 
     /// The reset state one account's latest reading reports. Every field nil
     /// means **unknown** — the reading carried no reset data — never 0. The
-    /// Codex feed (#298) fills `usableNow`/`count`; `endsAt` awaits the
-    /// Claude `cedar_ember` feed (#285), which will only have to fill this
-    /// same struct.
+    /// Codex shapes fill it: `wham/usage` (#298) gives `usableNow`/`count`
+    /// and no expiry, `codex app-server` (#392) gives `count` plus the
+    /// per-credit expiry that makes `endsAt` known. The Claude `cedar_ember`
+    /// feed (#285) will only have to fill this same struct.
     struct Resets: Sendable, Equatable {
-        /// An applicable reset could be spent right now
-        /// (`applicable_available_count > 0`).
+        /// An unused reset could be spent right now: `wham`'s
+        /// `applicable_available_count > 0`, or — for the app-server shape,
+        /// which reports no applicable count — an `available` credit whose
+        /// expiry is still in the future (see `resets(from:now:)`).
         var usableNow: Bool?
         /// How many unused resets the account holds (`available_count`).
         var count: Int?
-        /// When the stored reset lapses. nil for Codex (the endpoint reports
-        /// no expiry), populated by the Claude feed.
+        /// When the stored reset lapses: the earliest unexpired `available`
+        /// credit's `expiresAt` for the app-server shape; nil for the `wham`
+        /// shape, which reports no expiry (the Claude feed will).
         var endsAt: Date?
 
         /// False only when the reading reported *nothing* about resets at
@@ -129,29 +135,81 @@ enum ResetAdvisor {
         let state: State
         /// Operator-readable cause; nil only for `.none`.
         let reason: String?
-        /// The reset's own expiry when the reading reports one (Claude only,
-        /// today); nil for Codex, which reports none.
+        /// The reset's own expiry when the reading reports one (a `codex
+        /// app-server` credit, #392; the Claude feed, #285); nil for the
+        /// `wham/usage` shape, which reports none.
         let expiresAt: Date?
 
         static let none = Advice(state: .none, reason: nil, expiresAt: nil)
     }
 
-    /// The Codex mapping (#298), spelled once so the >0 rule cannot drift
-    /// between surfaces. nil credits (an `app-server`/rollout reading, a
-    /// non-OpenAI account) map to the all-unknown struct.
-    static func resets(from credits: OpenAIUsageResponse.ResetCredits?) -> Resets {
-        Resets(
-            usableNow: credits?.applicableAvailableCount.map { $0 > 0 },
-            count: credits?.availableCount,
+    /// The Codex mapping (#298, #392), spelled once so the usability rule
+    /// cannot drift between surfaces. nil credits (a rollout / loom-live
+    /// reading, a non-OpenAI account) map to the all-unknown struct.
+    ///
+    /// Which rule applies is decided by the reading's **shape**, which the
+    /// archive keeps distinguishable:
+    ///
+    /// - `wham/usage` reports an applicable count and no per-credit expiry:
+    ///   `usableNow` is `applicable_available_count > 0` (unknown when that
+    ///   count is absent), and `endsAt` stays nil.
+    /// - `codex app-server` (codex-cli 0.171) reports each credit's own
+    ///   `status` and `expiresAt` and **no** applicable count, so usability
+    ///   is **inferred**: it needs a reported `availableCount` > 0 **and** an
+    ///   `available` credit whose expiry is strictly after `now`; `endsAt` is
+    ///   the earliest such expiry. A zero count reports nothing usable, a
+    ///   missing count is unknown (`usableNow` nil), and a reading whose
+    ///   credits have all lapsed keeps its count, reports nothing usable, and
+    ///   advises nothing.
+    ///
+    /// That inference is this app's reading of the provider's own `status`
+    /// word — no reset has been spent to confirm it — so it gates advice
+    /// only; nothing here or in any caller spends one. `now` is passed in
+    /// for the same reason `advise` takes it: pure, and testable at a fixed
+    /// instant.
+    static func resets(from credits: OpenAIUsageResponse.ResetCredits?, now: Date) -> Resets {
+        guard let credits else {
+            return Resets(usableNow: nil, count: nil, endsAt: nil)
+        }
+        if let expiries = credits.availableExpiresAt {
+            // Usable needs BOTH inputs (#392): a positive reported count and
+            // an unexpired `available` credit. A zero count reports nothing
+            // usable whatever the entries say; a missing count is unknown,
+            // never "usable" — the same absent-is-unknown rule as `wham`.
+            guard let count = credits.availableCount else {
+                return Resets(usableNow: nil, count: nil, endsAt: nil)
+            }
+            let unexpired = expiries.filter { $0 > now }
+            guard count > 0 else {
+                return Resets(usableNow: false, count: count, endsAt: nil)
+            }
+            return Resets(
+                usableNow: !unexpired.isEmpty,
+                count: count,
+                endsAt: unexpired.min()
+            )
+        }
+        return Resets(
+            usableNow: credits.applicableAvailableCount.map { $0 > 0 },
+            count: credits.availableCount,
             endsAt: nil
         )
     }
 
     /// The resets for one stored reading, whichever provider fed it: a pasted
     /// Claude `cedar_ember` reading (#285) if present, else the Codex credits.
-    static func resets(for record: UsageRecord) -> Resets {
-        if let claude = record.claudeResets { return ClaudeResetCredits.resets(from: claude) }
-        return resets(from: record.resetCredits)
+    static func resets(
+        claudeResets: ClaudeResetCredits.Reading?,
+        codexCredits: OpenAIUsageResponse.ResetCredits?,
+        now: Date
+    ) -> Resets {
+        if let claude = claudeResets { return ClaudeResetCredits.resets(from: claude) }
+        return resets(from: codexCredits, now: now)
+    }
+
+    /// Convenience over a `UsageRecord` carrying both provider fields.
+    static func resets(for record: UsageRecord, now: Date) -> Resets {
+        resets(claudeResets: record.claudeResets, codexCredits: record.resetCredits, now: now)
     }
 
     /// The one rule. Pure: same inputs, same advice, no clock reads.
@@ -226,7 +284,7 @@ enum ResetAdvisor {
     /// unless the advisor has something actionable to say, in which case the
     /// advice leads and a stale reading is flagged after it.
     static func displayLine(record: UsageRecord, poolTally: ProviderPoolSummary.Tally?, now: Date) -> String? {
-        let inputs = recordInputs(record, poolTally: poolTally)
+        let inputs = recordInputs(record, poolTally: poolTally, now: now)
         let base = displayLine(usage: inputs.usage, resets: inputs.resets, pool: inputs.pool, now: now)
         guard let claude = record.claudeResets else { return base }
         let summary = ClaudeResetCredits.summaryLine(claude, now: now)
@@ -237,13 +295,14 @@ enum ResetAdvisor {
     /// Advisor inputs from one stored reading plus its provider's tally — the
     /// wiring every surface repeats otherwise (#303).
     static func advise(record: UsageRecord, poolTally: ProviderPoolSummary.Tally?, now: Date) -> Advice {
-        let inputs = recordInputs(record, poolTally: poolTally)
+        let inputs = recordInputs(record, poolTally: poolTally, now: now)
         return advise(usage: inputs.usage, resets: inputs.resets, pool: inputs.pool, now: now)
     }
 
     private static func recordInputs(
         _ record: UsageRecord,
-        poolTally: ProviderPoolSummary.Tally?
+        poolTally: ProviderPoolSummary.Tally?,
+        now: Date
     ) -> (usage: Usage, resets: Resets, pool: Pool) {
         (
             usage: Usage(
@@ -251,7 +310,7 @@ enum ResetAdvisor {
                 weeklyResetsAt: UsageRecord.parseISO(record.weeklyReset),
                 sessionUsedPercent: record.sessionPercent
             ),
-            resets: resets(for: record),
+            resets: resets(for: record, now: now),
             pool: Pool(tally: poolTally)
         )
     }

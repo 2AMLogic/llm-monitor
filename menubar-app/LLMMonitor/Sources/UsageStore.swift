@@ -99,10 +99,11 @@ struct UsageRecord: Identifiable {
     var overageDisabledReason: String? = nil
     /// Whether the account is currently drawing on extra usage.
     var overageInUse: Bool? = nil
-    /// Unused Codex limit resets (`wham/usage`'s `rate_limit_reset_credits`),
-    /// parsed out of this row's `raw_data` archive (#298). nil = unknown —
-    /// never 0 — because most readings (Anthropic, `app-server`, rollout
-    /// snapshots) carry no such object.
+    /// Unused Codex limit resets (`wham/usage`'s `rate_limit_reset_credits`,
+    /// or `codex app-server`'s `rateLimitResetCredits` with each credit's
+    /// own expiry, #392), parsed out of this row's `raw_data` archive
+    /// (#298). nil = unknown — never 0 — because most readings (Anthropic,
+    /// rollout / loom-live snapshots) carry no such object.
     var resetCredits: OpenAIUsageResponse.ResetCredits? = nil
     /// The latest pasted Claude `cedar_ember` reading for this account (#285),
     /// from `claude_reset_readings`. nil = none imported (unknown, never 0).
@@ -381,6 +382,15 @@ struct CalibrationDataPoint: Identifiable {
     let id = UUID()
     let timestamp: Date
     let tokensPerPoint: Double
+}
+
+/// The latest non-synthetic `usage_history` row for a Codex account, carrying
+/// its archived source tag (`raw_data["source"]`) so `codex list` can report
+/// quota-container and Loom live readings alongside rollout logs.
+struct StoredCodexReading: Sendable {
+    let observedAt: Date
+    let rateLimit: RateLimitSnapshot
+    let source: String?
 }
 
 // `@Published`-driven state is only ever read/written from the main thread
@@ -674,6 +684,11 @@ class UsageStore: ObservableObject {
         // session container owns that home's refresh chain (`CodexProfiles`).
         addColumnIfMissing(db, table: "accounts",
                            column: "codex_home_mode", definition: "TEXT")
+
+        // A profile discovered before login keeps its local row and history.
+        // The first verified quota probe records its native account ID here.
+        addColumnIfMissing(db, table: "accounts",
+                           column: "codex_profile_account_id", definition: "TEXT")
 
         // Migration (transcript ingest, #197): the Claude session a subagent
         // transcript belongs to.
@@ -1432,7 +1447,39 @@ class UsageStore: ObservableObject {
         return filteredPoints
     }
 
-    func loadHistory(for accountId: String, daysBack: Int = 7, minChangePercent: Double = 1.0) -> [UsageDataPoint] {
+    nonisolated func loadProviderHistory(for provider: AccountProvider) async throws -> ProviderUsageHistory {
+        try Task.checkCancellation()
+        let db = try openDatabase(dbPath, readonly: true)
+        try db.execute("BEGIN")
+        let history = try ProviderUsageHistory.load(db: db, provider: provider, now: Date())
+        try db.execute("COMMIT")
+        return history
+    }
+
+    /// The hidden comparison traces still set the slider's seven-day domain.
+    /// Read the newest plottable timestamp without building those traces.
+    nonisolated func latestComparisonTimestamp(among accounts: Set<String>, daysBack: Int = 7) -> Date? {
+        guard !accounts.isEmpty else { return nil }
+        do {
+            let db = try openDatabase(dbPath, readonly: true)
+            let stmt = try db.prepare("""
+                SELECT account_id, timestamp FROM usage_history
+                WHERE timestamp >= ? AND weekly_all_percent IS NOT NULL
+                ORDER BY timestamp DESC
+            """)
+            for row in stmt.bind(cutoffISOString(daysBack: daysBack)) {
+                if let id = row[0] as? String, accounts.contains(id),
+                   let date = UsageRecord.parseISO(row[1] as? String) {
+                    return date
+                }
+            }
+        } catch {
+            print("Error loading comparison timestamp: \(error)")
+        }
+        return nil
+    }
+
+    nonisolated func loadHistory(for accountId: String, daysBack: Int = 7, minChangePercent: Double = 1.0) -> [UsageDataPoint] {
         do {
             guard FileManager.default.fileExists(atPath: dbPath) else {
                 return []
@@ -1481,7 +1528,7 @@ class UsageStore: ObservableObject {
         }
     }
 
-    func loadFullHistory(for accountId: String, daysBack: Int = 7, minChangePercent: Double = 1.0) -> [FullUsageDataPoint] {
+    nonisolated func loadFullHistory(for accountId: String, daysBack: Int = 7, minChangePercent: Double = 1.0) -> [FullUsageDataPoint] {
         do {
             guard FileManager.default.fileExists(atPath: dbPath) else {
                 return []
@@ -1618,43 +1665,102 @@ class UsageStore: ObservableObject {
         return nil
     }
 
+    /// The stored reading `codex list` should report for one account, paired
+    /// with its archived `raw_data["source"]` tag when present: the newest real
+    /// (non-synthetic) row that still has a current window (reset in the
+    /// future or unknown) — so a newer reading whose only window has rolled
+    /// over cannot hide an older source whose window is still running. When
+    /// every row has fully expired, the newest row is returned so the caller
+    /// can still report its age and source. Read-only, never spawns a
+    /// subprocess, and returns nil when no row exists or the newest row's
+    /// timestamp cannot be parsed.
+    nonisolated func latestStoredCodexReading(accountId: String, now: Date = Date()) -> StoredCodexReading? {
+        guard FileManager.default.fileExists(atPath: dbPath),
+              let db = try? openDatabase(dbPath, readonly: true),
+              let stmt = try? db.prepare("""
+                  SELECT timestamp, session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
+                  FROM usage_history
+                  WHERE account_id = ? AND is_synthetic = 0
+                  ORDER BY julianday(timestamp) DESC, id DESC LIMIT 1000
+              """) else { return nil }
+        var newest: StoredCodexReading?
+        for row in stmt.bind(accountId) {
+            guard let observedAt = UsageRecord.parseISO(row[0] as? String) else {
+                if newest == nil { return nil }
+                continue
+            }
+            let session = (row[1] as? Double).map {
+                RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(row[3] as? String))
+            }
+            let weekly = (row[2] as? Double).map {
+                RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(row[4] as? String))
+            }
+            var source: String?
+            if let raw = row[5] as? String, let data = raw.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let rawSource = obj["source"] as? String, !rawSource.isEmpty {
+                source = rawSource
+            }
+            let reading = StoredCodexReading(
+                observedAt: observedAt,
+                rateLimit: RateLimitSnapshot(session: session, weekly: weekly),
+                source: source
+            )
+            if newest == nil { newest = reading }
+            let hasCurrentWindow = [session, weekly].contains { w in
+                guard let w = w else { return false }
+                return w.resetAt.map { $0 > now } ?? true
+            }
+            if hasCurrentWindow { return reading }
+        }
+        return newest
+    }
+
     /// Load hourly token usage for an account from Claude Code data
-    func loadTokenHistory(for accountId: String, daysBack: Int = 7) -> [TokenDataPoint] {
+    nonisolated func loadTokenHistory(for accountId: String, daysBack: Int = 7) -> [TokenDataPoint] {
+        loadTokenHistoryByAccount(for: accountId, daysBack: daysBack)[accountId] ?? []
+    }
+
+    /// Group the visible comparison accounts in one pass over recent token usage.
+    nonisolated func loadTokenHistoryByAccount(for accountId: String? = nil, daysBack: Int = 7) -> [String: [TokenDataPoint]] {
         do {
             guard FileManager.default.fileExists(atPath: dbPath) else {
-                return []
+                return [:]
             }
 
             let db = try openDatabase(dbPath, readonly: true)
             let cutoffString = cutoffISOString(daysBack: daysBack)
 
+            let attribution = "COALESCE(ts.override_account_id, ts.inferred_account_id)"
+            let predicate = accountId == nil ? "IS NOT NULL" : "= ?"
             let sql = """
                 SELECT
                     strftime('%Y-%m-%dT%H:00:00Z', tu.timestamp) as hour,
                     SUM(tu.input_tokens) as input_tokens,
                     SUM(tu.output_tokens) as output_tokens,
                     SUM(tu.cache_creation_tokens) as cache_creation_tokens,
-                    SUM(tu.cache_read_tokens) as cache_read_tokens
+                    SUM(tu.cache_read_tokens) as cache_read_tokens,
+                    \(attribution) AS account
                 FROM token_usage tu
                 JOIN token_sessions ts ON tu.session_id = ts.session_id
-                WHERE COALESCE(ts.override_account_id, ts.inferred_account_id) = ?
-                  AND tu.timestamp >= ?
-                GROUP BY hour
+                WHERE tu.timestamp >= ? AND \(attribution) \(predicate)
+                GROUP BY account, hour
                 ORDER BY hour ASC
             """
 
-            var dataPoints: [TokenDataPoint] = []
+            var dataPoints: [String: [TokenDataPoint]] = [:]
             let statement = try db.prepare(sql)
 
-            for row in statement.bind(accountId, cutoffString) {
-                if let hourStr = row[0] as? String,
+            let bindings = [cutoffString] + (accountId.map { [$0] } ?? [])
+            for row in statement.bind(values: bindings) {
+                if let account = row[5] as? String, let hourStr = row[0] as? String,
                    let date = UsageRecord.parseISO(hourStr) {
                     let inputTokens = (row[1] as? Int64) ?? 0
                     let outputTokens = (row[2] as? Int64) ?? 0
                     let cacheCreationTokens = (row[3] as? Int64) ?? 0
                     let cacheReadTokens = (row[4] as? Int64) ?? 0
 
-                    dataPoints.append(TokenDataPoint(
+                    dataPoints[account, default: []].append(TokenDataPoint(
                         timestamp: date,
                         inputTokens: inputTokens,
                         outputTokens: outputTokens,
@@ -1668,7 +1774,7 @@ class UsageStore: ObservableObject {
 
         } catch {
             print("Error loading token history: \(error)")
-            return []
+            return [:]
         }
     }
 
@@ -1741,14 +1847,13 @@ class UsageStore: ObservableObject {
     /// nothing to show under any surface; a caller with `true` here but
     /// `hasTokenData(for:) == false` for every account should fall back to
     /// `loadHostTotalTokenHistory`.
-    func hasAnyTokenUsageData() -> Bool {
+    nonisolated func hasAnyTokenUsageData() -> Bool {
         do {
             guard FileManager.default.fileExists(atPath: dbPath) else {
                 return false
             }
             let db = try openDatabase(dbPath, readonly: true)
-            let count = try db.scalar("SELECT COUNT(*) FROM token_usage") as? Int64 ?? 0
-            return count > 0
+            return try db.scalar("SELECT 1 FROM token_usage LIMIT 1") != nil
         } catch {
             print("Error checking token_usage presence: \(error)")
             return false

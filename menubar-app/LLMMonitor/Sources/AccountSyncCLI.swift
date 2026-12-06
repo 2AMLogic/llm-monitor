@@ -298,6 +298,7 @@ enum AccountSyncCLI {
     /// state. `reset_credits` is omitted when unknown, never zeroed; the
     /// `resets` line is the same shared wording the table prints.
     private static func printListJSON(_ inputs: [PoolAccountInput]) {
+        let now = Date()
         let tallies = ProviderPoolSummary.tallyByProvider(inputs)
         var out: [[String: Any]] = []
         for input in inputs {
@@ -306,14 +307,14 @@ enum AccountSyncCLI {
                 "provider": input.account.provider.rawValue,
             ]
             if let usage = input.usage {
-                let r = ResetAdvisor.resets(for: usage)
+                let r = ResetAdvisor.resets(for: usage, now: now)
                 var credits: [String: Any] = [:]
                 if let c = r.count { credits["available_count"] = c }
                 if let u = r.usableNow { credits["usable_now"] = u }
                 if let e = r.endsAt { credits["ends_at"] = ISO8601DateFormatter().string(from: e) }
                 if let claude = usage.claudeResets {
                     credits["observed_at"] = ISO8601DateFormatter().string(from: claude.observedAt)
-                    if ClaudeResetCredits.isStale(claude) { credits["stale"] = true }
+                    if ClaudeResetCredits.isStale(claude, now: now) { credits["stale"] = true }
                     credits["grants"] = claude.grants.map { g -> [String: Any] in
                         var d: [String: Any] = [:]
                         if let v = g.type { d["type"] = v }
@@ -324,7 +325,7 @@ enum AccountSyncCLI {
                 }
                 if !credits.isEmpty { obj["reset_credits"] = credits }
                 obj["resets"] = ResetAdvisor.displayLine(
-                    record: usage, poolTally: tallies[input.account.provider], now: Date()
+                    record: usage, poolTally: tallies[input.account.provider], now: now
                 ) ?? ResetAdvisor.State.none.jsonKey
             } else {
                 obj["resets"] = "resets: unknown"
@@ -374,7 +375,7 @@ enum AccountSyncCLI {
         // provider's pool tally — the record-based entry point the popover
         // tooltip and menubar marker also use (#305), so reset credits come
         // from this same row (`usage.resetCredits`). An unknown reading (e.g.
-        // an `app-server` or rollout Codex reading, or a provider whose feed
+        // a rollout or loom-live Codex reading, or a provider whose feed
         // has not landed) says "resets: unknown" — never 0, never silence
         // that reads as 0.
         let advice = ResetAdvisor.displayLine(record: usage, poolTally: poolTally, now: Date()) ?? "—"
