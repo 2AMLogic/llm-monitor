@@ -160,6 +160,26 @@ struct EnvImportResult {
     var identityOnly: Bool = false
 }
 
+/// Paste Accounts' replace semantics, as one pure rule (#338). The view only
+/// executes the answer, so a regression test can pin it without SwiftUI.
+enum PasteReplacement {
+    /// Accounts a paste removes: those of a provider the paste described with
+    /// a credentialed entry, whose email the paste does not list. A
+    /// **personal** account is never removed — Copy deliberately omits it, so
+    /// its absence from a paste says nothing about whether it is wanted here.
+    static func accountsToRemove(from accounts: [Account], results: [EnvImportResult]) -> [Account] {
+        let providersInPaste = Set(results.filter { !$0.identityOnly }.map { $0.provider })
+        let pastedEmailsByProvider = Dictionary(grouping: results, by: { $0.provider })
+            .mapValues { Set($0.map { $0.email.lowercased() }) }
+        return accounts.filter { account in
+            guard account.scope != .personal else { return false }
+            guard providersInPaste.contains(account.provider) else { return false }
+            let pastedEmails = pastedEmailsByProvider[account.provider] ?? []
+            return !pastedEmails.contains((account.email ?? "").lowercased())
+        }
+    }
+}
+
 // `@Published`-driven state is only ever read/written from the main thread
 // today (SwiftUI views on macOS; a single Task-driven headless loop that
 // pumps via `dispatchMain()` on Linux) — @MainActor isolation matches actual

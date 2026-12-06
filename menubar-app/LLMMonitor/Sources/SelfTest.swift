@@ -156,6 +156,7 @@ enum SelfTest {
         ("AbsentVocabularyIsDistinct", { testAbsentVocabularyIsDistinct() }),
         ("AccountScopeTransfers", { testAccountScopeTransfers() }),
         ("AccountScopePull", { testAccountScopePull() }),
+        ("AccountScopePasteKeepsPersonal", { testAccountScopePasteKeepsPersonal() }),
         ("AccountSyncExcludesOpenAIAccounts", { testAccountSyncExcludesOpenAIAccounts() }),
         ("AccountSyncExportHasUniqueEmailsAndNoOpenAI", { testAccountSyncExportHasUniqueEmailsAndNoOpenAI() }),
         ("AccountImportCreatesMissingDatabase", { testAccountImportCreatesMissingDatabase() }),
@@ -8845,6 +8846,31 @@ enum SelfTest {
                 failures.append("account scope transfer test threw: \(error)")
             }
         }
+    }
+
+    /// #338: Copy omits personal accounts, so Paste's replace semantics must
+    /// never treat their absence from the paste as a request to delete them.
+    private static func testAccountScopePasteKeepsPersonal() {
+        func account(_ id: String, _ email: String, _ scope: AccountScope,
+                     _ provider: AccountProvider = .anthropic) -> Account {
+            Account(id: id, provider: provider, scope: scope, accountName: nil, email: email,
+                    plan: nil, lastUpdated: nil, latestPercent: nil)
+        }
+        let accounts = [
+            account("work-kept", "Work@example.test", .work),
+            account("work-omitted", "old@example.test", .work),
+            account("home", "home@example.test", .personal),
+            account("zai-home", "zai@example.test", .personal, .zai),
+        ]
+        let results = [EnvImportResult(email: "work@example.test", success: true, error: nil)]
+        let removed = PasteReplacement.accountsToRemove(from: accounts, results: results).map { $0.id }
+        expectEqual(removed, ["work-omitted"], "paste removes only the omitted work account of the same provider")
+
+        // An identity-only paste arms nothing, personal or not.
+        var declared = EnvImportResult(email: "x@example.test", success: true, error: nil)
+        declared.identityOnly = true
+        expectEqual(PasteReplacement.accountsToRemove(from: accounts, results: [declared]).count, 0,
+                    "identity-only paste removes nothing")
     }
 
     private static func testAccountScopePull() {

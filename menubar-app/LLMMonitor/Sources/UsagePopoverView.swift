@@ -907,14 +907,11 @@ struct UsagePopoverView: View {
                 // silently unregisters a working, provisioned home — a
                 // destructive act the operator never asked for, to undo work
                 // (`codex provision`) that can only be redone interactively.
-                let providersInPaste = Set(results.filter { !$0.identityOnly }.map { $0.provider })
-                let pastedEmailsByProvider = Dictionary(grouping: results, by: { $0.provider })
-                    .mapValues { Set($0.map { $0.email.lowercased() }) }
-                let toRemove = store.accounts.filter { account in
-                    guard providersInPaste.contains(account.provider) else { return false }
-                    let pastedEmails = pastedEmailsByProvider[account.provider] ?? []
-                    return !pastedEmails.contains((account.email ?? "").lowercased())
-                }
+                //
+                // **Personal accounts (#338) are never removed**: Copy omits
+                // them, so their absence from a paste is not a request to
+                // delete them (see `PasteReplacement`).
+                let toRemove = PasteReplacement.accountsToRemove(from: store.accounts, results: results)
                 for account in toRemove { removeAccount(account) }
                 if !toRemove.isEmpty { store.loadFromDatabase() }
 
