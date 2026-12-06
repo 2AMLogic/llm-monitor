@@ -3605,6 +3605,7 @@ enum SelfTest {
                 let listing = dir.appendingPathComponent("listing").path
                 let built = dir.appendingPathComponent("image-built").path
                 let buildFails = dir.appendingPathComponent("build-fails").path
+                let holdBuild = dir.appendingPathComponent("hold-build").path
                 let profileRoot = dir.appendingPathComponent("profiles").path
                 let home = dir.appendingPathComponent("profiles/agent-1").path
                 try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
@@ -3626,7 +3627,11 @@ enum SelfTest {
                     case "$1" in
                       ps) [ "$2" = "-a" ] || exit 1; cat '\(listing)' ;;
                       image) [ -f '\(built)' ] ;;
-                      build) cat > /dev/null; sleep 1; [ ! -f '\(buildFails)' ] && touch '\(built)' ;;
+                      build) cat > /dev/null
+                             while [ -f '\(holdBuild)' ]; do sleep 0.05; done
+                             [ ! -f '\(buildFails)' ] && touch '\(built)' ;;
+                      container) [ "$2" = inspect ] && [ "$5" = abc123 ] || exit 1
+                                 echo '\(CodexQuotaContainer.builtInImage)' ;;
                       run) echo '\(provisioned)' > '\(listing)'; echo abc123 ;;
                       exec) [ "$3" = abc123 ] || exit 1
                             echo '{"id":1,"result":{"userAgent":"stub"}}'
@@ -3655,6 +3660,15 @@ enum SelfTest {
                     try String(contentsOfFile: log, encoding: .utf8).split(whereSeparator: \.isNewline)
                         .filter { $0.hasPrefix(command) }.count
                 }
+                func waitForBuildCalls(_ minimum: Int) throws -> Int {
+                    let deadline = Date().addingTimeInterval(30)
+                    var count = try calls("build ")
+                    while count < minimum && Date() < deadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                        count = try calls("build ")
+                    }
+                    return count
+                }
                 @MainActor func settleBuild() {
                     let deadline = Date().addingTimeInterval(30)
                     while poller.codexQuotaImageBuild.isBuilding, Date() < deadline {
@@ -3666,10 +3680,12 @@ enum SelfTest {
                 try Data().write(to: URL(fileURLWithPath: listing))
                 let start = Date()
                 try Data().write(to: URL(fileURLWithPath: buildFails))
+                try Data().write(to: URL(fileURLWithPath: holdBuild))
                 expectEqual(refresh(poller), 0, "a missing built-in image starts a background build and measures nothing yet")
-                expectEqual(try calls("build "), 1, "the image is built in the background")
+                expectEqual(try waitForBuildCalls(1), 1, "the image is built in the background")
                 expectEqual(refresh(poller), 0, "a poll while the build runs measures nothing")
                 expectEqual(try calls("build "), 1, "only one build runs at a time")
+                try FileManager.default.removeItem(atPath: holdBuild)
                 settleBuild()
                 expectEqual(poller.codexQuotaImageBuild.failures, 1, "the failed build is recorded")
                 let retryAt = poller.codexQuotaImageBuild.retryAt ?? start
@@ -3680,7 +3696,7 @@ enum SelfTest {
                 expectEqual(try calls("build "), 1, "…and starts no second build")
                 try FileManager.default.removeItem(atPath: buildFails)
                 expectEqual(refresh(poller, now: retryAt), 0, "the first poll at the backoff retries the build")
-                expectEqual(try calls("build "), 2, "…exactly once more")
+                expectEqual(try waitForBuildCalls(2), 2, "…exactly once more")
                 settleBuild()
                 expect(poller.codexQuotaImageBuild.isReady, "the retried build succeeded")
                 expectEqual(refresh(poller, force: false), 1, "a successful build lets the very next poll, unforced, measure")
