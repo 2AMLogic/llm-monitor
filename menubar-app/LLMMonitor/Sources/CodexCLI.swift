@@ -524,13 +524,18 @@ enum CodexCLI {
         now: Date = Date()
     ) -> String {
         let local = CodexProfiles.latestSnapshot(home: home, now: now)
-        if let stored = stored,
-           stored.sessionPercent != nil || stored.weeklyPercent != nil,
-           local.map({ stored.observedAt > $0.observedAt }) ?? true {
+        // Compare usable readings only, as `pollCodexSnapshot` does: expired
+        // windows are dropped independently on each side, and a stored reading
+        // wins only when strictly newer (an exact tie keeps the rollout).
+        let usableLocal = local.flatMap { $0.rateLimit.isEmpty ? nil : $0 }
+        let storedPercents = stored?.usablePercents(now: now)
+        if let stored = stored, let percents = storedPercents,
+           percents.session != nil || percents.weekly != nil,
+           usableLocal.map({ stored.observedAt > $0.observedAt }) ?? true {
             let hours = now.timeIntervalSince(stored.observedAt) / 3600
             let age = hours < 48 ? String(format: "%.0fh ago", hours) : String(format: "%.1fd ago", hours / 24)
             func pct(_ value: Double?) -> String { value.map { String(format: "%.0f%%", $0) } ?? "—" }
-            var line = "5h \(pct(stored.sessionPercent)) · weekly \(pct(stored.weeklyPercent)) as of \(age)"
+            var line = "5h \(pct(percents.session)) · weekly \(pct(percents.weekly)) as of \(age)"
             if let host = stored.peerHost {
                 line += " · via \(host)"
             } else if stored.source == "loom-accounts-check-live" {
@@ -592,9 +597,12 @@ enum CodexCLI {
     /// launched the app still answers, with nothing to mirror.
     // Not private: exercised directly by SelfTest.
     static func readingsDocument(dbPath: String?) -> Data {
-        let path = dbPath ?? AppPaths.databasePath
+        // The default lookup never touches `AppPaths.dataDirectory`: that
+        // static runs the legacy-directory migration, and this read-only verb
+        // must not create, rename or unlink anything on a peer.
+        let path = dbPath ?? AppPaths.existingDatabasePath()
         var readings: [CodexPeerReadings.Reading] = []
-        if FileManager.default.fileExists(atPath: path),
+        if let path = path, FileManager.default.fileExists(atPath: path),
            let db = try? openDatabase(path, readonly: true) {
             do {
                 let rows = try db.prepare("""
@@ -610,13 +618,19 @@ enum CodexCLI {
                     let profile = (home as NSString).lastPathComponent
                     guard !profile.isEmpty else { continue }
                     let plan = (row[2] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    // Newest row this host *observed itself*: a row mirrored
+                    // from a peer (`source` = `peer:<host>`) is skipped, so a
+                    // mirror never re-exports another host's reading under its
+                    // own name and the observer's identity survives every hop.
                     let latest = try db.prepare("""
                         SELECT timestamp, session_percent, weekly_all_percent,
-                               session_reset, weekly_reset
+                               session_reset, weekly_reset, raw_data
                         FROM usage_history WHERE account_id = ? AND is_synthetic = 0
-                        ORDER BY timestamp DESC, rowid DESC LIMIT 1
+                        ORDER BY timestamp DESC, rowid DESC
                     """)
                     for usage in latest.bind(id) {
+                        if let source = OpenAIUsageResponse.storedReadingSource(usage[5] as? String),
+                           source.hasPrefix(CodexPeerReadings.peerSourcePrefix) { continue }
                         guard let observedAt = UsageRecord.parseISO(usage[0] as? String) else { continue }
                         let session = (usage[1] as? Double).map {
                             RateLimitWindow(kind: .session, usedPercent: $0,
@@ -630,6 +644,7 @@ enum CodexCLI {
                             profile: profile, host: "", observedAt: observedAt, plan: plan,
                             rateLimit: RateLimitSnapshot(session: session, weekly: weekly)
                         ))
+                        break  // newest locally observed row only
                     }
                 }
             } catch {

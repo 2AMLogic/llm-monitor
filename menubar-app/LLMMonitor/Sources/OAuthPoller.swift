@@ -955,7 +955,8 @@ class OAuthPoller: ObservableObject {
         let live = loomCodexLiveReading(home: home)
         let peer = codexPeerReading(home: home)
 
-        // Candidates in precedence order; each displaces the incumbent only
+        // Candidates in precedence order (rollout → live → peer, the pre-peer
+        // tie rule: an exact tie keeps the rollout); each displaces the incumbent only
         // when strictly newer (an equal timestamp keeps the incumbent), which
         // reproduces the pre-peer two-source rule exactly and adds the peer as
         // the last-resort claim.
@@ -964,14 +965,14 @@ class OAuthPoller: ObservableObject {
             if let current = best, current.observedAt >= observedAt { return }
             best = (observedAt, rateLimit, plan, source)
         }
+        if let snapshot = usableRollout {
+            prefer(observedAt: snapshot.observedAt, rateLimit: snapshot.rateLimit,
+                   plan: snapshot.plan, source: "codex-rollout-snapshot")
+        }
         if let live = live {
             prefer(observedAt: live.observedAt, rateLimit: live.rateLimit,
                    plan: nil,  // `accounts check` reports availability, not the plan name.
                    source: "loom-accounts-check-live")
-        }
-        if let snapshot = usableRollout {
-            prefer(observedAt: snapshot.observedAt, rateLimit: snapshot.rateLimit,
-                   plan: snapshot.plan, source: "codex-rollout-snapshot")
         }
         if let peer = peer {
             prefer(observedAt: peer.observedAt, rateLimit: peer.rateLimit,
@@ -1202,6 +1203,20 @@ class OAuthPoller: ObservableObject {
         let sessionPercent: Double?
         let weeklyPercent: Double?
         let source: String?
+        var sessionReset: Date? = nil
+        var weeklyReset: Date? = nil
+
+        /// The percentages still describing a live window at `now`: a window
+        /// whose reset has passed is dropped independently of the other, the
+        /// rule `pollCodexSnapshot` applies to every source.
+        func usablePercents(now: Date) -> (session: Double?, weekly: Double?) {
+            func live(_ percent: Double?, _ reset: Date?) -> Double? {
+                guard let percent = percent else { return nil }
+                if let reset = reset, reset <= now { return nil }
+                return percent
+            }
+            return (live(sessionPercent, sessionReset), live(weeklyPercent, weeklyReset))
+        }
 
         /// The peer host when this reading was mirrored from one
         /// (`source` = `peer:<host>`), else nil.
@@ -1221,7 +1236,8 @@ class OAuthPoller: ObservableObject {
               let db = try? openDatabase(dbPath, readonly: true) else { return nil }
         do {
             let stmt = try db.prepare("""
-                SELECT timestamp, session_percent, weekly_all_percent, raw_data
+                SELECT timestamp, session_percent, weekly_all_percent, raw_data,
+                       session_reset, weekly_reset
                 FROM usage_history WHERE account_id = ? AND is_synthetic = 0
                 ORDER BY timestamp DESC, rowid DESC LIMIT 1
             """)
@@ -1232,7 +1248,9 @@ class OAuthPoller: ObservableObject {
                     observedAt: timestamp,
                     sessionPercent: row[1] as? Double,
                     weeklyPercent: row[2] as? Double,
-                    source: source
+                    source: source,
+                    sessionReset: UsageRecord.parseISO(row[4] as? String),
+                    weeklyReset: UsageRecord.parseISO(row[5] as? String)
                 )
             }
             return nil

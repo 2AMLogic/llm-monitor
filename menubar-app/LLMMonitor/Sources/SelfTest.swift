@@ -66,6 +66,7 @@ enum SelfTest {
         ("CodexPeerFetchAgainstStub", { testCodexPeerFetchAgainstStub() }),
         ("CodexPeerReadingPreferredOnlyWhenNewer", { testCodexPeerReadingPreferredOnlyWhenNewer() }),
         ("CodexReadingsVerbDocument", { testCodexReadingsVerbDocument() }),
+        ("ExistingDatabasePathNeverMigrates", { testExistingDatabasePathNeverMigrates() }),
         ("ClaudeTokenFileScanning", { testClaudeTokenFileScanning() }),
         ("ClaudeTokenTargetAndAccountsEnv", { testClaudeTokenTargetAndAccountsEnv() }),
         ("ClaudeAccountRekey", { testClaudeAccountRekey() }),
@@ -2819,6 +2820,9 @@ enum SelfTest {
         expect(agent2?.hasMeasurement == false,
                "a row whose only window has rolled over measured nothing — never treated as a reading")
 
+        let undated = #"{"schema":1,"generated_at":"\#(iso.string(from: now))","readings":[{"profile":"a","windows":[{"kind":"7d","used_percent":95.0}]},{"profile":"b","observed_at":"garbage","windows":[{"kind":"7d","used_percent":95.0}]}]}"#
+        expectEqual(CodexPeerReadings.decode(Data(undated.utf8), host: "h", now: now)?.readings.count, 0,
+                    "a row with a missing or malformed observed_at is skipped, never stamped with the clock")
         expect(CodexPeerReadings.decode(Data("not json".utf8), host: "h", now: now) == nil,
                "undecodable output is not a document")
         expect(CodexPeerReadings.decode(Data(#"{"schema":1,"readings":[]}"#.utf8), host: "h", now: now) != nil,
@@ -3025,6 +3029,29 @@ enum SelfTest {
             expectEqual(latestRow().weekly, 77, "the live check outranks an older peer reading")
             expectEqual(latestRow().source, "loom-accounts-check-live", "…as the live row's own source records")
 
+            // 4b. An exact tie between the live check and the rollout keeps the
+            //     rollout (the pre-peer rule), with peers disabled.
+            poller.setCodexPeerReadings([:])
+            poller.setLoomCodexLiveReadings(["agent-1": liveReading(at: UsageRecord.parseISO(snapshotISO) ?? snapshotAt, weekly: 88)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expect(latestRow().weekly != 88, "an exact live/rollout tie never stores the live figure")
+
+            // 4c. `codex list` compares usable windows: an expired stored
+            //     window loses to a usable rollout, and a usable stored one
+            //     beats an expired rollout only when strictly newer.
+            let nowRef = Date()
+            let expiredStored = OAuthPoller.CodexReadingSummary(
+                observedAt: nowRef.addingTimeInterval(-3600), sessionPercent: nil, weeklyPercent: 61,
+                source: "peer:middle", sessionReset: nil, weeklyReset: nowRef.addingTimeInterval(-60))
+            let rolloutLine = CodexCLI.snapshotSummary(home: home, stored: expiredStored, now: nowRef)
+            expect(!rolloutLine.contains("via middle") && rolloutLine.contains("43%"),
+                   "a stored reading whose weekly window has reset never beats the usable rollout")
+            let liveStored = OAuthPoller.CodexReadingSummary(
+                observedAt: UsageRecord.parseISO(snapshotISO) ?? snapshotAt, sessionPercent: nil, weeklyPercent: 77,
+                source: "loom-accounts-check-live", sessionReset: nil, weeklyReset: nowRef.addingTimeInterval(86400))
+            expect(CodexCLI.snapshotSummary(home: home, stored: liveStored, now: nowRef).contains("43%"),
+                   "a stored reading tied with the rollout keeps the rollout, as the poller does")
+
             // 5. No peer readings at all: the rollout snapshot still polls,
             //    unchanged, and a re-read writes no duplicate row.
             poller.setCodexPeerReadings([:])
@@ -3095,6 +3122,41 @@ enum SelfTest {
             expectEqual(reading?.rateLimit.weekly?.usedPercent, 43, "…and the weekly figure")
             expectEqual(reading?.observedAt, UsageRecord.parseISO(observed),
                         "…stamped with the reading's own timestamp, never the synthetic row's")
+
+            // A newer row mirrored from a peer is never re-exported: the
+            // observer's identity must survive every hop.
+            let mirrored = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-30))
+            try! db.run("""
+                INSERT INTO usage_history (account_id, timestamp, session_percent, weekly_all_percent,
+                                           is_synthetic, raw_data)
+                VALUES ('acct-1', '\(mirrored)', 1.0, 99.0, 0, '{"source":"peer:origin"}')
+            """)
+            let again = CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: dbPath), host: "requester")
+            expectEqual(again?.readings.first?.rateLimit.weekly?.usedPercent, 43,
+                        "a peer-mirrored row is skipped: only this host's own observation is exported")
+        }
+    }
+
+    /// The default `codex readings` lookup is read-only: it must never run the
+    /// legacy-directory migration or create `.llm-monitor`.
+    private static func testExistingDatabasePathNeverMigrates() {
+        withSelfTestTempDir("peer-verb-home") { dir in
+            let fm = FileManager.default
+            let home = dir.path
+            expect(AppPaths.existingDatabasePath(home: home) == nil, "an empty home has no database")
+            expect(!fm.fileExists(atPath: home + "/.llm-monitor"), "…and the lookup created nothing")
+            try? fm.createDirectory(atPath: home + "/.claude-monitor", withIntermediateDirectories: true)
+            _ = fm.createFile(atPath: home + "/.claude-monitor/sentinel", contents: Data())
+            expect(AppPaths.existingDatabasePath(home: home) == nil, "a legacy dir with no database yields nil")
+            expect(fm.fileExists(atPath: home + "/.claude-monitor/sentinel") && !fm.fileExists(atPath: home + "/.llm-monitor"),
+                   "…and the legacy directory is not renamed")
+            _ = fm.createFile(atPath: home + "/.claude-monitor/usage.db", contents: Data())
+            expectEqual(AppPaths.existingDatabasePath(home: home), home + "/.claude-monitor/usage.db",
+                        "an un-migrated legacy database is read in place")
+            try? fm.createDirectory(atPath: home + "/.llm-monitor", withIntermediateDirectories: true)
+            _ = fm.createFile(atPath: home + "/.llm-monitor/usage.db", contents: Data())
+            expectEqual(AppPaths.existingDatabasePath(home: home), home + "/.llm-monitor/usage.db",
+                        "the current directory wins over the legacy one")
         }
     }
 

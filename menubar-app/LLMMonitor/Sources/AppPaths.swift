@@ -45,6 +45,20 @@ enum AppPaths {
 
     static var databasePath: String { path("usage.db") }
 
+    /// The database a **read-only** verb should open, found without touching
+    /// `dataDirectory` — so it can never run the legacy migration (which
+    /// renames `~/.claude-monitor`) or create anything. `~/.llm-monitor`
+    /// wins; an un-migrated `~/.claude-monitor` is read in place; nil when
+    /// neither holds a database.
+    static func existingDatabasePath(home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String? {
+        for name in [directoryName, legacyDirectoryName] {
+            let candidate = ((home as NSString).appendingPathComponent(name) as NSString)
+                .appendingPathComponent("usage.db")
+            if FileManager.default.fileExists(atPath: candidate) { return candidate }
+        }
+        return nil
+    }
+
     /// An environment override: `LLM_MONITOR_<name>`. Empty values count as
     /// unset. (The pre-rename `CLAUDE_MONITOR_<name>` fallback was removed
     /// with the other 2.0 compatibility shims, #210.)

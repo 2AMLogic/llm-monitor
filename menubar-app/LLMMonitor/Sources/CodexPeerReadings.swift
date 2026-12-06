@@ -236,7 +236,9 @@ enum CodexPeerReadings {
         for row in rows {
             guard let profile = (row["profile"] as? String)?
                 .trimmingCharacters(in: .whitespaces), !profile.isEmpty else { continue }
-            let observedAt = UsageRecord.parseISO(row["observed_at"] as? String) ?? generatedAt
+            // No observation time, no reading: substituting the document's
+            // (or the polling) clock would make an old measurement look fresh.
+            guard let observedAt = UsageRecord.parseISO(row["observed_at"] as? String) else { continue }
             let plan = (row["plan"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             let windows = ((row["windows"] as? [[String: Any]]) ?? [])
                 .compactMap { parseWindow($0, now: now) }
