@@ -177,6 +177,7 @@ enum SelfTest {
         ("AccountSyncPullImportsPeerBundle", { testAccountSyncPullImportsPeerBundle() }),
         ("AccountSyncPullRejectsUndecodableBodyWithoutEchoingIt", { testAccountSyncPullRejectsUndecodableBodyWithoutEchoingIt() }),
         ("PipeDrainDeliversEOFAfterChildWriteThenExit", { testPipeDrainDeliversEOFAfterChildWriteThenExit() }),
+        ("RunCapturingReturnsOutputHeldOpenByDescendant", { testRunCapturingReturnsOutputHeldOpenByDescendant() }),
         ("MergeDuplicateAccountsSharingEmail", { testMergeDuplicateAccountsSharingEmail() }),
         ("AccountDeletionRemovesCredentials", { testAccountDeletionRemovesCredentials() }),
         ("PurgeOrphanedCredentialsMigration", { testPurgeOrphanedCredentialsMigration() }),
@@ -10847,6 +10848,50 @@ enum SelfTest {
             expectEqual(result.status, 3, "iteration \(iteration): the child's own exit status is observed")
             expectEqual(String(data: result.stderr, encoding: .utf8), "hi\n",
                         "iteration \(iteration): stderr written just before exit is still captured")
+        }
+    }
+
+    /// A descendant that inherits a child's pipes keeps them open past the
+    /// child's exit (#234). `runCapturing` must still return what was read —
+    /// a builder's error text, for one — with the child's own status (#358).
+    private static func testRunCapturingReturnsOutputHeldOpenByDescendant() {
+        withSelfTestTempDir("held-open") { dir in
+            do {
+                let plain = blockOnQuotaProbe {
+                    await SubprocessIO.runCapturing(
+                        executable: "/bin/sh",
+                        arguments: ["-c", "echo out-marker; echo err-marker >&2; exit 7"], timeout: 30)
+                } ?? nil
+                expectEqual(plain?.status, 7, "an ordinary exit keeps the child's status")
+                expectEqual(plain?.stdout, Data("out-marker\n".utf8), "…and its complete stdout")
+                expectEqual(plain?.stderr, Data("err-marker\n".utf8), "…and its complete stderr")
+
+                let pidFile = dir.appendingPathComponent("holder.pid").path
+                let holder = try writeStub(in: dir, name: "holder", body: """
+                    #!/bin/sh
+                    sleep 20 &
+                    echo $! > '\(pidFile)'
+                    echo out-marker
+                    echo err-marker >&2
+                    exit 7
+                    """)
+                let started = Date()
+                let held = blockOnQuotaProbe {
+                    await SubprocessIO.runCapturing(executable: holder, arguments: [], timeout: 30, drainTimeout: 0.5)
+                } ?? nil
+                let elapsed = Date().timeIntervalSince(started)
+                _ = runShell("kill \"$(cat '\(pidFile)')\" 2>/dev/null", environment: [:])
+                expectEqual(held?.status, 7, "the direct child's exit status is kept while a descendant holds the pipes")
+                expectEqual(held?.stdout, Data("out-marker\n".utf8),
+                            "stdout read before the wait ran out is returned, not discarded")
+                expectEqual(held?.stderr, Data("err-marker\n".utf8),
+                            "stderr read before the wait ran out is returned, not discarded")
+                expect(elapsed < 15, "it returns within the drain bound, before the 20 s descendant exits "
+                        + "(took \(String(format: "%.1f", elapsed))s)")
+            } catch {
+                checks += 1
+                failures.append("held-open output test threw: \(error)")
+            }
         }
     }
 
