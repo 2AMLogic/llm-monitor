@@ -28,15 +28,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and an orange marker on the menu-bar percentage. Unknown reset data reads
   "resets: unknown" in `accounts list`, never 0; the popover row shows only the
   actionable badges, not the unknown case.
+- **Loom Codex profiles created while the monitor runs are registered
+  automatically** (#368, #371). Each usage poll tick now discovers new profile
+  directories under the Loom profile root without a relaunch or `codex list`,
+  and guards registration so an account id whose row already owns another home
+  no longer takes over that row.
+
+### Changed
+
+- **Popover sorting is 10-45× faster and deterministic for equal reset times**
+  (#330, #331, #333).
+
+### Removed
+
+- **The Claude Monitor → LLM Monitor compatibility shims** (#210). The 2.0
+  rename's transitional links are retired. On launch, `AppPaths` removes the
+  old relative link `~/.claude-monitor -> .llm-monitor`, preserves custom
+  symlinks, and ignores `CLAUDE_MONITOR_*` environment fallbacks.
+  `accounts push` and `accounts pull` call `llm-monitor` on peers. The
+  installer retires its legacy binary and data-directory links, and releases
+  attach only the `llm-monitor-linux-x64` asset. The one-time *move* of a real pre-2.0
+  `~/.claude-monitor` directory to `~/.llm-monitor` is kept, so a straggler
+  1.x host still upgrades cleanly. Older 2.x clients initiating account sync
+  with an upgraded peer need `--remote-bin llm-monitor`.
 
 ### Fixed
 
+- **`accounts list` and `ranking.json` now count a 100%-used Codex window as
+  exhausted** (#367, #370). A Codex snapshot whose weekly window reached 100%
+  without an explicit status string was exported as `available` and tallied
+  usable while the popover counted it exhausted; export status classification
+  now treats any stored window at its cap as spent.
+- **The popover pool tally now honours archived provider rejections below
+  100%** (#372, #373). A seat rejected by the provider before its usage reached
+  100% was still counted usable in the popover while `accounts list` and
+  `ranking.json` marked it exhausted or rate-limited; the popover now reads the
+  archived status verdicts with the same precedence.
+- **Linux container builds no longer leave a root-owned `.build/`** (#343).
+  `install-linux.sh --from-source` and the README recipe build as the invoking
+  user from `scripts/Dockerfile.swift-linux`.
+- **Live Codex quota in the Mac menu bar** (#346). After login or reboot, the
+  app could fall back to older readings because its search path omitted Docker
+  Desktop. The live check now includes Docker Desktop’s command-line directories.
 - **Codex usage archives no longer truncate differently on every poll** (#301,
   #312). Over the 200-field cap, the archived field set depended on dictionary
   order; keys are now walked in sorted order.
 - **The latest reading no longer shows 0% right after a reset** (#310, #311).
   The synthetic reset row could share a timestamp with the real row and win the
   "newest row" read; reads now tie-break on insertion order.
+- **`install-linux.sh --from-release` now refuses non-`x86_64` hosts before
+  downloading** (#289, #294). Running `--from-release` on `arm64`/`aarch64` now
+  exits immediately naming the host architecture and pointing at `--from-source`
+  or `--binary` instead of installing an incompatible `x86_64` binary.
 
 ## [2.2.0] - 2026-11-14
 
@@ -147,8 +190,8 @@ token pool out of git.
 - **Sibling copies of the Loom token pool could be committed** (#217).
   `.loom/tokens.*/` and `.loom/tokens-*/` are now ignored in this public repo;
   a sibling copy is how the pool leaked into `rjwalters/loom`.
-- **A Claude account stored under the wrong org id** (agent-18: `7fe8a5ad`,
-  while its token reports `1fdc58c0`) is re-keyed with all its history, and a
+- **A Claude account stored under the wrong org id** (its token
+  reports a different one) is re-keyed with all its history, and a
   ping whose org doesn't match its row is now flagged as drift instead of
   being silently recorded there.
 - **`--db` runs read and rewrote the live `accounts.env`.** The account lists now
