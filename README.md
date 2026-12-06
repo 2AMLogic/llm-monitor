@@ -233,7 +233,10 @@ manually before removing it by ID.
   CA certificates and the static Codex release binary, nothing else. The
   first build downloads the Codex release from GitHub. Set
   `LLM_MONITOR_CODEX_QUOTA_IMAGE` to run an image of your own that has
-  `codex` on its `PATH`; that image is never built by the app.
+  `codex` on its `PATH`; that image is never built by the app. The image may
+  be a tag or a digest reference. An existing quota container is kept while it
+  was created from the same reference and replaced when the reference or the
+  profile home changes.
 - **A Loom session reserves its profile even while stopped.** If
   `docker ps -a` lists either `loom-codex-session-<profile>` or the container
   named in the profile’s `.session-managed.json`, LLM Monitor leaves that
