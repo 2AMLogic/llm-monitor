@@ -64,13 +64,7 @@ enum ClaudeCLI {
             }
             let failed = results.filter { !$0.success }.count
             print("Synced \(results.count - failed)/\(results.count) changed token file(s).")
-            if let storePath = storePath {
-                RankingExporter.exportNow(
-                    dbPath: storePath,
-                    outputPath: (storePath as NSString).deletingLastPathComponent + "/ranking.json")
-            } else {
-                RankingExporter.exportNow()
-            }
+            exportRanking(storePath)
             exit(failed == 0 ? 0 : 1)
         }
         dispatchMain()
@@ -134,17 +128,34 @@ enum ClaudeCLI {
         } catch {
             CLIArgs.fail("The input is not a JSON object")
         }
-        let store = UsageStore(dbPath: dbPath)
-        guard FileManager.default.fileExists(atPath: dbPath ?? AppPaths.databasePath),
-              let id = store.claudeAccountId(matching: account) else {
+        let resolvedDBPath = dbPath ?? AppPaths.databasePath
+        guard FileManager.default.fileExists(atPath: resolvedDBPath) else {
+            CLIArgs.fail("No database at \(resolvedDBPath). Launch the app (or run the headless daemon) once first.")
+        }
+        let store = UsageStore(dbPath: resolvedDBPath)
+        store.ensureDatabase()
+        guard let id = store.claudeAccountId(matching: account) else {
             CLIArgs.fail("No Claude account matches '\(account)'. Nothing stored.")
         }
         guard store.saveClaudeResets(accountId: id, grants: grants, observedAt: Date()) else {
             CLIArgs.fail("Could not store the reading.")
         }
+        exportRanking(dbPath)
         let held = grants.reduce(0) { $0 + ($1.resetsLeft ?? 0) }
         print("Stored \(grants.count) grant(s), \(held) reset(s) held, for \(account).")
         exit(0)
+    }
+
+    private static func exportRanking(_ storePath: String?) {
+        if let storePath = storePath {
+            let outputPath = URL(fileURLWithPath: storePath)
+                .deletingLastPathComponent()
+                .appendingPathComponent("ranking.json")
+                .path
+            RankingExporter.exportNow(dbPath: storePath, outputPath: outputPath)
+        } else {
+            RankingExporter.exportNow()
+        }
     }
 
     private static func printUsage() {

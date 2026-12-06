@@ -324,7 +324,8 @@ enum AccountSyncCLI {
                 }
                 if !credits.isEmpty { obj["reset_credits"] = credits }
                 obj["resets"] = ResetAdvisor.displayLine(
-                    record: usage, poolTally: tallies[input.account.provider], now: Date()) ?? "none"
+                    record: usage, poolTally: tallies[input.account.provider], now: Date()
+                ) ?? ResetAdvisor.State.none.jsonKey
             } else {
                 obj["resets"] = "resets: unknown"
             }

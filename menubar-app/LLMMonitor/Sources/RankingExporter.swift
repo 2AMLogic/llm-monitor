@@ -368,7 +368,10 @@ enum RankingExporter {
             var resetCredits: [String: Any] = [:]
             if let count = r.count { resetCredits["available_count"] = count }
             if let usable = r.usableNow {
-                resetCredits["applicable_available_count"] = usable ? (r.count ?? 1) : 0
+                let applicable = claude.grants
+                    .filter { ($0.resetsLeft ?? 0) > 0 && $0.usableNow == true }
+                    .reduce(0) { $0 + ($1.resetsLeft ?? 0) }
+                resetCredits["applicable_available_count"] = usable ? applicable : 0
             }
             if !resetCredits.isEmpty {
                 resetCredits["observed_at"] = iso8601(claude.observedAt)

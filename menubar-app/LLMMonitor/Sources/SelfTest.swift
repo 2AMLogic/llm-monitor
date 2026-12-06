@@ -3099,28 +3099,128 @@ enum SelfTest {
             expect(ClaudeResetCredits.summaryLine(stale, now: now).contains("stale"), "summary labels stale")
             expectEqual(ClaudeResetCredits.summaryLine(nil, now: now), "resets: unknown", "nil reading is unknown")
 
-            // Store round trip + identity never reaches the DB.
+            // Store round trip + identity never reaches the DB + mixed-grant export + CLI migration.
             try withSelfTestTempDir("claude-resets") { dir in
                 let dbPath = dir.appendingPathComponent("usage.db").path
                 let store = UsageStore(dbPath: dbPath)
                 store.ensureDatabase()
                 let db = try openDatabase(dbPath)
+                let stamp = ISO8601DateFormatter().string(from: Date())
                 try db.run("""
                     INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider)
                     VALUES ('org-a', 'a@example.com', 'a@example.com', 'max', ?, 0, 'anthropic')
-                """, ISO8601DateFormatter().string(from: Date()))
+                """, stamp)
+                try db.run("""
+                    INSERT INTO oauth_credentials
+                        (account_id, label, source, provider, access_token, is_active, created_at, updated_at)
+                    VALUES ('org-a', 'a@example.com', 'token', 'anthropic', 'tok-test', 1, ?, ?)
+                """, stamp, stamp)
                 expect(store.claudeAccountId(matching: "A@example.com") == "org-a", "email resolves case-insensitively")
                 expect(store.claudeAccountId(matching: "nobody@example.com") == nil, "unknown account resolves to nil")
                 expect(!store.saveClaudeResets(accountId: "ghost", grants: held, observedAt: now),
                        "an unknown account is refused")
                 expect((try db.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64) == 0,
                        "a refused import writes nothing")
-                expect(store.saveClaudeResets(accountId: "org-a", grants: held, observedAt: now), "import stores")
-                let loaded = UsageStore.loadClaudeResets(db: db, accountId: "org-a")
-                expectEqual(loaded?.grants, held, "stored grants round-trip")
+
+                // Store `zero` first (whose fixture carries top-level and per-grant identity fields).
+                expect(store.saveClaudeResets(accountId: "org-a", grants: zero, observedAt: now), "import stores zero")
+                expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-a")?.grants, zero,
+                            "stored zero grants round-trip")
                 let json = (try db.scalar("SELECT grants_json FROM claude_reset_readings") as? String) ?? ""
-                for secret in ["SECRET", "leak@example.com", "org-SECRET-123"] {
+                for secret in ["SECRET", "acct-SECRET-456", "leak@example.com", "org-SECRET-123"] {
                     expect(!json.contains(secret), "no identity field reaches the DB (\(secret))")
+                }
+
+                // Replacing with `held` updates the single row in place.
+                expect(store.saveClaudeResets(accountId: "org-a", grants: held, observedAt: now), "import replaces")
+                expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-a")?.grants, held,
+                            "replaced grants round-trip")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64, 1,
+                            "one row per account")
+
+                // Mixed grant set: applicable_available_count sums only usable grants, not total held.
+                let mixedGrants: [ClaudeResetCredits.Grant] = [
+                    .init(type: "weekly", resetsLeft: 1, usableNow: false),
+                    .init(type: "full", resetsLeft: 1, usableNow: true),
+                ]
+                expect(store.saveClaudeResets(accountId: "org-a", grants: mixedGrants, observedAt: Date()),
+                       "mixed grants store")
+                let rankingPath = dir.appendingPathComponent("ranking.json").path
+                RankingExporter.exportNow(dbPath: dbPath, outputPath: rankingPath)
+                let rankingRoot = try JSONSerialization.jsonObject(
+                    with: Data(contentsOf: URL(fileURLWithPath: rankingPath))) as? [String: Any]
+                let exportedAcct = (rankingRoot?["accounts"] as? [[String: Any]])?.first
+                let exportedCredits = exportedAcct?["reset_credits"] as? [String: Any]
+                expectEqual(exportedCredits?["available_count"] as? Int, 2,
+                            "ranking.json available_count sums all held grants")
+                expectEqual(exportedCredits?["applicable_available_count"] as? Int, 1,
+                            "ranking.json applicable_available_count sums only usable grants")
+
+                // End-to-end CLI import against a missing DB and a pre-#285 DB (no claude_reset_readings).
+                if let cli = resolveCLIBinary() {
+                    let missingDB = dir.appendingPathComponent("missing/usage.db").path
+                    let missingRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "a@example.com", "--db", missingDB, "-"],
+                        input: Data(zeroBody.utf8),
+                        timeout: 60
+                    )
+                    expect(missingRun.status != 0, "resets import refuses a missing database")
+                    expect(String(decoding: missingRun.stderr, as: UTF8.self).contains("No database at"),
+                           "missing database error names the cause")
+                    expect(!FileManager.default.fileExists(atPath: missingDB),
+                           "refusing a missing database does not create one")
+
+                    let legacyDir = dir.appendingPathComponent("legacy")
+                    try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+                    let legacyDBPath = legacyDir.appendingPathComponent("usage.db").path
+                    let legacyDB = try openDatabase(legacyDBPath)
+                    try legacyDB.execute("""
+                        CREATE TABLE accounts (
+                            id TEXT PRIMARY KEY,
+                            account_name TEXT,
+                            email TEXT,
+                            plan TEXT,
+                            last_updated TEXT,
+                            sort_order INTEGER DEFAULT 0
+                        );
+                    """)
+                    try legacyDB.run("""
+                        INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order)
+                        VALUES ('org-legacy', 'a@example.com', 'a@example.com', 'max', ?, 0)
+                    """, stamp)
+                    expect(tableColumns(legacyDB, "claude_reset_readings").isEmpty,
+                           "pre-#285 fixture starts without claude_reset_readings")
+
+                    let unmatchedRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "ghost@example.com", "--db", legacyDBPath, "-"],
+                        input: Data(zeroBody.utf8),
+                        timeout: 60
+                    )
+                    expect(unmatchedRun.status != 0, "unmatched account exits non-zero")
+                    expect(String(decoding: unmatchedRun.stderr, as: UTF8.self).contains("No Claude account matches"),
+                           "unmatched account error names the cause")
+                    expectEqual(try legacyDB.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64, 0,
+                                "unmatched import writes no reading")
+
+                    let okRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "A@example.com", "--db", legacyDBPath, "-"],
+                        input: Data(zeroBody.utf8),
+                        timeout: 60
+                    )
+                    expectEqual(okRun.status, 0,
+                                "resets import succeeds on pre-#285 DB (stderr: \(String(decoding: okRun.stderr, as: UTF8.self)))")
+                    expectEqual(UsageStore.loadClaudeResets(db: legacyDB, accountId: "org-legacy")?.grants, zero,
+                                "CLI import self-heals schema and stores grants")
+                    let legacyJSON = (try legacyDB.scalar("SELECT grants_json FROM claude_reset_readings") as? String) ?? ""
+                    for secret in ["SECRET", "acct-SECRET-456", "leak@example.com", "org-SECRET-123"] {
+                        expect(!legacyJSON.contains(secret), "CLI import stores no identity field (\(secret))")
+                    }
+                    let legacyRanking = legacyDir.appendingPathComponent("ranking.json")
+                    expect(FileManager.default.fileExists(atPath: legacyRanking.path),
+                           "CLI import refreshes ranking.json beside --db")
                 }
             }
         } catch {
