@@ -157,6 +157,12 @@ struct UsageRecord: Identifiable {
         return isoFractional.date(from: string) ?? isoWholeSeconds.date(from: string)
     }
 
+    /// ISO 8601 at the same millisecond precision we accept from stored readings.
+    static func preciseISO(_ date: Date) -> String {
+        // Keep the canonical spelling of existing whole-second rows for deduplication.
+        isoFractional.string(from: date).replacingOccurrences(of: ".000Z", with: "Z")
+    }
+
     // Built once: this is called per row over ~10^5-row tables (transcript
     // import, quota calibration), and constructing a formatter per call cost
     // ~1.75 cores at launch, mostly contending on ICU's global lock.
@@ -1316,7 +1322,7 @@ class UsageStore: ObservableObject {
                 // Get latest percent from usage_history
                 var percent: Double? = nil
                 let usageStmt = try db.prepare(
-                    "SELECT primary_percent FROM usage_history WHERE account_id = ? AND timestamp <= ? ORDER BY timestamp DESC, rowid DESC LIMIT 1"
+                    "SELECT primary_percent FROM usage_history WHERE account_id = ? AND julianday(timestamp) <= julianday(?) ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
                 )
                 for usageRow in usageStmt.bind(accountId, nowString) {
                     percent = usageRow[0] as? Double
@@ -1337,7 +1343,7 @@ class UsageStore: ObservableObject {
 
                 // Load latest usage for this account
                 let latestStmt = try db.prepare(
-                    "SELECT id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data FROM usage_history WHERE account_id = ? AND timestamp <= ? ORDER BY timestamp DESC, rowid DESC LIMIT 1"
+                    "SELECT id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data FROM usage_history WHERE account_id = ? AND julianday(timestamp) <= julianday(?) ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
                 )
                 for usageRow in latestStmt.bind(accountId, nowString) {
                     var record = UsageRecord(
@@ -1626,7 +1632,7 @@ class UsageStore: ObservableObject {
               let stmt = try? db.prepare("""
                   SELECT raw_data FROM usage_history
                   WHERE account_id = ? AND is_synthetic = 0
-                  ORDER BY timestamp DESC LIMIT 1
+                  ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1
               """) else { return nil }
         for row in stmt.bind(accountId) {
             return OpenAIUsageResponse.parseStoredReading(row[0] as? String)
@@ -1641,46 +1647,43 @@ class UsageStore: ObservableObject {
     /// over cannot hide an older source whose window is still running. When
     /// every row has fully expired, the newest row is returned so the caller
     /// can still report its age and source. Read-only, never spawns a
-    /// subprocess, and returns nil when no row exists or the newest row's
-    /// timestamp cannot be parsed.
+    /// subprocess, and returns nil when no dated row exists.
     nonisolated func latestStoredCodexReading(accountId: String, now: Date = Date()) -> StoredCodexReading? {
         guard FileManager.default.fileExists(atPath: dbPath),
-              let db = try? openDatabase(dbPath, readonly: true),
-              let stmt = try? db.prepare("""
-                  SELECT timestamp, session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
-                  FROM usage_history
-                  WHERE account_id = ? AND is_synthetic = 0
-                  ORDER BY julianday(timestamp) DESC, id DESC LIMIT 1000
-              """) else { return nil }
+              let db = try? openDatabase(dbPath, readonly: true) else { return nil }
+        return try? Self.latestStoredCodexReading(in: db, accountId: accountId, now: now, forPeer: false)
+    }
+
+    /// The peer export uses the same chronological search as the CLI, but only
+    /// local observations can travel and an expired row has no display value.
+    nonisolated static func latestStoredCodexReading(
+        in db: Connection, accountId: String, now: Date, forPeer: Bool
+    ) throws -> StoredCodexReading? {
+        let stmt = try db.prepare("""
+            SELECT timestamp, session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
+            FROM usage_history
+            WHERE account_id = ? AND is_synthetic = 0
+            ORDER BY julianday(timestamp) DESC, id DESC LIMIT ?
+        """).bind(accountId, forPeer ? -1 : 1000)
         var newest: StoredCodexReading?
-        for row in stmt.bind(accountId) {
-            guard let observedAt = UsageRecord.parseISO(row[0] as? String) else {
-                if newest == nil { return nil }
-                continue
-            }
+        while let row = try stmt.stepRow() {
+            guard let observedAt = UsageRecord.parseISO(row[0] as? String) else { continue }
+            let source = OpenAIUsageResponse.storedReadingSource(row[5] as? String)
+            if forPeer && source?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true { continue }
             let session = (row[1] as? Double).map {
                 RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(row[3] as? String))
             }
             let weekly = (row[2] as? Double).map {
                 RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(row[4] as? String))
             }
-            var source: String?
-            if let raw = row[5] as? String, let data = raw.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let rawSource = obj["source"] as? String, !rawSource.isEmpty {
-                source = rawSource
+            let snapshot = RateLimitSnapshot(session: session, weekly: weekly)
+            let current = snapshot.current(at: now)
+            if !current.isEmpty {
+                return StoredCodexReading(observedAt: observedAt, rateLimit: current, source: source)
             }
-            let reading = StoredCodexReading(
-                observedAt: observedAt,
-                rateLimit: RateLimitSnapshot(session: session, weekly: weekly),
-                source: source
-            )
-            if newest == nil { newest = reading }
-            let hasCurrentWindow = [session, weekly].contains { w in
-                guard let w = w else { return false }
-                return w.resetAt.map { $0 > now } ?? true
+            if !forPeer && newest == nil {
+                newest = StoredCodexReading(observedAt: observedAt, rateLimit: snapshot, source: source)
             }
-            if hasCurrentWindow { return reading }
         }
         return newest
     }

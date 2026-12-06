@@ -2897,8 +2897,8 @@ enum SelfTest {
                     home: home.path, stored: store.latestStoredCodexReading(accountId: "acct-agent-1"), now: now
                 )
                 expect(rolledOverOnly.contains("43.7d ago") && rolledOverOnly.contains("via rollout snapshot")
-                       && rolledOverOnly.contains("has rolled over; usage unknown"),
-                       "rolled-over rollout alone reports age, source, and unknown usage")
+                       && rolledOverOnly.contains("has rolled over · inactive on this host"),
+                       "rolled-over rollout alone reports age, source, and inactivity")
 
                 // A fresh quota-container reading stored in usage.db supersedes the rolled-over rollout.
                 let containerAt = now.addingTimeInterval(-300)
@@ -2969,8 +2969,8 @@ enum SelfTest {
                 )
                 let expiredSummary = CodexCLI.snapshotSummary(home: emptyHome, stored: expiredStored, now: now)
                 expect(expiredSummary.contains("2.0d ago") && expiredSummary.contains("via quota container")
-                       && expiredSummary.contains("has rolled over; usage unknown"),
-                       "fully rolled-over stored reading reports usage unknown instead of expired percentages")
+                       && expiredSummary.contains("has rolled over · inactive on this host"),
+                       "fully rolled-over stored reading reports inactivity and its last source")
 
                 // A newer stored reading whose only window has expired must not hide an
                 // older stored reading whose weekly window is still running (DB-level).
@@ -3453,7 +3453,7 @@ enum SelfTest {
     /// The peer wire document: decode tolerance (nameless rows skipped,
     /// duration drives the kind, rolled-over windows dropped), the failure
     /// shapes (undecodable, empty-but-valid), the encode → decode round trip,
-    /// and the newest-wins merge the fetch loop folds every peer through.
+    /// and the poller's choice among peers as their windows expire.
     private static func testCodexPeerReadingsDocument() {
         let now = Date()
         let iso = ISO8601DateFormatter()
@@ -3508,24 +3508,26 @@ enum SelfTest {
         expectEqual(roundTripped?.readings.first?.rateLimit.weekly?.usedPercent, 43, "…and the weekly figure")
         expect(roundTripped?.readings.first?.rateLimit.weekly?.resetAt != nil, "…and the reset instant")
 
-        var cache: [String: CodexPeerReadings.Reading] = ["agent-1": reading]
-        cache = CodexPeerReadings.merging(CodexPeerReadings.Document(generatedAt: now, readings: [
+        let poller = OAuthPoller(dbPath: ":memory:")
+        poller.setCodexPeerReadings([
+            reading,
             CodexPeerReadings.Reading(
                 profile: "agent-1", observedAt: now.addingTimeInterval(-120), plan: nil,
                 rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 5))),
             CodexPeerReadings.Reading(
                 profile: "agent-2", observedAt: now, plan: nil,
                 rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 7))),
-        ]), into: cache)
-        expectEqual(cache["agent-1"]?.rateLimit.weekly?.usedPercent, 43,
-                    "an older peer reading never displaces the cache's incumbent")
-        expectEqual(cache["agent-2"]?.rateLimit.weekly?.usedPercent, 7,
-                    "a newer reading for another profile joins the cache")
-        cache = CodexPeerReadings.merging(CodexPeerReadings.Document(generatedAt: now, readings: [
             CodexPeerReadings.Reading(profile: "agent-3", observedAt: now, plan: nil,
                                       rateLimit: RateLimitSnapshot()),
-        ]), into: cache)
-        expect(cache["agent-3"] == nil, "a row that measured nothing never enters the cache")
+        ])
+        expectEqual(poller.codexPeerReading(home: "agent-1", now: now)?.rateLimit.weekly?.usedPercent, 43,
+                    "the newest usable peer wins")
+        expectEqual(poller.codexPeerReading(home: "agent-2", now: now)?.rateLimit.weekly?.usedPercent, 7,
+                    "another profile keeps its own reading")
+        expect(poller.codexPeerReading(home: "agent-3", now: now) == nil, "an unmeasured row does not compete")
+        let afterReset = now.addingTimeInterval(4 * 86400)
+        expectEqual(poller.codexPeerReading(home: "agent-1", now: afterReset)?.rateLimit.weekly?.usedPercent, 5,
+                    "after the newer peer's windows reset the older usable peer wins")
     }
 
     /// The fetch, against a stub `ssh` (never a real connection): argv shape,
@@ -3581,6 +3583,15 @@ enum SelfTest {
                 expect(!argv.contains(homePath) && !argv.contains("~"),
                        "no home path crosses the request; argv was: \(argv)")
 
+                let late = try writeStub(in: dir, name: "slow-ssh", body: """
+                    #!/bin/sh
+                    echo '\(oneLine)'
+                    exec sleep 5
+                    """)
+                expect(runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-3", sshBinary: late, timeout: 0.2, now: now)
+                }) == nil, "a timed-out SSH command discards even a complete document")
+
                 let silent = try writeStub(in: dir, name: "silent-ssh", body: "#!/bin/sh\necho oops >&2\nexit 255\n")
                 expect(runBlockingDocument({
                     await CodexPeerReadings.run(host: "worker-3",
@@ -3617,7 +3628,7 @@ enum SelfTest {
             _ = fm.createFile(atPath: home + "/auth.json", contents: auth)
 
             // The local rollout snapshot: recorded two hours ago, 43% weekly.
-            let snapshotAt = Date().addingTimeInterval(-7200)
+            let snapshotAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 7200)
             let snapshotISO = ISO8601DateFormatter().string(from: snapshotAt)
             let line = #"{"timestamp":"\#(snapshotISO)","payload":{"rate_limits":{"primary":{"used_percent":43.0,"window_minutes":10080,"resets_at":\#(Int(Date().timeIntervalSince1970) + 3 * 86400)},"secondary":null,"plan_type":"pro"}}}"#
             _ = fm.createFile(atPath: home + "/sessions/2026/09/23/rollout-a.jsonl",
@@ -3665,17 +3676,33 @@ enum SelfTest {
 
             // 1. A peer reading OLDER than the local snapshot must not win.
             poller.setCodexPeerReadings(
-                ["agent-1": peerReading(at: snapshotAt.addingTimeInterval(-3600), weekly: 5)])
+                [peerReading(at: snapshotAt.addingTimeInterval(-3600), weekly: 5)])
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(latestRow().weekly, 43, "an older peer reading never overwrites the newer local snapshot")
             expectEqual(latestRow().source, "codex-rollout-snapshot", "…and the row keeps the local snapshot's source")
 
+            let cachedAt = snapshotAt.addingTimeInterval(60)
+            var cached = peerReading(at: cachedAt, weekly: 75)
+            let expired = RateLimitWindow(kind: .session, usedPercent: 95, resetAt: cachedAt.addingTimeInterval(30))
+            cached.rateLimit.session = expired
+            poller.setCodexPeerReadings([cached])
+            expectEqual(poller.codexPeerReading(home: home, now: cachedAt)?.rateLimit.session?.usedPercent, 95,
+                        "the cached session was current when the peer supplied it")
+            let current = poller.codexPeerReading(home: home)
+            expect(current?.rateLimit.session == nil && current?.rateLimit.weekly?.usedPercent == 75,
+                   "a cached peer reading loses only the window that reset after fetching")
+            cached.rateLimit.weekly = nil
+            poller.setCodexPeerReadings([cached])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(latestRow().source, "codex-rollout-snapshot",
+                        "a fully expired cached peer cannot displace the local weekly reading")
+
             // 2. A newer peer reading wins, and the row carries the peer's own
             //    timestamp and source host — so staleness and origin both read
             //    back from the store.
-            let peerAt = snapshotAt.addingTimeInterval(3600)
-            let peerISO = ISO8601DateFormatter().string(from: peerAt)
-            poller.setCodexPeerReadings(["agent-1": peerReading(at: peerAt, weekly: 61)])
+            let peerAt = snapshotAt.addingTimeInterval(3600.9)
+            let peerISO = UsageRecord.preciseISO(peerAt)
+            poller.setCodexPeerReadings([peerReading(at: peerAt, weekly: 61)])
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(latestRow().weekly, 61, "a newer peer reading is preferred over the local snapshot")
             expectEqual(latestRow().timestamp, peerISO, "the row carries the peer observation's own timestamp")
@@ -3683,7 +3710,7 @@ enum SelfTest {
 
             // 3. A newer peer row that measured NOTHING is not a reading at all.
             poller.setCodexPeerReadings(
-                ["agent-1": peerReading(at: peerAt.addingTimeInterval(3600), weekly: nil)])
+                [peerReading(at: peerAt.addingTimeInterval(3600), weekly: nil)])
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(latestRow().weekly, 61,
                         "a measurement-less peer row never displaces real numbers")
@@ -3691,14 +3718,14 @@ enum SelfTest {
             // 4. The live check still outranks an older peer reading.
             poller.setLoomCodexLiveReadings(
                 ["agent-1": liveReading(at: peerAt.addingTimeInterval(3600), weekly: 77)])
-            poller.setCodexPeerReadings(["agent-1": peerReading(at: peerAt, weekly: 61)])
+            poller.setCodexPeerReadings([peerReading(at: peerAt, weekly: 61)])
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(latestRow().weekly, 77, "the live check outranks an older peer reading")
             expectEqual(latestRow().source, "loom-accounts-check-live", "…as the live row's own source records")
 
             // 4b. An exact tie between the live check and the rollout keeps the
             //     rollout (the pre-peer rule), with peers disabled.
-            poller.setCodexPeerReadings([:])
+            poller.setCodexPeerReadings([])
             poller.setLoomCodexLiveReadings(["agent-1": liveReading(at: UsageRecord.parseISO(snapshotISO) ?? snapshotAt, weekly: 88)])
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expect(latestRow().weekly != 88, "an exact live/rollout tie never stores the live figure")
@@ -3724,9 +3751,18 @@ enum SelfTest {
             expect(peerLine.contains("61%") && peerLine.contains("via worker-3"),
                    "a newer usable peer-fed reading is reported with its origin host")
 
+            let tie = StoredCodexReading(observedAt: snapshotAt, rateLimit: peerStored.rateLimit,
+                                         source: peerStored.source)
+            let tiedLine = CodexCLI.snapshotSummary(home: home, stored: tie, now: nowRef)
+            expect(tiedLine.contains("43%") && tiedLine.contains("via rollout snapshot"),
+                   "a tied peer loses to the usable local rollout")
+            let staleTie = CodexCLI.snapshotSummary(home: home, stored: tie, now: nowRef.addingTimeInterval(4 * 86400))
+            expect(staleTie.contains("via rollout snapshot") && staleTie.contains("inactive on this host"),
+                   "a tied peer also loses when both readings have rolled over")
+
             // 5. No peer readings at all: the rollout snapshot still polls,
             //    unchanged, and a re-read writes no duplicate row.
-            poller.setCodexPeerReadings([:])
+            poller.setCodexPeerReadings([])
             poller.setLoomCodexLiveReadings([:])
             let before = rowCount()
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
@@ -3746,66 +3782,109 @@ enum SelfTest {
         }
     }
 
-    /// `codex readings` — the verb a peer host mirrors from. Only OpenAI rows
-    /// with a registered home are reported, keyed on the profile name (never a
-    /// path), the newest non-synthetic reading per row, and nothing
-    /// credential-shaped anywhere in the payload. A host that never launched
-    /// the app answers with an empty document, not an error.
+    /// Export a WAL-backed profile, mirror it through stub SSH, and check the
+    /// recipient's stored reading. The standalone home has the same basename
+    /// and a newer observation, so a join on all registrations fails visibly.
     private static func testCodexReadingsVerbDocument() {
-        withSelfTestTempDir("peer-verb") { dir in
-            let dbPath = dir.appendingPathComponent("usage.db").path
-            guard let empty = CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: dbPath), host: "self") else {
-                expect(false, "a missing database yields a decodable empty document"); return
+        do {
+            try withSelfTestTempDir("peer-verb") { dir in
+                let fm = FileManager.default
+                let sourceDir = dir.appendingPathComponent("source")
+                try fm.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+                let path = sourceDir.appendingPathComponent("usage.db").path
+                @MainActor func export() -> CodexPeerReadings.Document? {
+                    CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: path), host: "worker-3")
+                }
+                expectEqual(export()?.readings.count, 0, "a missing database serves an empty document")
+                let iso = ISO8601DateFormatter()
+                let second = iso.string(from: Date().addingTimeInterval(-120))
+                let observed = second.replacingOccurrences(of: "Z", with: ".900Z")
+                let later = iso.string(from: Date().addingTimeInterval(-60))
+
+                UsageStore(dbPath: path).ensureDatabase()
+                do {
+                    let writer = try openDatabase(path)
+                    defer { withExtendedLifetime(writer) {} }
+                    try writer.run("""
+                        INSERT INTO accounts (id, provider, codex_home, codex_home_mode) VALUES
+                            ('loom', 'openai', '/pool/agent-1', 'snapshot'),
+                            ('standalone', 'openai', '/unrelated/agent-1', NULL),
+                            ('other', 'anthropic', '/home/other', NULL),
+                            ('absent', 'openai', NULL, NULL)
+                        """)
+                    try writer.run("""
+                        INSERT INTO usage_history (account_id, timestamp, session_percent, weekly_all_percent,
+                                                   session_reset, is_synthetic, raw_data) VALUES
+                            ('loom', ?, 12, 43, NULL, 0, NULL),
+                            ('loom', ?, NULL, 10, NULL, 0, NULL),
+                            ('loom', ?, 99, NULL, ?, 0, NULL),
+                            ('loom', ?, NULL, 98, NULL, 0, '{"source":"peer:origin"}'),
+                            ('loom', ?, NULL, 97, NULL, 1, NULL),
+                            ('standalone', ?, NULL, 13, NULL, 0, NULL)
+                        """, observed, second, later, second, later, later, later)
+                    let data = CodexCLI.readingsDocument(dbPath: path)
+                    let text = String(decoding: data, as: UTF8.self)
+                    expect(!text.lowercased().contains("token") && !text.contains("/pool"),
+                           "the wire carries neither token keys nor home paths")
+                    let rows = CodexPeerReadings.decode(data, host: "worker-3")?.readings
+                    expectEqual(rows?.count, 1, "only the Loom registration may export agent-1")
+                    expectEqual(rows?.first?.profile, "agent-1", "the join key is the profile name")
+                    expectEqual(rows?.first?.rateLimit.session?.usedPercent, 12, "session usage survives export")
+                    expectEqual(rows?.first?.rateLimit.weekly?.usedPercent, 43,
+                                "skip synthetic, mirrored and expired rows and compare timestamps chronologically")
+                    expectEqual(rows?.first?.observedAt, UsageRecord.parseISO(observed),
+                                "the wire retains the selected observation's fractional seconds")
+
+                    if let cli = resolveCLIBinary() {
+                        let stub = try writeStub(in: dir, name: "ssh", body: """
+                            #!/bin/sh
+                            export \(reentryGuardEnvKey)=1
+                            exec \(AccountSyncRemote.shellQuote(cli)) codex readings --db \(AccountSyncRemote.shellQuote(path))
+                            """)
+                        guard let document = runBlockingDocument({
+                            await CodexPeerReadings.run(host: "worker-3", sshBinary: stub)
+                        }) else { expect(false, "SSH reads the writer's committed WAL"); return }
+
+                        let receiverPath = dir.appendingPathComponent("receiver.db").path
+                        let receiver = UsageStore(dbPath: receiverPath)
+                        receiver.ensureDatabase()
+                        let poller = OAuthPoller(dbPath: receiverPath)
+                        let root = dir.appendingPathComponent("profiles")
+                        let home = root.appendingPathComponent("agent-1")
+                        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+                        try Data(#"{"tokens":{"account_id":"recipient"}}"#.utf8).write(to: home.appendingPathComponent("auth.json"))
+                        _ = poller.syncCodexProfiles(root: root.path)
+                        guard let credential = poller.loadActiveCredentials().first(where: { $0.isCodexSnapshotOnly }) else {
+                            expect(false, "the recipient registers its own Loom profile"); return
+                        }
+                        let receiverDB = try openDatabase(receiverPath)
+                        try receiverDB.run("""
+                            INSERT INTO usage_history (account_id, timestamp, weekly_all_percent, is_synthetic)
+                            VALUES ('recipient', ?, 10, 0)
+                            """, second)
+                        poller.setCodexPeerReadings(document.readings)
+                        poller.pollCodexSnapshot(credential)
+                        let stored = receiver.latestStoredCodexReading(accountId: "recipient")
+                        expectEqual(stored?.observedAt, UsageRecord.parseISO(observed), "the recipient preserves observation time")
+                        receiver.loadFromDatabase()
+                        expectEqual(receiver.latestUsage["recipient"]?.weeklyAllPercent, 43,
+                                    "the popover selects the newer peer within the same second")
+                        expectEqual(RankingExporter.statusReading(db: receiverDB, accountId: "recipient").weeklyPercent, 43,
+                                    "the ranking export selects the same observation")
+                        let line = CodexCLI.snapshotSummary(home: home.path, stored: stored)
+                        expect(line.contains("weekly 43%") && line.contains("via worker-3"),
+                               "the recipient displays the Loom reading despite the newer standalone namesake")
+                    }
+                }
+                let filesBefore = try fm.contentsOfDirectory(atPath: sourceDir.path)
+                expectEqual(filesBefore, ["usage.db"], "the closed WAL database has checkpointed")
+                expectEqual(export()?.readings.first?.rateLimit.weekly?.usedPercent, 43,
+                            "a checkpointed WAL database still serves its latest usable reading")
+                let filesAfter = try fm.contentsOfDirectory(atPath: sourceDir.path)
+                expectEqual(filesAfter, filesBefore, "exporting the closed database creates no WAL or SHM file")
             }
-            expectEqual(empty.readings.count, 0, "a peer with nothing to mirror answers with an empty document")
-
-            UsageStore(dbPath: dbPath).ensureDatabase()
-            let db = try! openDatabase(dbPath)
-            try! db.run("""
-                INSERT INTO accounts (id, account_name, email, provider, codex_home) VALUES
-                    ('acct-1', 'agent-1', NULL, 'openai', '/home/u/.loom/codex-profiles/agent-1'),
-                    ('acct-2', NULL, NULL, 'anthropic', '/home/u/.claude'),
-                    ('acct-3', NULL, NULL, 'openai', NULL)
-            """)
-            let observed = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-120))
-            try! db.run("""
-                INSERT INTO usage_history (account_id, timestamp, session_percent, weekly_all_percent,
-                                           session_reset, weekly_reset, is_synthetic)
-                VALUES ('acct-1', '\(observed)', 12.0, 43.0, NULL, NULL, 0)
-            """)
-            // A synthetic reset-bracketing row, deliberately the newest: it
-            // must never be what the verb mirrors.
-            try! db.run("""
-                INSERT INTO usage_history (account_id, timestamp, primary_percent, is_synthetic)
-                VALUES ('acct-1', '\(ISO8601DateFormatter().string(from: Date()))', 99.0, 1)
-            """)
-
-            let data = CodexCLI.readingsDocument(dbPath: dbPath)
-            let text = String(decoding: data, as: UTF8.self)
-            expect(!text.lowercased().contains("token"), "the wire carries no token key")
-            expect(!text.contains("/home/u"), "the wire carries no home path — only the profile name")
-            guard let document = CodexPeerReadings.decode(data, host: "requester") else {
-                expect(false, "the verb's own output decodes"); return
-            }
-            expectEqual(document.readings.count, 1, "only OpenAI rows with a registered home are mirrored")
-            let reading = document.readings.first
-            expectEqual(reading?.profile, "agent-1", "keyed on the profile name, never the home path")
-            expectEqual(reading?.rateLimit.session?.usedPercent, 12, "the stored session figure rides the wire")
-            expectEqual(reading?.rateLimit.weekly?.usedPercent, 43, "…and the weekly figure")
-            expectEqual(reading?.observedAt, UsageRecord.parseISO(observed),
-                        "…stamped with the reading's own timestamp, never the synthetic row's")
-
-            // A newer row mirrored from a peer is never re-exported: the
-            // observer's identity must survive every hop.
-            let mirrored = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-30))
-            try! db.run("""
-                INSERT INTO usage_history (account_id, timestamp, session_percent, weekly_all_percent,
-                                           is_synthetic, raw_data)
-                VALUES ('acct-1', '\(mirrored)', 1.0, 99.0, 0, '{"source":"peer:origin"}')
-            """)
-            let again = CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: dbPath), host: "requester")
-            expectEqual(again?.readings.first?.rateLimit.weekly?.usedPercent, 43,
-                        "a peer-mirrored row is skipped: only this host's own observation is exported")
+        } catch {
+            expect(false, "peer export fixture failed: \(error)")
         }
     }
 

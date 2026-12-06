@@ -528,12 +528,9 @@ enum CodexCLI {
     /// the database (quota container, Loom live check, or prior rollout) and
     /// the on-disk rollout logs — never by probing or spawning `codex`.
     static func snapshotSummary(home: String, stored: StoredCodexReading? = nil, now: Date = Date()) -> String {
-        func activeWindows(_ snapshot: RateLimitSnapshot) -> RateLimitSnapshot {
-            func active(_ w: RateLimitWindow) -> Bool { w.resetAt.map { $0 > now } ?? true }
-            return RateLimitSnapshot(
-                session: snapshot.session.flatMap { active($0) ? $0 : nil },
-                weekly: snapshot.weekly.flatMap { active($0) ? $0 : nil }
-            )
+        func storedWins(_ storedAt: Date, source: String?, over rolloutAt: Date) -> Bool {
+            if storedAt != rolloutAt { return storedAt > rolloutAt }
+            return source.map { !$0.hasPrefix(CodexPeerReadings.peerSourcePrefix) } ?? false
         }
         func formatAge(_ observedAt: Date) -> String {
             let elapsed = max(0, now.timeIntervalSince(observedAt))
@@ -548,14 +545,14 @@ enum CodexCLI {
             snap.rateLimit.isEmpty ? nil : (snap.observedAt, snap.rateLimit, "codex-rollout-snapshot")
         }
         let usableStored: (observedAt: Date, rateLimit: RateLimitSnapshot, source: String?)? = stored.flatMap { rec in
-            let active = activeWindows(rec.rateLimit)
+            let active = rec.rateLimit.current(at: now)
             return active.isEmpty ? nil : (rec.observedAt, active, rec.source)
         }
 
         let chosen: (observedAt: Date, rateLimit: RateLimitSnapshot, source: String?)?
         switch (usableRollout, usableStored) {
         case (let r?, let s?):
-            if s.observedAt > r.observedAt || (s.observedAt == r.observedAt && s.source != nil) {
+            if storedWins(s.observedAt, source: s.source, over: r.observedAt) {
                 chosen = s
             } else {
                 chosen = r
@@ -581,7 +578,7 @@ enum CodexCLI {
         let latestStale: (observedAt: Date, source: String?)?
         switch (staleRollout, staleStored) {
         case (let r?, let s?):
-            latestStale = (s.observedAt > r.observedAt || (s.observedAt == r.observedAt && s.source != nil)) ? s : r
+            latestStale = storedWins(s.observedAt, source: s.source, over: r.observedAt) ? s : r
         case (let r?, nil):
             latestStale = r
         case (nil, let s?):
@@ -592,7 +589,7 @@ enum CodexCLI {
         guard let stale = latestStale else {
             return "no rate-limit reading yet (one Codex turn or a live/container poll records one)"
         }
-        return "last reading \(formatAge(stale.observedAt)) via \(snapshotSourceLabel(stale.source)) has rolled over; usage unknown"
+        return "last reading \(formatAge(stale.observedAt)) via \(snapshotSourceLabel(stale.source)) has rolled over · inactive on this host"
     }
 
     // MARK: - codex readings
@@ -627,69 +624,33 @@ enum CodexCLI {
     /// its inputs apart from the clock, so `SelfTest` drives it against a
     /// scratch database offline.
     ///
-    /// Every OpenAI row with a registered home is reported, keyed on the
-    /// home's own name — the join key `CodexPeerReadings` documents. A missing
-    /// database is an empty document, not an error: a peer that has never
-    /// launched the app still answers, with nothing to mirror.
-    // Not private: exercised directly by SelfTest.
+    /// Only snapshot-mode registrations share the Loom profile namespace.
+    /// A missing or unreadable database yields an empty document.
     static func readingsDocument(dbPath: String?) -> Data {
-        // The default lookup never touches `AppPaths.dataDirectory`: that
-        // static runs the legacy-directory migration, and this read-only verb
-        // must not create, rename or unlink anything on a peer.
+        let now = Date()
         let path = dbPath ?? AppPaths.existingDatabasePath()
-        var readings: [CodexPeerReadings.Reading] = []
-        if let path = path, FileManager.default.fileExists(atPath: path),
-           let db = try? openDatabase(path, readonly: true) {
-            do {
-                let rows = try db.prepare("""
-                    SELECT a.id, a.codex_home, a.plan FROM accounts a
-                    WHERE COALESCE(a.provider, 'anthropic') = 'openai'
-                      AND a.codex_home IS NOT NULL AND TRIM(a.codex_home) != ''
-                    ORDER BY a.sort_order, a.id
-                """)
-                for row in rows {
-                    guard let id = row[0] as? String,
-                          let home = (row[1] as? String)?.trimmingCharacters(in: .whitespaces),
-                          !home.isEmpty else { continue }
-                    let profile = (home as NSString).lastPathComponent
-                    guard !profile.isEmpty else { continue }
-                    let plan = (row[2] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                    // Newest row this host *observed itself*: a row mirrored
-                    // from a peer (`source` = `peer:<host>`) is skipped, so a
-                    // mirror never re-exports another host's reading under its
-                    // own name and the observer's identity survives every hop.
-                    let latest = try db.prepare("""
-                        SELECT timestamp, session_percent, weekly_all_percent,
-                               session_reset, weekly_reset, raw_data
-                        FROM usage_history WHERE account_id = ? AND is_synthetic = 0
-                        ORDER BY timestamp DESC, rowid DESC
-                    """)
-                    for usage in latest.bind(id) {
-                        if let source = OpenAIUsageResponse.storedReadingSource(usage[5] as? String),
-                           source.hasPrefix(CodexPeerReadings.peerSourcePrefix) { continue }
-                        guard let observedAt = UsageRecord.parseISO(usage[0] as? String) else { continue }
-                        let session = (usage[1] as? Double).map {
-                            RateLimitWindow(kind: .session, usedPercent: $0,
-                                            resetAt: UsageRecord.parseISO(usage[3] as? String))
-                        }
-                        let weekly = (usage[2] as? Double).map {
-                            RateLimitWindow(kind: .weekly, usedPercent: $0,
-                                            resetAt: UsageRecord.parseISO(usage[4] as? String))
-                        }
-                        readings.append(CodexPeerReadings.Reading(
-                            profile: profile, host: "", observedAt: observedAt, plan: plan,
-                            rateLimit: RateLimitSnapshot(session: session, weekly: weekly)
-                        ))
-                        break  // newest locally observed row only
-                    }
+        let readings = path.flatMap { path in
+            try? Connection.withReadOnlySnapshot(at: path) { db in
+                let profiles = try db.prepare("""
+                    SELECT id, codex_home, plan FROM accounts
+                    WHERE provider = 'openai' AND codex_home_mode = ?
+                      AND codex_home IS NOT NULL AND TRIM(codex_home) != ''
+                    ORDER BY sort_order, id
+                """).bind(CodexProfiles.snapshotMode)
+                var readings: [CodexPeerReadings.Reading] = []
+                while let row = try profiles.stepRow() {
+                    guard let id = row[0] as? String, let home = row[1] as? String,
+                          let reading = try UsageStore.latestStoredCodexReading(
+                              in: db, accountId: id, now: now, forPeer: true) else { continue }
+                    readings.append(CodexPeerReadings.Reading(
+                        profile: (home as NSString).lastPathComponent, observedAt: reading.observedAt,
+                        plan: row[2] as? String, rateLimit: reading.rateLimit
+                    ))
                 }
-            } catch {
-                // A half-readable database yields an empty document, never a
-                // partial one: the requesting host keeps its local readings.
-                readings = []
+                return readings
             }
         }
-        return CodexPeerReadings.encodeDocument(readings: readings, generatedAt: Date())
+        return CodexPeerReadings.encodeDocument(readings: readings ?? [], generatedAt: now)
     }
 
     /// The status word for a Loom Codex profile, which `codex list` reports

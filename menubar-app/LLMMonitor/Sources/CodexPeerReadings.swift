@@ -150,7 +150,7 @@ enum CodexPeerReadings {
         /// from it carries.
         let observedAt: Date
         let plan: String?
-        let rateLimit: RateLimitSnapshot
+        var rateLimit: RateLimitSnapshot
 
         /// True when this row carries a usable measurement. A row whose
         /// windows are absent or all rolled over is **not** evidence about the
@@ -164,35 +164,15 @@ enum CodexPeerReadings {
         let readings: [Reading]
     }
 
-    /// Merge one document's measured readings into a per-profile cache,
-    /// newest-wins: a candidate displaces the incumbent only when strictly
-    /// newer (an equal timestamp keeps it), and a row that measured nothing
-    /// never enters at all. Pure — the poller's cache is just this fold over
-    /// every peer's document, so `selftest` drives the exact merge the fetch
-    /// loop runs.
-    static func merging(
-        _ document: Document, into cache: [String: Reading]
-    ) -> [String: Reading] {
-        var merged = cache
-        for reading in document.readings where reading.hasMeasurement {
-            if let current = merged[reading.profile], current.observedAt >= reading.observedAt {
-                continue
-            }
-            merged[reading.profile] = reading
-        }
-        return merged
-    }
-
     /// Encode the document the `codex readings` verb prints. Windows carry
     /// their `duration_seconds` so the receiving side re-derives the kind from
     /// the length — the rule the whole codebase insists on — with `kind`
     /// alongside for readability only.
     static func encodeDocument(readings: [Reading], generatedAt: Date) -> Data {
-        let iso = ISO8601DateFormatter()
         let rows: [[String: Any]] = readings.map { reading in
             var row: [String: Any] = [
                 "profile": reading.profile,
-                "observed_at": iso.string(from: reading.observedAt),
+                "observed_at": UsageRecord.preciseISO(reading.observedAt),
             ]
             if let plan = reading.plan { row["plan"] = plan }
             row["windows"] = [reading.rateLimit.session, reading.rateLimit.weekly]
@@ -203,14 +183,14 @@ enum CodexPeerReadings {
                         "used_percent": window.usedPercent,
                     ]
                     if let duration = window.durationSeconds { json["duration_seconds"] = duration }
-                    if let reset = window.resetAt { json["reset_at"] = iso.string(from: reset) }
+                    if let reset = window.resetAt { json["reset_at"] = UsageRecord.preciseISO(reset) }
                     return json
                 }
             return row
         }
         let document: [String: Any] = [
             "schema": schemaVersion,
-            "generated_at": iso.string(from: generatedAt),
+            "generated_at": UsageRecord.preciseISO(generatedAt),
             "readings": rows,
         ]
         // `sortedKeys` so a capture diff between two runs of the same host is
@@ -340,8 +320,10 @@ enum CodexPeerReadings {
         }
 
         let deadline = Date().addingTimeInterval(timeout)
+        var timedOut = false
         while process.isRunning {
             if Date() >= deadline {
+                timedOut = true
                 process.terminate()
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 if process.isRunning { kill(process.processIdentifier, SIGKILL) }
@@ -352,7 +334,7 @@ enum CodexPeerReadings {
 
         await outDrain.finishAndClose(timeout: 5)
         await errDrain.finishAndClose(timeout: 5)
-        guard outDrain.isFinished else { return nil }
+        guard !timedOut, outDrain.isFinished else { return nil }
         return decode(outDrain.waitForEOF(), host: host, now: now)
     }
 }

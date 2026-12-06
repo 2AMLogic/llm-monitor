@@ -968,7 +968,6 @@ class OAuthPoller: ObservableObject {
         let rollout = CodexProfiles.latestSnapshot(home: home)
         let usableRollout = rollout.flatMap { $0.rateLimit.isEmpty ? nil : $0 }
         let live = loomCodexLiveReading(home: home)
-        let peer = codexPeerReading(home: home)
 
         // Candidates in precedence order (rollout → live → container → peer);
         // each displaces the incumbent only when strictly newer, so an exact tie
@@ -994,7 +993,7 @@ class OAuthPoller: ObservableObject {
             prefer(observedAt: quota.observedAt, rateLimit: quota.rateLimit,
                    plan: quota.plan, source: "codex-quota-container")
         }
-        if let peer = peer {
+        if let peer = codexPeerReading(home: home) {
             prefer(observedAt: peer.observedAt, rateLimit: peer.rateLimit,
                    plan: peer.plan, source: CodexPeerReadings.peerSourcePrefix + peer.host)
         }
@@ -1006,11 +1005,13 @@ class OAuthPoller: ObservableObject {
             reportNoReading(rolledOver: rollout != nil)
             return
         }
+        let observedISO = chosen.source.hasPrefix(CodexPeerReadings.peerSourcePrefix)
+            ? UsageRecord.preciseISO(chosen.observedAt) : ISO8601DateFormatter().string(from: chosen.observedAt)
         writeSnapshotToDB(accountId: accountId, snapshot: ProviderUsageSnapshot(
             provider: .openai, accountKey: accountId, httpStatus: 200,
             rateLimit: chosen.rateLimit, plan: chosen.plan,
             rawFields: ["source": chosen.source,
-                        "observed_at": ISO8601DateFormatter().string(from: chosen.observedAt)]
+                        "observed_at": observedISO]
         ), observedAt: chosen.observedAt)
         if let plan = chosen.plan, let db = try? openDatabase(dbPath) {
             try? db.run("UPDATE accounts SET plan = ? WHERE id = ?", plan, accountId)
@@ -1128,13 +1129,9 @@ class OAuthPoller: ObservableObject {
     var codexPeerInterval: TimeInterval = 600
 
     private var lastCodexPeerCheck: Date?
-    /// The freshest peer reading per profile name, merged newest-wins across
-    /// every peer. Empty until the first successful fetch, and deliberately
-    /// **cleared** when the peer list is configured empty: an operator who
-    /// removes the peers is removing the source, and its readings must not
-    /// outlive it (unlike the live check's cache, which survives a failed
-    /// probe because its source never went away).
-    private var codexPeerReadingsByProfile: [String: CodexPeerReadings.Reading] = [:]
+    /// Keep peers in observation order per profile. A newer short window
+    /// can reset while an older peer's weekly window is still current.
+    private var codexPeerReadingsByProfile: [String: [CodexPeerReadings.Reading]] = [:]
     /// A host with no `ssh` binary cannot reach any peer. That is a normal
     /// steady state (and a silent fallback either way), so it is said once per
     /// process.
@@ -1144,22 +1141,21 @@ class OAuthPoller: ObservableObject {
     /// measurement for it. Keyed on the profile's own name — the same key
     /// `loomCodexLiveReading` matches on — and gated on `hasMeasurement`, so a
     /// peer row that measured nothing is never a reading.
-    func codexPeerReading(home: String) -> CodexPeerReadings.Reading? {
+    func codexPeerReading(home: String, now: Date = Date()) -> CodexPeerReadings.Reading? {
         let profile = (home as NSString).lastPathComponent
-        guard !profile.isEmpty, let reading = codexPeerReadingsByProfile[profile],
-              reading.hasMeasurement else { return nil }
-        return reading
+        for var reading in codexPeerReadingsByProfile[profile] ?? [] {
+            reading.rateLimit = reading.rateLimit.current(at: now)
+            if reading.hasMeasurement { return reading }
+        }
+        return nil
     }
 
-    /// Test seam: inject peer readings without spawning ssh. `SelfTest` uses
-    /// it to drive `pollCodexSnapshot`'s newer-wins rule offline, the same way
-    /// `setLoomCodexLiveReadings` drives the live-check path.
-    func setCodexPeerReadings(_ readings: [String: CodexPeerReadings.Reading]) {
-        codexPeerReadingsByProfile = readings
+    func setCodexPeerReadings(_ readings: [CodexPeerReadings.Reading]) {
+        let newestFirst = readings.filter(\.hasMeasurement).sorted { $0.observedAt > $1.observedAt }
+        codexPeerReadingsByProfile = Dictionary(grouping: newestFirst, by: \.profile)
     }
 
-    /// Fetch every configured peer's readings once per cadence, merging them
-    /// newest-wins into the cache. Called once per poll cycle beside
+    /// Fetch every configured peer's readings once per cadence. Called beside
     /// `refreshLoomCodexLiveReadings`, never once per account.
     ///
     /// Every failure mode — an empty peer list (the default, and a no-op by
@@ -1202,15 +1198,16 @@ class OAuthPoller: ObservableObject {
             return 0
         }
 
-        var merged: [String: CodexPeerReadings.Reading] = [:]
+        var readings: [CodexPeerReadings.Reading] = []
         for host in hosts {
             guard let document = await CodexPeerReadings.run(host: host, sshBinary: ssh) else { continue }
-            merged = CodexPeerReadings.merging(document, into: merged)
+            readings.append(contentsOf: document.readings)
         }
-        codexPeerReadingsByProfile = merged
-        flog.info("Codex peer readings: \(merged.count) profile(s) freshest across \(hosts.count) peer(s)",
+        setCodexPeerReadings(readings)
+        let count = codexPeerReadingsByProfile.count
+        flog.info("Codex peer readings: \(count) profile(s) freshest across \(hosts.count) peer(s)",
                   category: fcat)
-        return merged.count
+        return count
     }
 
     // MARK: - Codex quota containers
@@ -3760,7 +3757,10 @@ class OAuthPoller: ObservableObject {
             // tie on a whole second, and the real row (inserted last) wins the
             // `rowid DESC` tiebreak every "newest row" read now carries.
             let nowDate = observedAt ?? Date()
-            let now = ISO8601DateFormatter().string(from: nowDate)
+            // Preserve subsecond observations across mirrors. Whole-second rows
+            // keep their existing spelling for the duplicate check below.
+            let observationTimestamp = observedAt == nil ? nil : rawFields["observed_at"]
+            let now = observationTimestamp ?? ISO8601DateFormatter().string(from: nowDate)
             if observedAt != nil {
                 let seen = try db.scalar(
                     "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND timestamp = ? AND is_synthetic = 0",
@@ -3776,7 +3776,7 @@ class OAuthPoller: ObservableObject {
             // reports a weekly window.
             if let weeklyPercent = weeklyPercent {
                 let prevStmt = try db.prepare(
-                    "SELECT primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, timestamp FROM usage_history WHERE account_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT 1"
+                    "SELECT primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, timestamp FROM usage_history WHERE account_id = ? ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
                 )
                 for prev in prevStmt.bind(accountId) {
                     let prevWeekly = (prev[2] as? Double) ?? 0
@@ -3794,10 +3794,9 @@ class OAuthPoller: ObservableObject {
                             prevWeekly, (prev[3] as? Double) ?? 0
                         )
 
-                        let zeroISO = ISO8601DateFormatter().string(from: midpointDate)
                         try db.run(
                             "INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic) VALUES (?, ?, 0, 0, 0, 0, NULL, NULL, NULL, 1)",
-                            accountId, zeroISO
+                            accountId, now
                         )
                     }
                     break

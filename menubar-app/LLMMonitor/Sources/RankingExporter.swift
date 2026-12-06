@@ -469,7 +469,7 @@ enum RankingExporter {
             SELECT timestamp, session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
             FROM usage_history
             WHERE account_id = ? AND is_synthetic = 0
-            ORDER BY timestamp DESC LIMIT 1
+            ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1
         """) {
             for r in usageStmt.bind(accountId) {
                 updatedAt = r[0] as? String

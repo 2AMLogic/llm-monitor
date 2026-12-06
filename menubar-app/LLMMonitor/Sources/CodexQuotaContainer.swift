@@ -434,11 +434,8 @@ struct CodexQuotaContainer: Sendable {
 
         /// A cached observation can outlive one or both primary windows.
         func current(at now: Date) -> Self? {
-            func active(_ window: RateLimitWindow) -> Bool { window.resetAt.map { $0 > now } ?? true }
             var reading = self
-            reading.rateLimit.session = rateLimit.session.flatMap { active($0) ? $0 : nil }
-            reading.rateLimit.weekly = rateLimit.weekly.flatMap { active($0) ? $0 : nil }
-            reading.rateLimit.named = rateLimit.named.filter { active($0.value) }
+            reading.rateLimit = rateLimit.current(at: now)
             return reading.rateLimit.isEmpty ? nil : reading
         }
     }
