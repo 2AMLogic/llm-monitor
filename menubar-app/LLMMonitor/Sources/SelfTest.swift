@@ -4493,6 +4493,192 @@ enum SelfTest {
                 ) as? Int64 ?? 0
                 expectEqual(tieRealAfter, tieRealBefore,
                             "repeated polls of the winning local observation remain idempotent")
+
+                // 4. Cached Loom live windows are rechecked at selection time so
+                //    a short live window that resets during a slower peer fetch
+                //    cannot displace a still-valid peer reading.
+                let partialNow = Date()
+                let mixedLive = LoomAccountsCheck.Reading(
+                    name: "live-exp-seat", status: "rate_limited", detail: nil, observedAt: partialNow,
+                    rateLimit: RateLimitSnapshot(
+                        session: RateLimitWindow(kind: .session, usedPercent: 100,
+                                                 resetAt: partialNow.addingTimeInterval(-1), status: "rejected"),
+                        weekly: RateLimitWindow(kind: .weekly, usedPercent: 25,
+                                                resetAt: partialNow.addingTimeInterval(86400), status: "allowed"),
+                        overallStatus: "rate_limited"))
+                let filteredLive = mixedLive.current(at: partialNow)
+                expect(filteredLive?.rateLimit.session == nil && filteredLive?.rateLimit.weekly?.usedPercent == 25,
+                       "LoomAccountsCheck.Reading.current(at:) drops an expired session and keeps an active weekly window")
+
+                let liveExpHome = try makeProfile("live-exp-seat", accountId: "acct-live-exp", email: "live-exp@example.com")
+                guard let liveExpCred = credential(for: "acct-live-exp") else {
+                    expect(false, "live-exp-seat credential registered"); return
+                }
+                let liveStart = Date()
+                let liveSessionReset = Date(timeIntervalSince1970: floor(liveStart.timeIntervalSince1970) + 2)
+                let liveStub = try writeStub(in: dir, name: "loom-live-expiring", body: """
+                    #!/bin/sh
+                    cat <<'EOF'
+                    {"workspace":"/tmp","report":{"ranked_at":"\(UsageRecord.preciseISO(liveStart))","accounts":[
+                      {"name":"live-exp-seat","status":"rate_limited","5h_utilization":1.0,
+                       "5h_reset":"\(UsageRecord.preciseISO(liveSessionReset))","7d_utilization":null,"7d_reset":null}
+                    ]}}
+                    EOF
+                    """)
+                guard let liveReport = runBlockingReport({
+                    await LoomAccountsCheck.run(binary: liveStub, workspace: dir.path, timeout: 10)
+                }) else {
+                    expect(false, "live-check stub returned a readable report"); return
+                }
+                poller.setLoomCodexLiveReadings(liveReport.readings)
+                expect(poller.loomCodexLiveReading(home: liveExpHome, now: liveStart)?.rateLimit.session?.usedPercent == 100,
+                       "cached live reading is active before the slower peer fetch begins")
+
+                // 5. Set up both same-timestamp expiry fixtures before a single
+                //    wait so all short sessions roll over together.
+                let sameAt = Date(timeIntervalSince1970: floor(liveStart.timeIntervalSince1970) - 30)
+                let sameISO = UsageRecord.preciseISO(sameAt)
+                let sameLocalHome = try makeProfile("same-local-seat", accountId: "acct-same-local", email: "same-local@example.com")
+                let samePeerHome = try makeProfile("same-peer-seat", accountId: "acct-same-peer", email: "same-peer@example.com")
+                guard let sameLocalCred = credential(for: "acct-same-local"),
+                      let samePeerCred = credential(for: "acct-same-peer") else {
+                    expect(false, "same-timestamp expiry credentials registered"); return
+                }
+                let sessionLine = #"{"timestamp":"\#(sameISO)","payload":{"rate_limits":{"primary":{"used_percent":91.0,"window_minutes":300,"resets_at":\#(Int(liveSessionReset.timeIntervalSince1970))},"secondary":null,"plan_type":"pro"}}}"#
+                _ = fm.createFile(atPath: sameLocalHome + "/sessions/2026/12/06/rollout-session.jsonl",
+                                  contents: Data((sessionLine + "\n").utf8))
+                poller.setCodexPeerReadings([])
+                poller.pollCodexSnapshot(sameLocalCred)
+
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "same-peer-seat", host: "worker-one", observedAt: sameAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(session: RateLimitWindow(
+                        kind: .session, usedPercent: 91, resetAt: liveSessionReset, status: "allowed")))])
+                poller.pollCodexSnapshot(samePeerCred)
+
+                // Slow peer fetch outlasts the cached live session (and the two
+                // 91% sessions above) before returning a current 37% weekly row.
+                let peerObserved = liveStart.addingTimeInterval(-600)
+                let peerWeeklyReset = liveStart.addingTimeInterval(86400)
+                let slowPeerPayload = String(decoding: CodexPeerReadings.encodeDocument(readings: [
+                    CodexPeerReadings.Reading(
+                        profile: "live-exp-seat", observedAt: peerObserved, plan: "pro",
+                        rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                            kind: .weekly, usedPercent: 37, resetAt: peerWeeklyReset))),
+                ], generatedAt: liveStart), as: UTF8.self)
+                let sleepSeconds = max(2, Int(ceil(liveSessionReset.timeIntervalSinceNow)) + 1)
+                let slowPeerSSH = try writeStub(in: dir, name: "ssh-slow-peer", body: """
+                    #!/bin/sh
+                    sleep \(sleepSeconds)
+                    printf '%s\\n' '\(slowPeerPayload)'
+                    """)
+                guard let slowPeerDoc = runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-fixture", sshBinary: slowPeerSSH, timeout: 15)
+                }) else {
+                    expect(false, "slow peer SSH stub returned a readable document"); return
+                }
+                let remainingWait = liveSessionReset.timeIntervalSinceNow + 0.25
+                if remainingWait > 0 { Thread.sleep(forTimeInterval: remainingWait) }
+
+                poller.setCodexPeerReadings(slowPeerDoc.readings)
+                poller.pollCodexSnapshot(liveExpCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-live-exp" })?.latestPercent, 37,
+                            "expired cached live session falls back to older current peer in summary")
+                expectEqual(store.latestUsage["acct-live-exp"]?.weeklyAllPercent, 37,
+                            "fallback stores the peer's 37% weekly reading")
+                expect(store.latestUsage["acct-live-exp"]?.sessionPercent == nil,
+                       "expired cached live session is not stored")
+                expectEqual(store.latestUsage["acct-live-exp"]?.readingSource, "peer:worker-fixture",
+                            "fallback attributes the row to worker-fixture")
+                let liveExpRanking = RankingExporter.statusReading(db: db, accountId: "acct-live-exp")
+                expectEqual(liveExpRanking.status, "available", "ranking stays available after cached live session expires")
+                expectEqual(liveExpRanking.weeklyPercent, 37, "ranking publishes the peer's 37% weekly figure")
+                let liveExpSummary = CodexCLI.snapshotSummary(
+                    home: liveExpHome, stored: store.latestStoredCodexReading(accountId: "acct-live-exp"))
+                expect(liveExpSummary.contains("37%") && liveExpSummary.contains("via worker-fixture")
+                       && !liveExpSummary.contains("inactive on this host"),
+                       "codex list shows the peer reading instead of inactive after cached live expiry; got: \(liveExpSummary)")
+                let liveExpRows = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-live-exp' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                expectEqual(liveExpRows, 1, "only the winning peer reading was persisted for live-exp-seat")
+
+                // 5a & 5b. A usable peer reading at the exact same timestamp
+                //          replaces an expired rollout row and an expired peer row.
+                poller.setCodexPeerReadings([
+                    CodexPeerReadings.Reading(
+                        profile: "same-local-seat", host: "worker-two", observedAt: sameAt, plan: "pro",
+                        rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                            kind: .weekly, usedPercent: 37, resetAt: peerWeeklyReset))),
+                    CodexPeerReadings.Reading(
+                        profile: "same-peer-seat", host: "worker-two", observedAt: sameAt, plan: "pro",
+                        rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                            kind: .weekly, usedPercent: 37, resetAt: peerWeeklyReset))),
+                ])
+                poller.pollCodexSnapshot(sameLocalCred)
+                poller.pollCodexSnapshot(samePeerCred)
+                store.loadFromDatabase()
+
+                for (label, accountId, home, cred) in [
+                    ("expired local rollout", "acct-same-local", sameLocalHome, sameLocalCred),
+                    ("expired earlier peer", "acct-same-peer", samePeerHome, samePeerCred),
+                ] {
+                    expectEqual(store.accounts.first(where: { $0.id == accountId })?.latestPercent, 37,
+                                "usable peer replaces \(label) at the same timestamp in summary")
+                    expectEqual(store.latestUsage[accountId]?.weeklyAllPercent, 37,
+                                "usable peer replaces \(label) in latestUsage")
+                    expect(store.latestUsage[accountId]?.sessionPercent == nil,
+                           "expired session is cleared once peer replaces \(label)")
+                    expectEqual(store.latestUsage[accountId]?.readingSource, "peer:worker-two",
+                                "peer attribution updates to worker-two after replacing \(label)")
+                    let ranked = RankingExporter.statusReading(db: db, accountId: accountId)
+                    expectEqual(ranked.status, "available", "ranking is available after peer replaces \(label)")
+                    expectEqual(ranked.weeklyPercent, 37, "ranking reports 37% after peer replaces \(label)")
+                    let summary = CodexCLI.snapshotSummary(
+                        home: home, stored: store.latestStoredCodexReading(accountId: accountId))
+                    expect(summary.contains("37%") && summary.contains("via worker-two")
+                           && !summary.contains("inactive on this host"),
+                           "codex list shows 37% via worker-two after replacing \(label); got: \(summary)")
+                    let synthetics = try db.scalar(
+                        "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 1", accountId
+                    ) as? Int64 ?? -1
+                    expectEqual(synthetics, 0, "replacing \(label) at the same instant emits no synthetic rows")
+                    let countBefore = try db.scalar(
+                        "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 0", accountId
+                    ) as? Int64 ?? 0
+                    poller.pollCodexSnapshot(cred)
+                    let countAfter = try db.scalar(
+                        "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 0", accountId
+                    ) as? Int64 ?? 0
+                    expectEqual(countAfter, countBefore,
+                                "repeated poll after peer replaces \(label) stays idempotent")
+                }
+
+                // 5c. Local precedence still holds when both local and peer are usable at the same instant.
+                let sameUsableHome = try makeProfile("same-usable-seat", accountId: "acct-same-usable", email: "same-usable@example.com")
+                guard let sameUsableCred = credential(for: "acct-same-usable") else {
+                    expect(false, "same-usable-seat credential registered"); return
+                }
+                writeRollout(home: sameUsableHome, filename: "rollout-usable.jsonl",
+                             timestamp: sameISO, weekly: 43.0, resetAt: futureWeeklyReset)
+                poller.setCodexPeerReadings([])
+                poller.pollCodexSnapshot(sameUsableCred)
+                try fm.removeItem(atPath: sameUsableHome + "/sessions/2026/12/06/rollout-usable.jsonl")
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "same-usable-seat", host: "worker-two", observedAt: sameAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: 88, resetAt: peerWeeklyReset)))])
+                poller.pollCodexSnapshot(sameUsableCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-same-usable" })?.latestPercent, 43,
+                            "peer does not displace a still-usable local reading at the same timestamp")
+                expectEqual(store.latestUsage["acct-same-usable"]?.readingSource, "codex-rollout-snapshot",
+                            "still-usable local reading keeps its rollout attribution against a tied peer")
+                let usableCount = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-same-usable' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                expectEqual(usableCount, 1, "tied peer writes no duplicate row over a usable local reading")
             } catch {
                 checks += 1
                 failures.append("codex peer expiry/precision/tie test threw: \(error)")

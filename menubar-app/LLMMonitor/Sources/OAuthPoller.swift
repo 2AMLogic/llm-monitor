@@ -965,9 +965,10 @@ class OAuthPoller: ObservableObject {
             if let id = credential.id { persistCredentialError(id: id, error: message) }
             return
         }
-        let rollout = CodexProfiles.latestSnapshot(home: home)
+        let now = Date()
+        let rollout = CodexProfiles.latestSnapshot(home: home, now: now)
         let usableRollout = rollout.flatMap { $0.rateLimit.isEmpty ? nil : $0 }
-        let live = loomCodexLiveReading(home: home)
+        let live = loomCodexLiveReading(home: home, now: now)
 
         // Candidates in precedence order (rollout → live → container → peer);
         // each displaces the incumbent only when strictly newer, so an exact tie
@@ -986,14 +987,14 @@ class OAuthPoller: ObservableObject {
                    plan: nil,  // `accounts check` reports availability, not the plan name.
                    source: "loom-accounts-check-live")
         }
-        if let quota = codexQuotaContainerReading(home: home),
+        if let quota = codexQuotaContainerReading(home: home, now: now),
            quota.accountId == login.accountId,
            Self.compareProfileIdentity(storedID: registration.id, storedEmail: registration.email,
                                        loginID: quota.accountId, email: quota.email) == .match {
             prefer(observedAt: quota.observedAt, rateLimit: quota.rateLimit,
                    plan: quota.plan, source: "codex-quota-container")
         }
-        if let peer = codexPeerReading(home: home) {
+        if let peer = codexPeerReading(home: home, now: now) {
             prefer(observedAt: peer.observedAt, rateLimit: peer.rateLimit,
                    plan: peer.plan, source: CodexPeerReadings.peerSourcePrefix + peer.host)
         }
@@ -1011,7 +1012,7 @@ class OAuthPoller: ObservableObject {
             rateLimit: chosen.rateLimit, plan: chosen.plan,
             rawFields: ["source": chosen.source,
                         "observed_at": observedISO]
-        ), observedAt: chosen.observedAt)
+        ), observedAt: chosen.observedAt, evaluationNow: now)
         if let plan = chosen.plan, let db = try? openDatabase(dbPath) {
             try? db.run("UPDATE accounts SET plan = ? WHERE id = ?", plan, accountId)
         }
@@ -1038,15 +1039,15 @@ class OAuthPoller: ObservableObject {
     /// steady state, not a fault, so it is said once per process.
     private var reportedLoomDaemonUnavailable = false
 
-    /// The live reading for a profile home, or nil when none was measured.
-    /// A row the probe could not measure (`not_logged_in`,
-    /// `session_unavailable`, …) carries no windows and is **not** a reading —
-    /// it never displaces the rollout snapshot.
-    func loomCodexLiveReading(home: String) -> LoomAccountsCheck.Reading? {
+    /// The live reading for a profile home, or nil when none was measured or
+    /// every cached window has already rolled over by `now`. A row the probe
+    /// could not measure (`not_logged_in`, `session_unavailable`, …) carries no
+    /// windows and is **not** a reading — it never displaces another source.
+    func loomCodexLiveReading(home: String, now: Date = Date()) -> LoomAccountsCheck.Reading? {
         let profile = (home as NSString).lastPathComponent
         guard !profile.isEmpty else { return nil }
         let report = LoomAccountsCheck.Report(observedAt: .distantPast, readings: loomLiveReadings)
-        return report.reading(forProfile: profile).flatMap { $0.hasMeasurement ? $0 : nil }
+        return report.reading(forProfile: profile)?.current(at: now)
     }
 
     /// Why the last live check measured nothing for a profile home
@@ -3717,7 +3718,12 @@ class OAuthPoller: ObservableObject {
     /// 0 — an OpenAI account may legitimately report no session window, and
     /// storing 0 there would read downstream as "no session capacity used",
     /// inflating the account's apparent headroom.
-    private func writeSnapshotToDB(accountId: String, snapshot: ProviderUsageSnapshot, observedAt: Date? = nil) {
+    private func writeSnapshotToDB(
+        accountId: String,
+        snapshot: ProviderUsageSnapshot,
+        observedAt: Date? = nil,
+        evaluationNow: Date = Date()
+    ) {
         let windows = snapshot.rateLimit
         writeUsageToDB(
             accountId: accountId,
@@ -3729,7 +3735,8 @@ class OAuthPoller: ObservableObject {
             probeModel: "\(snapshot.provider.rawValue)-usage",
             httpStatus: snapshot.httpStatus,
             namedLimits: windows.named,
-            observedAt: observedAt
+            observedAt: observedAt,
+            evaluationNow: evaluationNow
         )
     }
 
@@ -3753,7 +3760,8 @@ class OAuthPoller: ObservableObject {
         probeModel: String,
         httpStatus: Int,
         namedLimits: [String: RateLimitWindow] = [:],
-        observedAt: Date? = nil
+        observedAt: Date? = nil,
+        evaluationNow: Date = Date()
     ) {
         guard FileManager.default.fileExists(atPath: dbPath) else { return }
 
@@ -3774,29 +3782,58 @@ class OAuthPoller: ObservableObject {
             // spelling via `UsageRecord.preciseISO`.
             let now = observedAt.map { rawFields["observed_at"] ?? UsageRecord.preciseISO($0) }
                 ?? ISO8601DateFormatter().string(from: nowDate)
-            var supersedesPeerAtSameInstant = false
+            var supersedesAtSameInstant = false
             if observedAt != nil {
                 // Repeated polls of the same winner are idempotent, and a peer
-                // never displaces a local row at the same instant. A local
-                // winner, however, must still persist when only a mirrored
-                // `peer:*` row exists at `now` so display, ranking, and peer
-                // exports all observe the local winner.
+                // never displaces a usable local row at the same instant. A
+                // local winner supersedes a mirrored `peer:*` row at `now`, and
+                // any usable reading supersedes rows at `now` whose windows have
+                // all rolled over so display, ranking, and CLI all see it.
+                func hasUsableWindow(
+                    sessionPercent: Double?, weeklyPercent: Double?,
+                    sessionReset: String?, weeklyReset: String?
+                ) -> Bool {
+                    let session = sessionPercent.map {
+                        RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(sessionReset))
+                    }
+                    let weekly = weeklyPercent.map {
+                        RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(weeklyReset))
+                    }
+                    return !RateLimitSnapshot(session: session, weekly: weekly).current(at: evaluationNow).isEmpty
+                }
+
                 let incomingIsPeer = rawFields["source"]?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true
-                let existingStmt = try db.prepare(
-                    "SELECT raw_data FROM usage_history WHERE account_id = ? AND timestamp = ? AND is_synthetic = 0"
+                let incomingUsable = hasUsableWindow(
+                    sessionPercent: sessionPercent, weeklyPercent: weeklyPercent,
+                    sessionReset: sessionReset, weeklyReset: weeklyReset
                 )
+                let existingStmt = try db.prepare("""
+                    SELECT session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
+                    FROM usage_history
+                    WHERE account_id = ? AND timestamp = ? AND is_synthetic = 0
+                """)
                 var hasAny = false
-                var hasNonPeer = false
+                var hasUsablePeer = false
+                var hasUsableNonPeer = false
                 for row in existingStmt.bind(accountId, now) {
                     hasAny = true
-                    let source = OpenAIUsageResponse.storedReadingSource(row[0] as? String)
-                    if source?.hasPrefix(CodexPeerReadings.peerSourcePrefix) != true {
-                        hasNonPeer = true
+                    guard hasUsableWindow(
+                        sessionPercent: row[0] as? Double, weeklyPercent: row[1] as? Double,
+                        sessionReset: row[2] as? String, weeklyReset: row[3] as? String
+                    ) else { continue }
+                    let source = OpenAIUsageResponse.storedReadingSource(row[4] as? String)
+                    if source?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true {
+                        hasUsablePeer = true
+                    } else {
+                        hasUsableNonPeer = true
                         break
                     }
                 }
-                if hasNonPeer || (incomingIsPeer && hasAny) { return }
-                supersedesPeerAtSameInstant = hasAny
+                if hasAny {
+                    if !incomingUsable { return }
+                    if hasUsableNonPeer || (incomingIsPeer && hasUsablePeer) { return }
+                    supersedesAtSameInstant = true
+                }
             }
 
             let primaryPercent = [sessionPercent, weeklyPercent].compactMap { $0 }.max()
@@ -3804,9 +3841,9 @@ class OAuthPoller: ObservableObject {
             // Reset detection: a large drop in the weekly figure means the
             // window rolled over. Only meaningful when this provider actually
             // reports a weekly window and we are advancing in time (not
-            // superseding a mirrored peer at the same instant or backfilling an
-            // older fallback observation after a newer expired row).
-            if let weeklyPercent = weeklyPercent, !supersedesPeerAtSameInstant {
+            // superseding a same-instant row or backfilling an older fallback
+            // observation after a newer expired row).
+            if let weeklyPercent = weeklyPercent, !supersedesAtSameInstant {
                 let prevStmt = try db.prepare(
                     "SELECT primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, timestamp FROM usage_history WHERE account_id = ? ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
                 )
