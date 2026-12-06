@@ -68,6 +68,7 @@ enum SelfTest {
         ("CodexPeerFetchAgainstStub", { testCodexPeerFetchAgainstStub() }),
         ("CodexPeerReadingPreferredOnlyWhenNewer", { testCodexPeerReadingPreferredOnlyWhenNewer() }),
         ("CodexPeerExpiryPrecisionAndTiePrecedence", { testCodexPeerExpiryPrecisionAndTiePrecedence() }),
+        ("CodexPeerLongHistoryFallback", { testCodexPeerLongHistoryFallback() }),
         ("CodexReadingsVerbDocument", { testCodexReadingsVerbDocument() }),
         ("ExistingDatabasePathNeverMigrates", { testExistingDatabasePathNeverMigrates() }),
         ("CodexQuotaContainerRules", { testCodexQuotaContainerRules() }),
@@ -120,6 +121,7 @@ enum SelfTest {
         ("FullHistoryDecimationMatchesLoadHistory", { testFullHistoryDecimationMatchesLoadHistory() }),
         ("FullHistoryDecimationAlwaysKeepsNilWeeklyPercent", { testFullHistoryDecimationAlwaysKeepsNilWeeklyPercent() }),
         ("ProviderTotals", { testProviderTotals() }),
+        ("HistoryOrdersMixedPrecision", { testHistoryOrdersMixedPrecision() }),
         ("HistoryCutoffExcludesOlderRows", { testHistoryCutoffExcludesOlderRows() }),
         ("TokenHistoryRoundTripAndCutoff", { testTokenHistoryRoundTripAndCutoff() }),
         ("UnattributedTokenDataFallsBackToHostTotal", { testUnattributedTokenDataFallsBackToHostTotal() }),
@@ -4316,7 +4318,8 @@ enum SelfTest {
                 let futureWeeklyReset = Int(Date().timeIntervalSince1970) + 3 * 86400
                 let rolloutAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3600)
                 writeRollout(home: expHome, filename: "rollout-1.jsonl",
-                             timestamp: UsageRecord.preciseISO(rolloutAt), weekly: 19.0, resetAt: futureWeeklyReset)
+                             timestamp: UsageRecord.preciseISO(rolloutAt), weekly: 19.0,
+                             resetAt: Int(rolloutAt.timeIntervalSince1970) + 60)
 
                 let peerObservedAt = Date().addingTimeInterval(-2)
                 let shortSessionReset = Date().addingTimeInterval(1.5)
@@ -4336,17 +4339,46 @@ enum SelfTest {
                             "poll 1 marks the capped session rate_limited before reset")
 
                 Thread.sleep(forTimeInterval: 1.7)
-                // Poll 2 after session reset: the cached peer's session has expired,
-                // so the poller falls back to the 19% local weekly rollout.
+                // Both sources have rolled over. The last peer is still identifiable,
+                // but neither its rejection nor its figures represent current usage.
+                poller.setCodexPeerReadings([])
+                poller.pollCodexSnapshot(expCred)
+                store.loadFromDatabase()
+                let idle = store.latestUsage["acct-exp"]
+                expectEqual(idle?.readingSource, "peer:worker-3", "inactive account retains peer attribution")
+                expectEqual(idle?.timestamp, UsageRecord.parseISO(UsageRecord.preciseISO(peerObservedAt)),
+                            "inactive account retains the peer observation time")
+                expect(idle?.rateLimit.isEmpty == true && idle?.primaryPercent == nil,
+                       "the headless summary has no current percentage after the peer reset")
+                expect(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent == nil,
+                       "the account list clears the expired percentage")
+                let pool = ProviderPoolSummary.poolInputs(
+                    accounts: store.accounts, latestUsage: store.latestUsage, blockedIds: [])
+                expectEqual(ProviderPoolSummary.tally(pool).usable, 0,
+                            "the expired peer observation contributes no usable seat")
+                let idleSummary = CodexCLI.snapshotSummary(
+                    home: expHome, stored: store.latestStoredCodexReading(accountId: "acct-exp"))
+                expect(idleSummary.contains("via worker-3") && idleSummary.contains("inactive on this host"),
+                       "codex list names the expired peer in the inactive message")
+                let idleRanking = RankingExporter.statusReading(db: db, accountId: "acct-exp")
+                expectEqual(idleRanking.status, "available", "the expired session no longer rate-limits ranking")
+                expect(idleRanking.sessionPercent == nil && idleRanking.weeklyPercent == nil
+                       && idleRanking.sessionReset == nil && idleRanking.weeklyReset == nil,
+                       "ranking has no utilization or reset to publish for an expired reading")
+
+                // A subsequently discovered local rollout has an older observation
+                // time, but its weekly window is still current.
+                writeRollout(home: expHome, filename: "rollout-1.jsonl",
+                             timestamp: UsageRecord.preciseISO(rolloutAt), weekly: 19.0, resetAt: futureWeeklyReset)
                 poller.pollCodexSnapshot(expCred)
                 store.loadFromDatabase()
                 expectEqual(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent, 19,
-                            "poll 2 summary percent recovers to the usable 19% local rollout")
+                            "fallback poll summary percent recovers to the usable 19% local rollout")
                 let expUsage = store.latestUsage["acct-exp"]
-                expectEqual(expUsage?.weeklyAllPercent, 19, "poll 2 latestUsage carries the 19% weekly window")
-                expect(expUsage?.sessionPercent == nil, "poll 2 latestUsage drops the expired 100% session")
+                expectEqual(expUsage?.weeklyAllPercent, 19, "fallback poll latestUsage carries the 19% weekly window")
+                expect(expUsage?.sessionPercent == nil, "fallback poll latestUsage drops the expired 100% session")
                 expectEqual(expUsage?.readingSource, "codex-rollout-snapshot",
-                            "poll 2 latestUsage attributes the fallback to the local rollout")
+                            "fallback poll latestUsage attributes the fallback to the local rollout")
 
                 RankingExporter.exportNow(dbPath: dbPath, outputPath: rankingPath)
                 let rankingData = try Data(contentsOf: URL(fileURLWithPath: rankingPath))
@@ -4354,13 +4386,13 @@ enum SelfTest {
                 let rankedAccounts = rankingRoot?["accounts"] as? [[String: Any]] ?? []
                 let expRanked = rankedAccounts.first { ($0["email"] as? String) == "exp@example.com" }
                 expectEqual(expRanked?["status"] as? String, "available",
-                            "poll 2 ranking.json clears rate_limited once the peer session has reset")
+                            "fallback poll ranking.json clears rate_limited once the peer session has reset")
                 let expUtil = expRanked?["utilization"] as? [String: Any]
-                expectEqual(expUtil?["7d"] as? Double, 0.19, "poll 2 ranking.json publishes the 19% weekly reading")
-                expect(expUtil?["5h"] == nil, "poll 2 ranking.json omits the expired 5h window")
+                expectEqual(expUtil?["7d"] as? Double, 0.19, "fallback poll ranking.json publishes the 19% weekly reading")
+                expect(expUtil?["5h"] == nil, "fallback poll ranking.json omits the expired 5h window")
                 let expResets = expRanked?["resets"] as? [String: Any]
                 expect(expResets?["5h"] == nil && expResets?["7d"] != nil,
-                       "poll 2 ranking.json drops the past 5h reset and keeps the active 7d reset")
+                       "fallback poll ranking.json drops the past 5h reset and keeps the active 7d reset")
                 let expSummary = CodexCLI.snapshotSummary(
                     home: expHome, stored: store.latestStoredCodexReading(accountId: "acct-exp"))
                 expect(expSummary.contains("19%") && expSummary.contains("via rollout snapshot"),
@@ -4465,6 +4497,47 @@ enum SelfTest {
                 checks += 1
                 failures.append("codex peer expiry/precision/tie test threw: \(error)")
             }
+        }
+    }
+
+    private static func testCodexPeerLongHistoryFallback() {
+        do {
+            try withSelfTestTempDir("peer-long-history") { dir in
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let db = try openDatabase(dbPath)
+                try db.run("INSERT INTO accounts (id, provider) VALUES ('seat', 'openai')")
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, weekly_all_percent, weekly_reset, raw_data)
+                    VALUES ('seat', strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days'), 19,
+                            strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 day'), '{"source":"codex-rollout-snapshot"}')
+                """)
+                try db.run("""
+                    WITH RECURSIVE minutes(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM minutes WHERE n < 1000)
+                    INSERT INTO usage_history (account_id, timestamp, session_percent, session_reset, raw_data)
+                    SELECT 'seat', strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 day','+' || n || ' minutes'), 100,
+                           strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 minute'),
+                           '{"source":"peer:worker-3","session_status":"rejected","overall_status":"rejected"}'
+                    FROM minutes
+                """)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first?.latestPercent, 19, "1,000 expired peer rows cannot hide usable headroom")
+                let ranking = RankingExporter.statusReading(db: db, accountId: "seat")
+                expectEqual(ranking.weeklyPercent, 19, "ranking selects the usable weekly reading across all history")
+                expectEqual(ranking.status, "available", "the newer expired caps do not rate-limit the account")
+                let reading = store.latestStoredCodexReading(accountId: "seat")
+                expectEqual(reading?.rateLimit.weekly?.usedPercent, 19, "codex list finds the same weekly reading")
+                expectEqual(reading?.source, "codex-rollout-snapshot", "codex list retains its local source")
+
+                let afterWeeklyReset = Date().addingTimeInterval(2 * 86400)
+                let expired = RankingExporter.statusReading(db: db, accountId: "seat", now: afterWeeklyReset)
+                expectEqual(expired.status, "available", "archived rejections clear once every window has expired")
+                expect(expired.sessionPercent == nil && expired.weeklyPercent == nil,
+                       "an entirely expired archive has no current figures")
+            }
+        } catch {
+            expect(false, "long Codex peer history fixture failed: \(error)")
         }
     }
 
@@ -8004,6 +8077,34 @@ enum SelfTest {
             } catch {
                 failures.append("provider totals test threw: \(error)")
             }
+        }
+    }
+
+    private static func testHistoryOrdersMixedPrecision() {
+        do {
+            try withSelfTestTempDir("history-mixed-precision") { dir in
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let db = try openDatabase(dbPath)
+                let start = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 60)
+                let whole = UsageRecord.preciseISO(start)
+                let later = start.addingTimeInterval(0.5)
+                // Insert out of order. The two whole-second spellings denote
+                // the same instant, so their insertion IDs break the tie.
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, weekly_all_percent)
+                    VALUES ('chart', ?, 83), ('chart', ?, 19), ('chart', ?, 25)
+                """, UsageRecord.preciseISO(later), whole, whole.replacingOccurrences(of: "Z", with: ".000Z"))
+                expectEqual(store.loadHistory(for: "chart").map(\.weeklyPercent), [19, 25, 83],
+                            "weekly history sorts by instant then row ID")
+                expectEqual(store.loadFullHistory(for: "chart").map(\.weeklyAllPercent), [19, 25, 83],
+                            "the full chart ends at the newer fractional observation")
+                expectEqual(store.latestComparisonTimestamp(among: ["chart"]), later,
+                            "the comparison range includes the fractional observation")
+            }
+        } catch {
+            expect(false, "mixed precision chart fixture failed: \(error)")
         }
     }
 
