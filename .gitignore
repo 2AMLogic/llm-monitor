@@ -76,6 +76,7 @@ dist/
 .loom/api-keys-*/
 .loom/account-health.json
 .loom/account-health.lock
+.loom/account-ranking.codex
 .loom/CANARY
 .loom/*.log
 .loom/*.sock
@@ -84,6 +85,7 @@ dist/
 .loom/.install.lock
 .loom/logs/
 .loom/.resync-in-progress
+.loom/.*-*-started
 .loom/gh-config/
 .loom/gh-config.*/
 .loom/gh-config-*/
@@ -91,6 +93,8 @@ dist/
 .loom/gh-config-by-owner.*/
 .loom/gh-config-by-owner-*/
 /.loom-local/
+/node_modules/
+/pnpm-lock.yaml
 # <<< loom-managed <<<
 
 # Sibling copies of Loom's token pool (e.g. `.loom/tokens.shadow-disabled-<ts>/`,
@@ -108,6 +112,11 @@ dist/
 
 # Per-host Loom account pool state (written by the daemon; never shared)
 .loom/accounts.json
+
+# loom-daemon's per-workspace ranking cache (written by `accounts check
+# --ranking`, rewritten every cycle). Ignored here, outside the managed block,
+# until a Loom resync brings that block its own rule (#380).
+.loom/account-ranking.*
 
 # Repo Skills Codex-side machine-local install metadata (never committed)
 .agents/skills/repo/.install-local.json

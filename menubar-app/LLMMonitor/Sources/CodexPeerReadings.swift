@@ -25,8 +25,8 @@ import Darwin
 /// ### What crosses the channel — and what never does
 ///
 /// Each configured peer answers one read-only command,
-/// `'claude-monitor' codex readings` (the pre-rename binary name both 1.x and
-/// 2.x peers answer to, as in `AccountSyncRemote`), which prints derived
+/// `'llm-monitor' codex readings`, using the same remote executable as
+/// `AccountSyncRemote`. The command prints derived
 /// readings only: profile name, windows, reset instants, observed-at. **No
 /// credential, no `auth.json` content, no home path, and never `accounts
 /// export`'s plaintext-token bundle.** The peer reads nothing but its own
