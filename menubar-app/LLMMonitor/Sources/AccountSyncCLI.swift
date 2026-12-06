@@ -350,9 +350,9 @@ enum AccountSyncCLI {
         exit(0)
     }
 
-    /// `accounts list --json` (#285): one object per account with the reset
-    /// state. `reset_credits` is omitted when unknown, never zeroed; the
-    /// `resets` line is the same shared wording the table prints.
+    /// `accounts list --json` (#285, #338): one object per account with its
+    /// scope and reset state. `reset_credits` is omitted when unknown, never
+    /// zeroed; the `resets` line is the same shared wording the table prints.
     private static func printListJSON(_ inputs: [PoolAccountInput]) {
         let now = Date()
         let tallies = ProviderPoolSummary.tallyByProvider(inputs)
@@ -361,6 +361,7 @@ enum AccountSyncCLI {
             var obj: [String: Any] = [
                 "account": input.account.displayName,
                 "provider": input.account.provider.rawValue,
+                "scope": input.account.scope.rawValue,
             ]
             if let usage = input.usage {
                 let r = ResetAdvisor.resets(for: usage, now: now)
@@ -523,7 +524,7 @@ enum AccountSyncCLI {
             limit reset (the operator triggers resets by hand; the app never
             spends one), a quiet notice when a held reset expires soon, or
             "resets: unknown" when the reading carries no reset data.
-            --json prints one object per account (reset_credits omitted when unknown). --provider narrows to
+            --json prints one object per account (including scope; reset_credits omitted when unknown). --provider narrows to
             one provider (claude|codex|zai; anthropic/openai accepted too).
             Nothing is polled and nothing is written.
 

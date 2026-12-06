@@ -10208,6 +10208,27 @@ enum SelfTest {
                 let listing = String(decoding: try accounts(["list"]).stdout, as: UTF8.self)
                 expect(listing.split(separator: "\n").contains { $0.contains("home@example.test") && $0.contains("personal") },
                        "a separate list process reads the persisted scope")
+                let jsonListing = try accounts(["list", "--json"])
+                expectEqual(jsonListing.status, 0, "accounts list --json exits 0")
+                let jsonObjects = try JSONSerialization.jsonObject(with: jsonListing.stdout) as? [[String: Any]]
+                expectEqual(jsonObjects?.count, 4, "accounts list --json emits one object per account")
+                let scopesByAccount = Dictionary(
+                    (jsonObjects ?? []).compactMap { obj -> (String, String)? in
+                        guard let account = obj["account"] as? String,
+                              let provider = obj["provider"] as? String,
+                              let scope = obj["scope"] as? String else { return nil }
+                        return ("\(provider):\(account)", scope)
+                    },
+                    uniquingKeysWith: { _, latest in latest }
+                )
+                expectEqual(scopesByAccount["anthropic:team@example.test"], "work",
+                            "accounts list --json reports work scope")
+                expectEqual(scopesByAccount["openai:team-codex"], "work",
+                            "accounts list --json reports work scope for Codex account")
+                expectEqual(scopesByAccount["zai:home@example.test"], "personal",
+                            "accounts list --json reports personal scope")
+                expectEqual(scopesByAccount["anthropic:Offline"], "personal",
+                            "accounts list --json reports personal scope for account without email")
 
                 let captured = dir.appendingPathComponent("stdin.json")
                 let ssh = try writeStub(in: dir, name: "ssh", body: """
