@@ -67,6 +67,7 @@ enum SelfTest {
         ("CodexPeerReadingsDocument", { testCodexPeerReadingsDocument() }),
         ("CodexPeerFetchAgainstStub", { testCodexPeerFetchAgainstStub() }),
         ("CodexPeerReadingPreferredOnlyWhenNewer", { testCodexPeerReadingPreferredOnlyWhenNewer() }),
+        ("CodexPeerExpiryPrecisionAndTiePrecedence", { testCodexPeerExpiryPrecisionAndTiePrecedence() }),
         ("CodexReadingsVerbDocument", { testCodexReadingsVerbDocument() }),
         ("ExistingDatabasePathNeverMigrates", { testExistingDatabasePathNeverMigrates() }),
         ("CodexQuotaContainerRules", { testCodexQuotaContainerRules() }),
@@ -3742,6 +3743,15 @@ enum SelfTest {
                     await CodexPeerReadings.run(host: "worker-3", sshBinary: late, timeout: 0.2, now: now)
                 }) == nil, "a timed-out SSH command discards even a complete document")
 
+                let nonzero = try writeStub(in: dir, name: "nonzero-ssh", body: """
+                    #!/bin/sh
+                    echo '\(oneLine)'
+                    exit 255
+                    """)
+                expect(runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-3", sshBinary: nonzero, timeout: 20, now: now)
+                }) == nil, "a failing SSH command discards even a complete document")
+
                 let silent = try writeStub(in: dir, name: "silent-ssh", body: "#!/bin/sh\necho oops >&2\nexit 255\n")
                 expect(runBlockingDocument({
                     await CodexPeerReadings.run(host: "worker-3",
@@ -3929,6 +3939,205 @@ enum SelfTest {
             expect(rolledOver.contains("inactive"), "the rolled-over diagnostic reads as inactive-on-this-host")
             expect(rolledOver.contains("peer"), "…and names the peer list as the fix when the account is active elsewhere")
             expect(!rolledOver.lowercased().contains("usage unknown"), "…and never says 'usage unknown'")
+        }
+    }
+
+    /// End-to-end checks for Codex peer/local interaction across display,
+    /// ranking, and export:
+    /// 1. When a newer peer's capped session window expires, the next poll's
+    ///    fallback to a still-valid local weekly rollout clears `rate_limited`
+    ///    and 100% across `UsageStore.loadFromDatabase`, `RankingExporter`,
+    ///    `ranking.json`, and `codex list`.
+    /// 2. Local and peer observation times persist at the same millisecond
+    ///    precision so a newer sub-second local rollout beats an earlier
+    ///    same-second peer and exports with full precision.
+    /// 3. A local rollout wins an exact whole-second tie with an already-stored
+    ///    peer row (without emitting spurious reset synthetics), while repeated
+    ///    polls of the same winner remain idempotent.
+    private static func testCodexPeerExpiryPrecisionAndTiePrecedence() {
+        withSelfTestTempDir("codex-peer-consistency") { dir in
+            do {
+                let fm = FileManager.default
+                let root = dir.appendingPathComponent("codex-profiles").path
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let rankingPath = dir.appendingPathComponent("ranking.json").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let poller = OAuthPoller(dbPath: dbPath)
+                let db = try openDatabase(dbPath)
+
+                @MainActor func makeProfile(_ name: String, accountId: String, email: String) throws -> String {
+                    let home = (root as NSString).appendingPathComponent(name)
+                    try fm.createDirectory(atPath: home + "/sessions/2026/12/06", withIntermediateDirectories: true)
+                    let auth = try JSONSerialization.data(withJSONObject: ["tokens": ["account_id": accountId]])
+                    _ = fm.createFile(atPath: home + "/auth.json", contents: auth)
+                    _ = poller.syncCodexProfiles(root: root)
+                    try db.run("UPDATE accounts SET email = ?, account_name = ? WHERE id = ?", email, email, accountId)
+                    return home
+                }
+                func writeRollout(home: String, filename: String, timestamp: String, weekly: Double, resetAt: Int) {
+                    let line = #"{"timestamp":"\#(timestamp)","payload":{"rate_limits":{"primary":{"used_percent":\#(weekly),"window_minutes":10080,"resets_at":\#(resetAt)},"secondary":null,"plan_type":"pro"}}}"#
+                    _ = fm.createFile(atPath: home + "/sessions/2026/12/06/" + filename,
+                                      contents: Data((line + "\n").utf8))
+                }
+                @MainActor func credential(for accountId: String) -> OAuthCredential? {
+                    poller.loadActiveCredentials().first { $0.accountId == accountId }
+                }
+
+                // 1. Expired peer window falls back cleanly across summary and ranking.
+                let expHome = try makeProfile("exp-seat", accountId: "acct-exp", email: "exp@example.com")
+                let futureWeeklyReset = Int(Date().timeIntervalSince1970) + 3 * 86400
+                let rolloutAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3600)
+                writeRollout(home: expHome, filename: "rollout-1.jsonl",
+                             timestamp: UsageRecord.preciseISO(rolloutAt), weekly: 19.0, resetAt: futureWeeklyReset)
+
+                let peerObservedAt = Date().addingTimeInterval(-2)
+                let shortSessionReset = Date().addingTimeInterval(1.5)
+                let cappedPeer = CodexPeerReadings.Reading(
+                    profile: "exp-seat", host: "worker-3", observedAt: peerObservedAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(session: RateLimitWindow(
+                        kind: .session, usedPercent: 100, resetAt: shortSessionReset, status: "rejected")))
+                poller.setCodexPeerReadings([cappedPeer])
+                guard let expCred = credential(for: "acct-exp") else {
+                    expect(false, "exp-seat credential registered"); return
+                }
+                poller.pollCodexSnapshot(expCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent, 100,
+                            "poll 1 displays the newer peer's 100% session")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-exp").status, "rate_limited",
+                            "poll 1 marks the capped session rate_limited before reset")
+
+                Thread.sleep(forTimeInterval: 1.7)
+                // Poll 2 after session reset: the cached peer's session has expired,
+                // so the poller falls back to the 19% local weekly rollout.
+                poller.pollCodexSnapshot(expCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent, 19,
+                            "poll 2 summary percent recovers to the usable 19% local rollout")
+                let expUsage = store.latestUsage["acct-exp"]
+                expectEqual(expUsage?.weeklyAllPercent, 19, "poll 2 latestUsage carries the 19% weekly window")
+                expect(expUsage?.sessionPercent == nil, "poll 2 latestUsage drops the expired 100% session")
+                expectEqual(expUsage?.readingSource, "codex-rollout-snapshot",
+                            "poll 2 latestUsage attributes the fallback to the local rollout")
+
+                RankingExporter.exportNow(dbPath: dbPath, outputPath: rankingPath)
+                let rankingData = try Data(contentsOf: URL(fileURLWithPath: rankingPath))
+                let rankingRoot = try JSONSerialization.jsonObject(with: rankingData) as? [String: Any]
+                let rankedAccounts = rankingRoot?["accounts"] as? [[String: Any]] ?? []
+                let expRanked = rankedAccounts.first { ($0["email"] as? String) == "exp@example.com" }
+                expectEqual(expRanked?["status"] as? String, "available",
+                            "poll 2 ranking.json clears rate_limited once the peer session has reset")
+                let expUtil = expRanked?["utilization"] as? [String: Any]
+                expectEqual(expUtil?["7d"] as? Double, 0.19, "poll 2 ranking.json publishes the 19% weekly reading")
+                expect(expUtil?["5h"] == nil, "poll 2 ranking.json omits the expired 5h window")
+                let expResets = expRanked?["resets"] as? [String: Any]
+                expect(expResets?["5h"] == nil && expResets?["7d"] != nil,
+                       "poll 2 ranking.json drops the past 5h reset and keeps the active 7d reset")
+                let expSummary = CodexCLI.snapshotSummary(
+                    home: expHome, stored: store.latestStoredCodexReading(accountId: "acct-exp"))
+                expect(expSummary.contains("19%") && expSummary.contains("via rollout snapshot"),
+                       "codex list agrees with summary and ranking after peer session expiry")
+
+                // Mixed row: one expired 100% session + one active 30% weekly on the same row.
+                let mixedAt = UsageRecord.preciseISO(Date().addingTimeInterval(-1))
+                let pastReset = UsageRecord.preciseISO(Date().addingTimeInterval(-60))
+                let futureResetISO = UsageRecord.preciseISO(Date().addingTimeInterval(2 * 86400))
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent,
+                                               weekly_all_percent, session_reset, weekly_reset, raw_data, is_synthetic)
+                    VALUES ('acct-exp', ?, 100, 100, 30, ?, ?, '{"session_status":"rejected","weekly_status":"allowed"}', 0)
+                """, mixedAt, pastReset, futureResetISO)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent, 30,
+                            "mixed row drops its expired 100% session for account percentage")
+                expect(store.latestUsage["acct-exp"]?.sessionPercent == nil
+                       && store.latestUsage["acct-exp"]?.weeklyAllPercent == 30,
+                       "mixed row keeps only the unexpired weekly window in latestUsage")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-exp").status, "available",
+                            "mixed row clears an expired session rejection in ranking status")
+
+                // 2. Local and peer observation times persist at the same precision.
+                let precHome = try makeProfile("prec-seat", accountId: "acct-prec", email: "prec@example.com")
+                guard let precCred = credential(for: "acct-prec") else {
+                    expect(false, "prec-seat credential registered"); return
+                }
+                let baseSec = floor(Date().timeIntervalSince1970) - 30
+                let peerSubsecAt = Date(timeIntervalSince1970: baseSec + 0.5)
+                let localSubsecAt = Date(timeIntervalSince1970: baseSec + 0.9)
+                let localSubsecISO = UsageRecord.preciseISO(localSubsecAt)
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "prec-seat", host: "worker-3", observedAt: peerSubsecAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: 88, resetAt: Date().addingTimeInterval(3 * 86400))))])
+                poller.pollCodexSnapshot(precCred)
+                writeRollout(home: precHome, filename: "rollout-subsec.jsonl",
+                             timestamp: localSubsecISO, weekly: 43.0, resetAt: futureWeeklyReset)
+                poller.pollCodexSnapshot(precCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-prec" })?.latestPercent, 43,
+                            "newer sub-second local rollout beats earlier same-second peer in summary")
+                expectEqual(store.latestUsage["acct-prec"]?.readingSource, "codex-rollout-snapshot",
+                            "sub-second local winner keeps its rollout source")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-prec").weeklyPercent, 43,
+                            "sub-second local winner appears in ranking")
+                let exportedPrec = CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: dbPath), host: "self")?
+                    .readings.first { $0.profile == "prec-seat" }
+                expectEqual(exportedPrec?.rateLimit.weekly?.usedPercent, 43,
+                            "codex readings exports the newer sub-second local rollout")
+                expectEqual(exportedPrec?.observedAt, localSubsecAt,
+                            "codex readings preserves the local rollout's millisecond precision")
+
+                // 3. Exact whole-second tie with an already-stored peer persists the local winner.
+                let tieHome = try makeProfile("tie-seat", accountId: "acct-tie-peer", email: "tie@example.com")
+                guard let tieCred = credential(for: "acct-tie-peer") else {
+                    expect(false, "tie-seat credential registered"); return
+                }
+                let tieAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 20)
+                let tieISO = UsageRecord.preciseISO(tieAt)
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "tie-seat", host: "worker-3", observedAt: tieAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: 88, resetAt: Date().addingTimeInterval(3 * 86400))))])
+                poller.pollCodexSnapshot(tieCred)
+                store.loadFromDatabase()
+                expectEqual(store.latestUsage["acct-tie-peer"]?.weeklyAllPercent, 88,
+                            "peer reading is stored first when no local rollout exists")
+
+                writeRollout(home: tieHome, filename: "rollout-tie.jsonl",
+                             timestamp: tieISO, weekly: 43.0, resetAt: futureWeeklyReset)
+                poller.pollCodexSnapshot(tieCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-tie-peer" })?.latestPercent, 43,
+                            "local rollout supersedes a same-second stored peer in summary")
+                expectEqual(store.latestUsage["acct-tie-peer"]?.weeklyAllPercent, 43,
+                            "local rollout wins latestUsage on an exact whole-second tie")
+                expectEqual(store.latestUsage["acct-tie-peer"]?.readingSource, "codex-rollout-snapshot",
+                            "local rollout replaces peer attribution on an exact tie")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-tie-peer").weeklyPercent, 43,
+                            "ranking reports the local winner on an exact tie")
+                let exportedTie = CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: dbPath), host: "self")?
+                    .readings.first { $0.profile == "tie-seat" }
+                expectEqual(exportedTie?.rateLimit.weekly?.usedPercent, 43,
+                            "codex readings exports the local winner after it supersedes the tied peer")
+                let tieSynthetics = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-tie-peer' AND is_synthetic = 1"
+                ) as? Int64 ?? -1
+                expectEqual(tieSynthetics, 0,
+                            "superseding a same-second peer emits no synthetic reset rows")
+                let tieRealBefore = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-tie-peer' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                poller.pollCodexSnapshot(tieCred)
+                let tieRealAfter = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-tie-peer' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                expectEqual(tieRealAfter, tieRealBefore,
+                            "repeated polls of the winning local observation remain idempotent")
+            } catch {
+                checks += 1
+                failures.append("codex peer expiry/precision/tie test threw: \(error)")
+            }
         }
     }
 

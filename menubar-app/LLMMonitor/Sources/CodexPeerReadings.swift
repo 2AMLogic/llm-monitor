@@ -272,18 +272,18 @@ enum CodexPeerReadings {
     // MARK: - Running the command
 
     /// Spawn `ssh <host> '<binary>' codex readings` and decode its stdout.
-    /// Nil on any failure at all — missing ssh, spawn error, timeout,
-    /// undecodable output — because every one of those means the same thing to
-    /// the caller: no peer reading this cycle, keep using local sources.
+    /// Nil on any failure at all — missing ssh, spawn error, nonzero exit,
+    /// timeout, undecodable output — because every one of those means the same
+    /// thing to the caller: no peer reading this cycle, keep using local
+    /// sources.
     ///
-    /// The exit status deliberately does not gate decoding, the same way
-    /// `LoomAccountsCheck.run` does not: what matters is whether stdout parses
-    /// as a document, and ssh's own diagnostics are noise a decode of garbage
-    /// already survives. Nothing is ever written to this child's stdin (it is
-    /// wired to /dev/null below), so the SIGPIPE trap cannot fire — but the
-    /// guard is process-wide, idempotent and free, and installing it at every
-    /// spawn site keeps the invariant one rule instead of a per-site judgement
-    /// call (#202).
+    /// Exit status 0 (normal termination) is required before accepting stdout:
+    /// a failing ssh child (e.g. exit 255 after a broken connection) must not
+    /// have its output trusted over local sources. Nothing is ever written to
+    /// this child's stdin (it is wired to /dev/null below), so the SIGPIPE trap
+    /// cannot fire — but the guard is process-wide, idempotent and free, and
+    /// installing it at every spawn site keeps the invariant one rule instead
+    /// of a per-site judgement call (#202).
     ///
     /// `async` with `Task.sleep` waits (never `Process.waitUntilExit()`, which
     /// spins a CFRunLoop and hangs off the main thread — the same rule
@@ -334,7 +334,9 @@ enum CodexPeerReadings {
 
         await outDrain.finishAndClose(timeout: 5)
         await errDrain.finishAndClose(timeout: 5)
-        guard !timedOut, outDrain.isFinished else { return nil }
+        guard !timedOut, !process.isRunning,
+              process.terminationReason == .exit, process.terminationStatus == 0,
+              outDrain.isFinished else { return nil }
         return decode(outDrain.waitForEOF(), host: host, now: now)
     }
 }

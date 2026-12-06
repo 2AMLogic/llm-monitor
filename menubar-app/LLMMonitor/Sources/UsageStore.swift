@@ -1281,9 +1281,10 @@ class UsageStore: ObservableObject {
 
             var loadedAccounts: [Account] = []
 
+            let now = Date()
             let isoFormatter = ISO8601DateFormatter()
             isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let nowString = isoFormatter.string(from: Date())
+            let nowString = isoFormatter.string(from: now)
 
             // Load accounts using raw SQL. `provider` and `codex_home` are
             // selected only when the column exists, so a database that hasn't
@@ -1331,14 +1332,15 @@ class UsageStore: ObservableObject {
                     hasLocalReading: ((row[8] as? Int64) ?? 0) != 0
                 )
 
-                // Get latest percent from usage_history
-                var percent: Double? = nil
-                let usageStmt = try db.prepare(
-                    "SELECT primary_percent FROM usage_history WHERE account_id = ? AND julianday(timestamp) <= julianday(?) ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
+                // Load latest usage once for both `Account.latestPercent` and
+                // `latestUsage` so display surfaces never disagree. For OpenAI
+                // accounts, prefer the newest non-synthetic observation with a
+                // current (unexpired) window so a rolled-over peer/live reading
+                // cannot mask a still-valid local rollout (#320).
+                let latestRow = try Self.latestUsageRow(
+                    in: db, accountId: accountId, provider: acctProvider,
+                    cutoffISO: nowString, now: now, onlyReal: false
                 )
-                for usageRow in usageStmt.bind(accountId, nowString) {
-                    percent = usageRow[0] as? Double
-                }
 
                 let account = Account(
                     id: accountId,
@@ -1347,33 +1349,29 @@ class UsageStore: ObservableObject {
                     email: acctEmail,
                     plan: acctPlan,
                     lastUpdated: UsageRecord.parseISO(acctLastUpdated),
-                    latestPercent: percent,
+                    latestPercent: latestRow?.primaryPercent,
                     codexHome: acctCodexHome,
                     isAbsent: acctAbsent
                 )
                 loadedAccounts.append(account)
 
-                // Load latest usage for this account
-                let latestStmt = try db.prepare(
-                    "SELECT id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data FROM usage_history WHERE account_id = ? AND julianday(timestamp) <= julianday(?) ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
-                )
-                for usageRow in latestStmt.bind(accountId, nowString) {
+                if let latestRow = latestRow {
                     var record = UsageRecord(
-                        id: (usageRow[0] as? Int64) ?? 0,
+                        id: latestRow.id,
                         accountId: accountId,
-                        timestamp: UsageRecord.parseISO(usageRow[1] as? String) ?? Date(),
-                        primaryPercent: usageRow[2] as? Double,
-                        sessionPercent: usageRow[3] as? Double,
-                        weeklyAllPercent: usageRow[4] as? Double,
-                        weeklySONnetPercent: usageRow[5] as? Double,
-                        sessionReset: usageRow[6] as? String,
-                        weeklyReset: usageRow[7] as? String
+                        timestamp: UsageRecord.parseISO(latestRow.timestamp) ?? now,
+                        primaryPercent: latestRow.primaryPercent,
+                        sessionPercent: latestRow.sessionPercent,
+                        weeklyAllPercent: latestRow.weeklyAllPercent,
+                        weeklySONnetPercent: latestRow.weeklySonnetPercent,
+                        sessionReset: latestRow.sessionReset,
+                        weeklyReset: latestRow.weeklyReset
                     )
                     // Unused Codex limit resets ride the row's `raw_data`
                     // archive (#298); nil for every reading that carries none.
-                    let rawData = usageRow[8] as? String
+                    let rawData = latestRow.rawData
                     record.resetCredits = OpenAIUsageResponse.parseStoredReading(rawData).credits
-                    record.storedStatuses = RankingExporter.parseStoredStatuses(rawData)
+                    record.storedStatuses = latestRow.effectiveStoredStatuses
                     // The reading's own source tag (#320) — what names a
                     // peer-fed row's origin host in the row tooltip.
                     record.readingSource = OpenAIUsageResponse.storedReadingSource(rawData)
@@ -1686,6 +1684,136 @@ class UsageStore: ObservableObject {
                 "SELECT id FROM accounts WHERE provider = 'anthropic' AND (id = ? OR LOWER(email) = LOWER(?)) LIMIT 1")
         else { return nil }
         for row in stmt.bind(key, key) { return row[0] as? String }
+        return nil
+    }
+
+    /// One selected `usage_history` row shared by `loadFromDatabase` and
+    /// `RankingExporter.statusReading` so account display, headless summary,
+    /// `accounts list`, and `ranking.json` always read the same observation.
+    struct LatestUsageRow {
+        let id: Int64
+        let timestamp: String?
+        let primaryPercent: Double?
+        let sessionPercent: Double?
+        let weeklyAllPercent: Double?
+        let weeklySonnetPercent: Double?
+        let sessionReset: String?
+        let weeklyReset: String?
+        let rawData: String?
+        /// True when a window on this row was dropped because its reset had
+        /// already passed at the evaluation instant (only set when an OpenAI
+        /// row has one expired window and one still-current window).
+        let sessionExpired: Bool
+        let weeklyExpired: Bool
+
+        /// Parsed provider verdicts from `rawData`, clearing any window verdict
+        /// whose window already rolled over.
+        var effectiveStoredStatuses: RankingExporter.StoredStatuses {
+            let parsed = RankingExporter.parseStoredStatuses(rawData)
+            guard sessionExpired || weeklyExpired else { return parsed }
+            let session = sessionExpired ? nil : parsed.session
+            let weekly = weeklyExpired ? nil : parsed.weekly
+            let overall: String?
+            if parsed.overall == "rejected" && session != "rejected" && weekly != "rejected" {
+                overall = nil
+            } else {
+                overall = parsed.overall
+            }
+            return RankingExporter.StoredStatuses(overall: overall, session: session, weekly: weekly)
+        }
+    }
+
+    /// Select the latest usage row for one account. For OpenAI accounts, walk
+    /// real (`is_synthetic = 0`) rows newest-first and return the newest row
+    /// that still has at least one current (unexpired) window, dropping any
+    /// individual expired window on that row — matching `latestStoredCodexReading`
+    /// so an expired peer or live reading cannot hide a still-valid local
+    /// observation (#320). Falls back to the newest row when all rows have
+    /// rolled over. For non-OpenAI accounts, returns the single newest row.
+    nonisolated static func latestUsageRow(
+        in db: Connection,
+        accountId: String,
+        provider: AccountProvider,
+        cutoffISO: String? = nil,
+        now: Date = Date(),
+        onlyReal: Bool = false
+    ) throws -> LatestUsageRow? {
+        func decodeRaw(_ row: [Any?]) -> LatestUsageRow {
+            LatestUsageRow(
+                id: (row[0] as? Int64) ?? 0,
+                timestamp: row[1] as? String,
+                primaryPercent: row[2] as? Double,
+                sessionPercent: row[3] as? Double,
+                weeklyAllPercent: row[4] as? Double,
+                weeklySonnetPercent: row[5] as? Double,
+                sessionReset: row[6] as? String,
+                weeklyReset: row[7] as? String,
+                rawData: row[8] as? String,
+                sessionExpired: false,
+                weeklyExpired: false
+            )
+        }
+
+        func query(onlyReal: Bool, limit: Int) throws -> Statement {
+            var clauses = ["account_id = ?"]
+            if onlyReal { clauses.append("is_synthetic = 0") }
+            if cutoffISO != nil { clauses.append("julianday(timestamp) <= julianday(?)") }
+            let sql = """
+                SELECT id, timestamp, primary_percent, session_percent, weekly_all_percent,
+                       weekly_sonnet_percent, session_reset, weekly_reset, raw_data
+                FROM usage_history
+                WHERE \(clauses.joined(separator: " AND "))
+                ORDER BY julianday(timestamp) DESC, rowid DESC
+                LIMIT ?
+            """
+            let stmt = try db.prepare(sql)
+            if let cutoffISO = cutoffISO {
+                return stmt.bind(accountId, cutoffISO, limit)
+            }
+            return stmt.bind(accountId, limit)
+        }
+
+        if provider != .openai {
+            let stmt = try query(onlyReal: onlyReal, limit: 1)
+            return try stmt.stepRow().map(decodeRaw)
+        }
+
+        let stmt = try query(onlyReal: true, limit: 1000)
+        var newest: LatestUsageRow?
+        while let row = try stmt.stepRow() {
+            let raw = decodeRaw(row)
+            if newest == nil { newest = raw }
+            let sessionWindow = raw.sessionPercent.map {
+                RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(raw.sessionReset))
+            }
+            let weeklyWindow = raw.weeklyAllPercent.map {
+                RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(raw.weeklyReset))
+            }
+            let current = RateLimitSnapshot(session: sessionWindow, weekly: weeklyWindow).current(at: now)
+            if !current.isEmpty {
+                let activeSession = current.session?.usedPercent
+                let activeWeekly = current.weekly?.usedPercent
+                let activePrimary = [activeSession, activeWeekly].compactMap { $0 }.max()
+                return LatestUsageRow(
+                    id: raw.id,
+                    timestamp: raw.timestamp,
+                    primaryPercent: activePrimary,
+                    sessionPercent: activeSession,
+                    weeklyAllPercent: activeWeekly,
+                    weeklySonnetPercent: raw.weeklySonnetPercent,
+                    sessionReset: current.session == nil ? nil : raw.sessionReset,
+                    weeklyReset: current.weekly == nil ? nil : raw.weeklyReset,
+                    rawData: raw.rawData,
+                    sessionExpired: sessionWindow != nil && current.session == nil,
+                    weeklyExpired: weeklyWindow != nil && current.weekly == nil
+                )
+            }
+        }
+        if let newest = newest { return newest }
+        if !onlyReal {
+            let fallback = try query(onlyReal: false, limit: 1)
+            return try fallback.stepRow().map(decodeRaw)
+        }
         return nil
     }
 

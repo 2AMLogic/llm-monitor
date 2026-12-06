@@ -1005,8 +1005,7 @@ class OAuthPoller: ObservableObject {
             reportNoReading(rolledOver: rollout != nil)
             return
         }
-        let observedISO = chosen.source.hasPrefix(CodexPeerReadings.peerSourcePrefix)
-            ? UsageRecord.preciseISO(chosen.observedAt) : ISO8601DateFormatter().string(from: chosen.observedAt)
+        let observedISO = UsageRecord.preciseISO(chosen.observedAt)
         writeSnapshotToDB(accountId: accountId, snapshot: ProviderUsageSnapshot(
             provider: .openai, accountKey: accountId, httpStatus: 200,
             rateLimit: chosen.rateLimit, plan: chosen.plan,
@@ -3757,28 +3756,51 @@ class OAuthPoller: ObservableObject {
             // tie on a whole second, and the real row (inserted last) wins the
             // `rowid DESC` tiebreak every "newest row" read now carries.
             let nowDate = observedAt ?? Date()
-            // Preserve subsecond observations across mirrors. Whole-second rows
-            // keep their existing spelling for the duplicate check below.
-            let observationTimestamp = observedAt == nil ? nil : rawFields["observed_at"]
-            let now = observationTimestamp ?? ISO8601DateFormatter().string(from: nowDate)
+            // Preserve subsecond observations across every source participating
+            // in the comparison. Whole-second rows keep their canonical `...Z`
+            // spelling via `UsageRecord.preciseISO`.
+            let now = observedAt.map { rawFields["observed_at"] ?? UsageRecord.preciseISO($0) }
+                ?? ISO8601DateFormatter().string(from: nowDate)
+            var supersedesPeerAtSameInstant = false
             if observedAt != nil {
-                let seen = try db.scalar(
-                    "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND timestamp = ? AND is_synthetic = 0",
-                    accountId, now
-                ) as? Int64 ?? 0
-                if seen > 0 { return }
+                // Repeated polls of the same winner are idempotent, and a peer
+                // never displaces a local row at the same instant. A local
+                // winner, however, must still persist when only a mirrored
+                // `peer:*` row exists at `now` so display, ranking, and peer
+                // exports all observe the local winner.
+                let incomingIsPeer = rawFields["source"]?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true
+                let existingStmt = try db.prepare(
+                    "SELECT raw_data FROM usage_history WHERE account_id = ? AND timestamp = ? AND is_synthetic = 0"
+                )
+                var hasAny = false
+                var hasNonPeer = false
+                for row in existingStmt.bind(accountId, now) {
+                    hasAny = true
+                    let source = OpenAIUsageResponse.storedReadingSource(row[0] as? String)
+                    if source?.hasPrefix(CodexPeerReadings.peerSourcePrefix) != true {
+                        hasNonPeer = true
+                        break
+                    }
+                }
+                if hasNonPeer || (incomingIsPeer && hasAny) { return }
+                supersedesPeerAtSameInstant = hasAny
             }
 
             let primaryPercent = [sessionPercent, weeklyPercent].compactMap { $0 }.max()
 
             // Reset detection: a large drop in the weekly figure means the
             // window rolled over. Only meaningful when this provider actually
-            // reports a weekly window.
-            if let weeklyPercent = weeklyPercent {
+            // reports a weekly window and we are advancing in time (not
+            // superseding a mirrored peer at the same instant or backfilling an
+            // older fallback observation after a newer expired row).
+            if let weeklyPercent = weeklyPercent, !supersedesPeerAtSameInstant {
                 let prevStmt = try db.prepare(
                     "SELECT primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, timestamp FROM usage_history WHERE account_id = ? ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
                 )
                 for prev in prevStmt.bind(accountId) {
+                    if let prevDate = UsageRecord.parseISO(prev[4] as? String), prevDate > nowDate {
+                        break
+                    }
                     let prevWeekly = (prev[2] as? Double) ?? 0
                     if prevWeekly - weeklyPercent > 5 {
                         // Bracket the real row, which carries `observedAt`
