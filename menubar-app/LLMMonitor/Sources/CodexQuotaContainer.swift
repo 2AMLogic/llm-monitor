@@ -22,8 +22,13 @@ import Foundation
 /// `docker exec -i <id> codex -s read-only -a never app-server`, spoken to
 /// by the existing `CodexAppServerClient` handshake (`ContainerLaunch`), so
 /// the wire handling is the one implementation. `reconcile` manages containers
-/// from the initial `docker ps -a` listing. Each probe refreshes that listing
-/// before launch and uses the verified container's ID for timeout cleanup.
+/// from the initial `docker ps -a` listing and matches an existing container
+/// of ours by the reference it was created from, read with
+/// `docker container inspect`. The listing's `{{.Image}}` is a display field —
+/// `docker ps` renders a digest-pinned reference as a bare short digest unless
+/// `--no-trunc` is passed — so it is not what "right image" means. Each probe
+/// refreshes that listing before launch and uses the verified container's ID
+/// for timeout cleanup.
 ///
 /// **What this changes about ownership, deliberately.** Until now this app
 /// never ran `codex` against a profile home, because Loom's session container
@@ -288,10 +293,22 @@ struct CodexQuotaContainer: Sendable {
         let name: String
         /// `running`, `exited`, `created`, `paused`, `restarting`, `dead`.
         let state: String
+        /// The image as the listing displays it. That is a display field:
+        /// `docker ps` renders a digest-pinned reference as a short digest
+        /// (`6cbf5a8e1a8a`) unless `--no-trunc` is passed. It is never
+        /// compared with the configured image — `action` reads the reference
+        /// the container was created from (`created(from:)`).
         let image: String
         let home: String
         let owner: String
         var isRunning: Bool { state == "running" }
+
+        /// The same container, carrying the reference it was created from
+        /// in place of the listing's display field. That is the row
+        /// `action` compares.
+        func created(from reference: String) -> ContainerInfo {
+            ContainerInfo(id: id, name: name, state: state, image: reference, home: home, owner: owner)
+        }
     }
 
     static let listArguments = [
@@ -322,6 +339,29 @@ struct CodexQuotaContainer: Sendable {
             executable: docker, arguments: listArguments, timeout: timeout
         ), result.succeeded else { return nil }
         return parseContainerList(String(decoding: result.stdout, as: UTF8.self))
+    }
+
+    /// Asks a container, by its listed ID, for the reference it was created
+    /// from. `Config.Image` keeps that reference whole, where the listing's
+    /// display field may not.
+    static func inspectArguments(id: String) -> [String] {
+        ["container", "inspect", "--format", "{{.Config.Image}}", id]
+    }
+
+    /// Parse `inspectArguments` output. Pure, for the self-test.
+    static func parseCreatedImage(_ text: String) -> String? {
+        let reference = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return reference.isEmpty ? nil : reference
+    }
+
+    /// The reference an existing container was created from, or nil when the
+    /// runtime did not answer or the container is gone. Called only for a
+    /// container of this installation, since only those are compared.
+    static func createdImage(docker: String, id: String, timeout: TimeInterval = 15) async -> String? {
+        guard let result = await SubprocessIO.runCapturing(
+            executable: docker, arguments: inspectArguments(id: id), timeout: timeout
+        ), result.succeeded else { return nil }
+        return parseCreatedImage(String(decoding: result.stdout, as: UTF8.self))
     }
 
     static func imageExists(docker: String, image: String, timeout: TimeInterval = 15) async -> Bool {
@@ -436,7 +476,10 @@ struct CodexQuotaContainer: Sendable {
         case replace(String)
     }
 
-    /// Pure decision for one profile, for the self-test.
+    /// Pure decision for one profile, for the self-test. `ensureContainer`
+    /// hands an existing container of ours over as `created(from:)`, so
+    /// `image` is compared against the reference it was created from and a
+    /// digest-pinned container matches.
     func action(existing: ContainerInfo?, home: String, image: String) -> Action {
         guard let existing = existing else { return .create }
         guard owns(existing) else { return .occupied }
@@ -483,6 +526,16 @@ struct CodexQuotaContainer: Sendable {
     func ensureContainer(
         docker: String, name: String, home: String, image: String, existing: ContainerInfo?
     ) async -> String? {
+        var existing = existing
+        // A container of ours is matched by the reference it was created
+        // from, not by what the listing displays. Without an answer it is
+        // left alone for this cycle rather than replaced on a guess.
+        if let listed = existing, owns(listed) {
+            guard let created = await Self.createdImage(docker: docker, id: listed.id) else {
+                return "could not read the existing container's image"
+            }
+            existing = listed.created(from: created)
+        }
         switch action(existing: existing, home: home, image: image) {
         case .none: return nil
         case .occupied: return "quota container name already in use"

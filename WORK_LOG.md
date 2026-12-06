@@ -14,6 +14,8 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ### 2026-12-06
 
+- **PR #334**: feat: show Claude limit resets from a pasted cedar_ember reading
+- **Issue #394** (closed): Update CLAUDE.md reset-expiry guidance after PR #393 merges
 - **PR #393**: feat: read app-server reset credits with per-credit expiry into ResetAdvisor
 - **PR #356**: Read Codex quota through persistent per-profile containers
 - **Issue #392** (closed): Codex app-server readings drop reset credits: parse rateLimitResetCredits, including each credit's expiry

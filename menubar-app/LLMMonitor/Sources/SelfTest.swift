@@ -47,6 +47,7 @@ enum SelfTest {
         ("ProviderParsing", { testProviderParsing() }),
         ("OpenAIUsageResponseMapping", { testOpenAIUsageResponseMapping() }),
         ("OpenAIResetCredits", { testOpenAIResetCredits() }),
+        ("ClaudeResetCredits", { testClaudeResetCredits() }),
         ("CodexAppServerResetCredits", { testCodexAppServerResetCredits() }),
         ("OpenAIRawFieldRedaction", { testOpenAIRawFieldRedaction() }),
         ("OpenAIFlattenTruncationIsDeterministic", { testOpenAIFlattenTruncationIsDeterministic() }),
@@ -3085,6 +3086,34 @@ enum SelfTest {
                     .replace("abc123"), "a moved profile root replaces the container")
         expectEqual(installation.action(existing: nil, home: "/p/agent-3", image: "img:1"),
                     .create, "a profile with no container gets one")
+
+        // `docker ps` renders a digest-pinned image as a short digest unless
+        // `--no-trunc` is passed (measured on a worker: `6cbf5a8e1a8a`), so
+        // the listing's image is display only. `action` compares the
+        // reference the container was created from, which `docker container
+        // inspect` reports whatever the listing displays (#357).
+        let registry = "221082181346.dkr.ecr.us-east-1.amazonaws.com/2am/loom-worker-session"
+        let digest = registry + "@sha256:6cbf5a8e1a8a8a20c8cce0a6c502596eec7548bb49b13b04f30d0994e49923d8"
+        let otherDigest = registry + "@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        let pinned = CodexQuotaContainer.ContainerInfo(
+            id: "abc123", name: name, state: "running", image: "6cbf5a8e1a8a", home: "/p/agent-1", owner: owner)
+        expectEqual(CodexQuotaContainer.inspectArguments(id: "abc123"),
+                    ["container", "inspect", "--format", "{{.Config.Image}}", "abc123"],
+                    "the create-time reference is read from the container itself, by its listed ID")
+        expectEqual(CodexQuotaContainer.parseCreatedImage(digest + "\n"), digest,
+                    "the reference is taken verbatim, without the trailing newline")
+        expectEqual(CodexQuotaContainer.parseCreatedImage(" \n"), nil, "an empty reference is no answer")
+        let inspected = pinned.created(from: digest)
+        expectEqual(inspected.image, digest, "inspection supplies the image the listing shortened")
+        expectEqual(inspected.id, "abc123", "…and changes nothing else about the row")
+        expectEqual(installation.action(existing: inspected, home: "/p/agent-1", image: digest),
+                    .none, "a digest-pinned container is kept once its create-time reference is known")
+        expectEqual(installation.action(existing: inspected, home: "/p/agent-1", image: otherDigest),
+                    .replace("abc123"), "a different configured digest replaces it")
+        expectEqual(installation.action(
+            existing: pinned.created(from: digest), home: "/elsewhere/agent-1", image: digest),
+            .replace("abc123"), "a different profile home replaces it, digest or not")
+
         var checkedHomes: [String] = []
         let plan = installation.plan(homes: homes, containers: listed) { home in
             checkedHomes.append(home)
@@ -3163,6 +3192,10 @@ enum SelfTest {
                 let listing = dir.appendingPathComponent("listing")
                 let afterCreate = dir.appendingPathComponent("after-create")
                 let afterExec = dir.appendingPathComponent("after-exec")
+                // What `docker container inspect` reports as each container's
+                // create-time reference, and a marker that makes it fail.
+                let createdImage = dir.appendingPathComponent("created-image")
+                let inspectFailure = dir.appendingPathComponent("inspect-fails")
                 let stoppedHome = profileRoot.appendingPathComponent("reserved-stopped").path
                 let reserved = [
                     "aaa111\tloom-codex-session-reserved-running\trunning\tloom:1\t",
@@ -3180,6 +3213,7 @@ enum SelfTest {
                 }
                 try writeListing(initial, to: listing)
                 try writeListing(provisioned, to: afterCreate)
+                try Data("img:1\n".utf8).write(to: createdImage)
                 let oneLine: (String) -> String = { $0.replacingOccurrences(of: "\n", with: "") }
                 let rateReply = dir.appendingPathComponent("rate-reply")
                 @MainActor func writeRateReply(reset: Date) throws {
@@ -3195,6 +3229,10 @@ enum SelfTest {
                   ps)
                     [ "$2" = "-a" ] || exit 1
                     cat '\(listing.path)' ;;
+                  container)
+                    [ "$2" = "inspect" ] || exit 1
+                    [ -f '\(inspectFailure.path)' ] && exit 1
+                    cat '\(createdImage.path)' ;;
                   rm|start) exit 0 ;;
                   run) cp '\(afterCreate.path)' '\(listing.path)' && echo abc123 ;;
                   exec)
@@ -3288,12 +3326,124 @@ enum SelfTest {
                 expect(try onlyListedContainers(), "a foreign replacement with the same mount is never probed")
 
                 let outdated = "ddd333\tllm-monitor-codex-quota-agent-1\trunning\timg:old\t\(home)\t\(owner)"
+                // Whether a container is outdated is decided by the reference it
+                // was created from, not by what the listing displays.
+                try Data("img:old\n".utf8).write(to: createdImage)
                 try writeListing(reserved + [outdated, foreignOrphan], to: listing)
                 try Data().write(to: URL(fileURLWithPath: log))
                 expectEqual(refresh(environment: environment), 1, "a labeled, outdated quota container is replaced")
                 let removals = try String(contentsOfFile: log, encoding: .utf8)
                     .split(whereSeparator: \.isNewline).filter { $0.hasPrefix("rm ") }
                 expectEqual(removals, ["rm -f ddd333"], "only the verified ID is removed during replacement")
+                expect(try String(contentsOfFile: log, encoding: .utf8)
+                        .contains("container inspect --format {{.Config.Image}} ddd333"),
+                        "the existing container's own reference is what was compared")
+
+                // #357: the reference a container was created from is read
+                // from the container itself, so a listing that shows only a
+                // short digest (how `docker ps` renders one without
+                // `--no-trunc`) is still matched; comparing the listing alone
+                // would replace it on every cycle.
+                let registry = "221082181346.dkr.ecr.us-east-1.amazonaws.com/2am/loom-worker-session"
+                let digest = registry + "@sha256:6cbf5a8e1a8a8a20c8cce0a6c502596eec7548bb49b13b04f30d0994e49923d8"
+                let otherDigest = registry + "@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                let quotaName = "llm-monitor-codex-quota-agent-1"
+                let runningHome = profileRoot.appendingPathComponent("reserved-running").path
+                let inspectCommand = "container inspect --format {{.Config.Image}} abc123"
+                func quotaRow(_ state: String, image: String, home mountedHome: String) -> String {
+                    "abc123\t\(quotaName)\t\(state)\t\(image)\t\(mountedHome)\t\(owner)"
+                }
+                func logLines() throws -> [String] {
+                    try String(contentsOfFile: log, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+                }
+                func truncateLog() throws { try Data().write(to: URL(fileURLWithPath: log)) }
+                // One `reconcile` pass over a listing, planned as the poller
+                // plans it: every registered profile names its container.
+                @MainActor func reconcilePass(
+                    _ rows: [String], image: String
+                ) -> (ready: [String], failures: [String: String])? {
+                    blockOnQuotaProbe {
+                        let containers = CodexQuotaContainer.parseContainerList(rows.joined(separator: "\n")) ?? [:]
+                        let plan = installation.plan(
+                            homes: [home, runningHome, stoppedHome], containers: containers)
+                        return await installation.reconcile(
+                            docker: stub, image: image, plan: plan, containers: containers)
+                    }
+                }
+
+                // Pass one: nothing exists yet, so the configured reference is used as given.
+                try Data((digest + "\n").utf8).write(to: createdImage)
+                try truncateLog()
+                let firstPass = reconcilePass(reserved, image: digest)
+                expectEqual(firstPass?.ready, [home], "the first pass creates the digest-pinned container")
+                expectEqual(firstPass?.failures, [:], "…without recording a failure")
+                // Pass two: the listing shows only the short digest.
+                let pinnedRow = quotaRow("running", image: "6cbf5a8e1a8a", home: home)
+                let secondPass = reconcilePass(reserved + [pinnedRow], image: digest)
+                expectEqual(secondPass?.ready, [home], "the second pass accepts the running container as ready")
+                expectEqual(secondPass?.failures, [:], "…without recording a failure")
+                let twoPasses = try logLines()
+                expectEqual(twoPasses.filter { $0.hasPrefix("run -d") }.count, 1,
+                            "one container is created across both passes")
+                expectEqual(twoPasses.filter { $0.hasPrefix("rm ") }.count, 0, "and none is removed")
+                expectEqual(twoPasses.filter { $0 == inspectCommand }.count, 1,
+                            "only the existing container is inspected; an absent one is created directly")
+
+                // A stopped container with the matching reference and home starts in place.
+                try truncateLog()
+                let stoppedPass = reconcilePass(
+                    reserved + [quotaRow("exited", image: "6cbf5a8e1a8a", home: home)], image: digest)
+                expectEqual(stoppedPass?.ready, [home],
+                            "a stopped container with the matching reference and home is started")
+                expectEqual(try logLines(), [inspectCommand, "start abc123"],
+                            "it is started in place, neither removed nor recreated")
+
+                // A different configured digest, or a different profile home, replaces it.
+                let replacedCases: [(rows: [String], image: String, label: String)] = [
+                    (reserved + [pinnedRow], otherDigest, "a different configured digest"),
+                    (reserved + [quotaRow("running", image: "6cbf5a8e1a8a", home: "/elsewhere/agent-1")],
+                     digest, "a different profile home"),
+                ]
+                for replacedCase in replacedCases {
+                    try truncateLog()
+                    let replacedPass = reconcilePass(replacedCase.rows, image: replacedCase.image)
+                    expectEqual(replacedPass?.ready, [home], "\(replacedCase.label) still brings the profile up")
+                    let replaced = try logLines()
+                    expectEqual(Array(replaced.prefix(2)), [inspectCommand, "rm -f abc123"],
+                                "\(replacedCase.label): the existing container is inspected, then removed by its listed ID")
+                    expect(replaced.count == 3
+                           && replaced[2].hasPrefix("run -d --init --restart unless-stopped --name \(quotaName)")
+                           && replaced[2].hasSuffix(" \(replacedCase.image) sleep infinity"),
+                           "\(replacedCase.label): it is recreated from the configured reference, nothing else")
+                }
+
+                // Matching tags go on reusing their container, built-in or override.
+                for tag in ["img:1", CodexQuotaContainer.builtInImage] {
+                    try Data((tag + "\n").utf8).write(to: createdImage)
+                    try truncateLog()
+                    let taggedPass = reconcilePass(
+                        reserved + [quotaRow("running", image: tag, home: home)], image: tag)
+                    expectEqual(taggedPass?.ready, [home], "a matching \(tag) container stays ready")
+                    expectEqual(taggedPass?.failures, [:], "…without recording a failure")
+                    expectEqual(try logLines(), [inspectCommand],
+                                "a matching \(tag) costs one inspection and no lifecycle command")
+                }
+
+                // An inspection that fails leaves the container in place and
+                // records a failure for the profile instead of guessing.
+                try Data((digest + "\n").utf8).write(to: createdImage)
+                try Data().write(to: inspectFailure)
+                try truncateLog()
+                let unreadablePass = reconcilePass(reserved + [pinnedRow], image: digest)
+                expectEqual(unreadablePass?.ready, [], "a container whose reference cannot be read is not probed")
+                expectEqual(unreadablePass?.failures.keys.sorted(), [home], "the profile records a failure")
+                expectEqual(try logLines(), [inspectCommand],
+                            "it is left in place: nothing is started, created or removed")
+                if let reason = unreadablePass?.failures[home] {
+                    expect(!reason.contains(home), "the failure never carries the home path")
+                }
+                try FileManager.default.removeItem(at: inspectFailure)
+                try Data("img:1\n".utf8).write(to: createdImage)
 
                 let marker = URL(fileURLWithPath: home).appendingPathComponent(".session-managed.json")
                 try Data("{}".utf8).write(to: marker)
@@ -3981,6 +4131,250 @@ enum SelfTest {
     /// the reply carries it, and a reply without the object — or with `null` —
     /// decodes exactly as before. Also pins the one stored-reading parse rule
     /// every display surface shares, and the `codex list` line it feeds.
+    /// #285: the Claude `cedar_ember` parser, storage, advisor mapping and
+    /// import path. The fixture is RECONSTRUCTED from the field list in the
+    /// 2026-11-17 operator test (two grants, both `resets_left = 0`), not a raw
+    /// capture; the identity-looking values are deliberately fake. The
+    /// `resets_left > 0` variant is hand-edited (synthetic).
+    private static func testClaudeResetCredits() {
+        let zeroBody = """
+        {"organization_id": "org-SECRET-123", "email": "leak@example.com",
+         "cedar_ember": {"eligible": true, "at_limit": false, "weekly_resets_at": "2026-11-24T00:00:00Z",
+          "grants": [
+           {"id": "weekly-2611", "label": "Weekly reset", "type": "weekly", "resets_total": 1, "resets_left": 0,
+            "starts_at": "2026-11-01T00:00:00Z", "ends_at": "2026-12-01T00:00:00Z",
+            "clears": ["seven_day"], "usable_now": false, "account_uuid": "acct-SECRET-456"},
+           {"id": "full-reset-2611", "label": "Full reset", "type": "full", "resets_total": 1, "resets_left": 0,
+            "ends_at": "2026-12-10T00:00:00Z", "clears": ["five_hour", "seven_day"], "usable_now": false}
+          ]}}
+        """
+        // Synthetic variant: one grant now holds a usable reset.
+        let heldBody = """
+        {"cedar_ember": {"grants": [
+          {"id": "weekly-2611", "type": "weekly", "resets_total": 1, "resets_left": 1,
+           "ends_at": "2026-12-01T00:00:00Z", "usable_now": true},
+          {"id": "full-reset-2611", "type": "full", "resets_total": 1, "resets_left": 0,
+           "ends_at": "2026-12-10T00:00:00Z", "usable_now": false}]}}
+        """
+        let now = ISO8601DateFormatter().date(from: "2026-11-19T00:00:00Z")!
+        do {
+            guard case .grants(let zero) = try ClaudeResetCredits.parse(Data(zeroBody.utf8)) else {
+                expect(false, "zero-grant fixture parses to grants"); return
+            }
+            expectEqual(zero.count, 2, "two grants parse")
+            expectEqual(zero.first?.type, "weekly", "type parses")
+            expectEqual(zero.first?.clears ?? [], ["seven_day"], "clears parses")
+            let zeroResets = ClaudeResetCredits.resets(from: .init(grants: zero, observedAt: now))
+            expectEqual(zeroResets.count, 0, "both grants spent: count 0")
+            expectEqual(zeroResets.usableNow, false, "both grants spent: not usable")
+            expect(zeroResets.endsAt == nil, "no expiry when nothing is held")
+
+            guard case .grants(let held) = try ClaudeResetCredits.parse(Data(heldBody.utf8)) else {
+                expect(false, "held fixture parses"); return
+            }
+            let heldResets = ClaudeResetCredits.resets(from: .init(grants: held, observedAt: now))
+            expectEqual(heldResets.count, 1, "synthetic held reset counts")
+            expectEqual(heldResets.usableNow, true, "resets_left > 0 && usable_now")
+            expectEqual(heldResets.endsAt, ISO8601DateFormatter().date(from: "2026-12-01T00:00:00Z"),
+                        "endsAt is the held grant's expiry")
+
+            // resets_left > 0 but usable_now false: held, not usable.
+            let unusable = ClaudeResetCredits.resets(from: .init(
+                grants: [.init(resetsLeft: 2, usableNow: false)], observedAt: now))
+            expectEqual(unusable.count, 2, "held count")
+            expectEqual(unusable.usableNow, false, "held but not usable now")
+
+            // A grant with no ends_at: held, no expiry, never a guessed one.
+            let noEnds = ClaudeResetCredits.resets(from: .init(
+                grants: [.init(resetsLeft: 1, usableNow: true)], observedAt: now))
+            expect(noEnds.endsAt == nil, "missing ends_at stays unknown")
+
+            // A grant reporting nothing is unknown, not zero.
+            let blank = ClaudeResetCredits.resets(from: .init(grants: [.init()], observedAt: now))
+            expect(!blank.isKnown, "a grant with no fields reads as unknown")
+            expect(!ClaudeResetCredits.resets(from: nil).isKnown, "no reading is unknown")
+
+            // An expired ends_at advises nothing (existing advisor rule).
+            let pastEnd = ResetAdvisor.Resets(usableNow: true, count: 1,
+                                              endsAt: now.addingTimeInterval(-60))
+            expectEqual(ResetAdvisor.advise(usage: .init(weeklyUsedPercent: 99, weeklyResetsAt: nil,
+                                                         sessionUsedPercent: nil),
+                                            resets: pastEnd, pool: .init(usableFraction: 0.1), now: now).state,
+                        .none, "a reset past its expiry advises nothing")
+
+            // Shared seam ResetAdvisor.resets(for:now:) delegates to Claude when
+            // present and threads `now` to the Codex app-server rule otherwise.
+            var claudeRecord = UsageRecord(
+                id: 1, accountId: "org-a", timestamp: now, primaryPercent: nil,
+                sessionPercent: nil, weeklyAllPercent: 99, weeklySONnetPercent: nil,
+                sessionReset: nil, weeklyReset: nil)
+            claudeRecord.claudeResets = .init(grants: held, observedAt: now)
+            expectEqual(ResetAdvisor.resets(for: claudeRecord, now: now), heldResets,
+                        "resets(for:now:) delegates to Claude reading when present")
+            var codexRecord = UsageRecord(
+                id: 2, accountId: "codex-a", timestamp: now, primaryPercent: nil,
+                sessionPercent: nil, weeklyAllPercent: 99, weeklySONnetPercent: nil,
+                sessionReset: nil, weeklyReset: nil)
+            let creditExpiry = now.addingTimeInterval(3600)
+            codexRecord.resetCredits = OpenAIUsageResponse.ResetCredits(
+                availableCount: 1, applicableAvailableCount: nil,
+                availableExpiresAt: [creditExpiry])
+            let beforeExpiry = ResetAdvisor.resets(for: codexRecord, now: now)
+            expectEqual(beforeExpiry.usableNow, true,
+                        "resets(for:now:) threads now to Codex app-server rule (before expiry)")
+            expectEqual(beforeExpiry.endsAt, creditExpiry,
+                        "resets(for:now:) carries Codex app-server expiry")
+            let afterExpiry = ResetAdvisor.resets(for: codexRecord, now: creditExpiry.addingTimeInterval(60))
+            expectEqual(afterExpiry.usableNow, false,
+                        "resets(for:now:) filters expired Codex app-server credit against now")
+
+            // cedar_ember null / absent: no reset data, never zero.
+            expectEqual(try ClaudeResetCredits.parse(Data("{\"cedar_ember\": null}".utf8)), .noResetData,
+                        "null cedar_ember is no reset data")
+            expectEqual(try ClaudeResetCredits.parse(Data("{\"five_hour\": {}}".utf8)), .noResetData,
+                        "absent cedar_ember is no reset data")
+            expectEqual(try ClaudeResetCredits.parse(Data(
+                "{\"grants\": [{\"resets_left\": 1}]}".utf8)),
+                        .grants([.init(resetsLeft: 1)]), "a bare cedar_ember object parses")
+            var threw = false
+            do { _ = try ClaudeResetCredits.parse(Data("not json".utf8)) } catch { threw = true }
+            expect(threw, "non-JSON input throws")
+
+            // Staleness is labelled, never silent.
+            let stale = ClaudeResetCredits.Reading(grants: held, observedAt: now.addingTimeInterval(-86400))
+            expect(ClaudeResetCredits.isStale(stale, now: now), "a day-old paste is stale")
+            expect(ClaudeResetCredits.summaryLine(stale, now: now).contains("stale"), "summary labels stale")
+            expectEqual(ClaudeResetCredits.summaryLine(nil, now: now), "resets: unknown", "nil reading is unknown")
+
+            // Store round trip + identity never reaches the DB + mixed-grant export + CLI migration.
+            try withSelfTestTempDir("claude-resets") { dir in
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let db = try openDatabase(dbPath)
+                let stamp = ISO8601DateFormatter().string(from: Date())
+                try db.run("""
+                    INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider)
+                    VALUES ('org-a', 'a@example.com', 'a@example.com', 'max', ?, 0, 'anthropic')
+                """, stamp)
+                try db.run("""
+                    INSERT INTO oauth_credentials
+                        (account_id, label, source, provider, access_token, is_active, created_at, updated_at)
+                    VALUES ('org-a', 'a@example.com', 'token', 'anthropic', 'tok-test', 1, ?, ?)
+                """, stamp, stamp)
+                expect(store.claudeAccountId(matching: "A@example.com") == "org-a", "email resolves case-insensitively")
+                expect(store.claudeAccountId(matching: "nobody@example.com") == nil, "unknown account resolves to nil")
+                expect(!store.saveClaudeResets(accountId: "ghost", grants: held, observedAt: now),
+                       "an unknown account is refused")
+                expect((try db.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64) == 0,
+                       "a refused import writes nothing")
+
+                // Store `zero` first (whose fixture carries top-level and per-grant identity fields).
+                expect(store.saveClaudeResets(accountId: "org-a", grants: zero, observedAt: now), "import stores zero")
+                expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-a")?.grants, zero,
+                            "stored zero grants round-trip")
+                let json = (try db.scalar("SELECT grants_json FROM claude_reset_readings") as? String) ?? ""
+                for secret in ["SECRET", "acct-SECRET-456", "leak@example.com", "org-SECRET-123"] {
+                    expect(!json.contains(secret), "no identity field reaches the DB (\(secret))")
+                }
+
+                // Replacing with `held` updates the single row in place.
+                expect(store.saveClaudeResets(accountId: "org-a", grants: held, observedAt: now), "import replaces")
+                expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-a")?.grants, held,
+                            "replaced grants round-trip")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64, 1,
+                            "one row per account")
+
+                // Mixed grant set: applicable_available_count sums only usable grants, not total held.
+                let mixedGrants: [ClaudeResetCredits.Grant] = [
+                    .init(type: "weekly", resetsLeft: 1, usableNow: false),
+                    .init(type: "full", resetsLeft: 1, usableNow: true),
+                ]
+                expect(store.saveClaudeResets(accountId: "org-a", grants: mixedGrants, observedAt: Date()),
+                       "mixed grants store")
+                let rankingPath = dir.appendingPathComponent("ranking.json").path
+                RankingExporter.exportNow(dbPath: dbPath, outputPath: rankingPath)
+                let rankingRoot = try JSONSerialization.jsonObject(
+                    with: Data(contentsOf: URL(fileURLWithPath: rankingPath))) as? [String: Any]
+                let exportedAcct = (rankingRoot?["accounts"] as? [[String: Any]])?.first
+                let exportedCredits = exportedAcct?["reset_credits"] as? [String: Any]
+                expectEqual(exportedCredits?["available_count"] as? Int, 2,
+                            "ranking.json available_count sums all held grants")
+                expectEqual(exportedCredits?["applicable_available_count"] as? Int, 1,
+                            "ranking.json applicable_available_count sums only usable grants")
+
+                // End-to-end CLI import against a missing DB and a pre-#285 DB (no claude_reset_readings).
+                if let cli = resolveCLIBinary() {
+                    let missingDB = dir.appendingPathComponent("missing/usage.db").path
+                    let missingRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "a@example.com", "--db", missingDB, "-"],
+                        input: Data(zeroBody.utf8),
+                        timeout: 60
+                    )
+                    expect(missingRun.status != 0, "resets import refuses a missing database")
+                    expect(String(decoding: missingRun.stderr, as: UTF8.self).contains("No database at"),
+                           "missing database error names the cause")
+                    expect(!FileManager.default.fileExists(atPath: missingDB),
+                           "refusing a missing database does not create one")
+
+                    let legacyDir = dir.appendingPathComponent("legacy")
+                    try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+                    let legacyDBPath = legacyDir.appendingPathComponent("usage.db").path
+                    let legacyDB = try openDatabase(legacyDBPath)
+                    try legacyDB.execute("""
+                        CREATE TABLE accounts (
+                            id TEXT PRIMARY KEY,
+                            account_name TEXT,
+                            email TEXT,
+                            plan TEXT,
+                            last_updated TEXT,
+                            sort_order INTEGER DEFAULT 0
+                        );
+                    """)
+                    try legacyDB.run("""
+                        INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order)
+                        VALUES ('org-legacy', 'a@example.com', 'a@example.com', 'max', ?, 0)
+                    """, stamp)
+                    expect(tableColumns(legacyDB, "claude_reset_readings").isEmpty,
+                           "pre-#285 fixture starts without claude_reset_readings")
+
+                    let unmatchedRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "ghost@example.com", "--db", legacyDBPath, "-"],
+                        input: Data(zeroBody.utf8),
+                        timeout: 60
+                    )
+                    expect(unmatchedRun.status != 0, "unmatched account exits non-zero")
+                    expect(String(decoding: unmatchedRun.stderr, as: UTF8.self).contains("No Claude account matches"),
+                           "unmatched account error names the cause")
+                    expectEqual(try legacyDB.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64, 0,
+                                "unmatched import writes no reading")
+
+                    let okRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "A@example.com", "--db", legacyDBPath, "-"],
+                        input: Data(zeroBody.utf8),
+                        timeout: 60
+                    )
+                    expectEqual(okRun.status, 0,
+                                "resets import succeeds on pre-#285 DB (stderr: \(String(decoding: okRun.stderr, as: UTF8.self)))")
+                    expectEqual(UsageStore.loadClaudeResets(db: legacyDB, accountId: "org-legacy")?.grants, zero,
+                                "CLI import self-heals schema and stores grants")
+                    let legacyJSON = (try legacyDB.scalar("SELECT grants_json FROM claude_reset_readings") as? String) ?? ""
+                    for secret in ["SECRET", "acct-SECRET-456", "leak@example.com", "org-SECRET-123"] {
+                        expect(!legacyJSON.contains(secret), "CLI import stores no identity field (\(secret))")
+                    }
+                    let legacyRanking = legacyDir.appendingPathComponent("ranking.json")
+                    expect(FileManager.default.fileExists(atPath: legacyRanking.path),
+                           "CLI import refreshes ranking.json beside --db")
+                }
+            }
+        } catch {
+            expect(false, "ClaudeResetCredits threw: \(error)")
+        }
+    }
+
     private static func testOpenAIResetCredits() {
         do {
             // With the object: both counts decode, and flatten archives them
