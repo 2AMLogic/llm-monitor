@@ -1255,8 +1255,9 @@ class OAuthPoller: ObservableObject {
     /// newer-wins rule and the staleness backstop retire it.
     /// UTF-8 keys preserve distinct filesystem paths through quota attribution.
     private var codexQuotaContainerReadings: [Data: CodexQuotaContainer.Reading] = [:]
-    private enum CodexQuotaImageState { case unknown, building, ready, failed }
-    private var codexQuotaImageState = CodexQuotaImageState.unknown
+    /// The built-in image: found, being built, or waiting out a failed
+    /// build's backoff (#358). Readable for the self-test.
+    private(set) var codexQuotaImageBuild = CodexQuotaContainer.ImageBuildState()
     /// Last thing said about the feature as a whole and about each profile,
     /// so a steady state is logged once rather than every ten minutes.
     private var lastCodexQuotaContainerNotice: String?
@@ -1295,16 +1296,17 @@ class OAuthPoller: ObservableObject {
     ///
     /// Called after `refreshLoomCodexLiveReadings` and throttled the same way.
     /// Every failure leaves the cache alone and the other two sources in
-    /// charge. The built-in image is built in the background the first time
-    /// it is found missing, so a slow first build never holds up a poll.
+    /// charge. The built-in image is built in the background whenever it is
+    /// found missing, so a slow build never holds up a poll; a failed build
+    /// is retried on the backoff in `CodexQuotaContainer.ImageBuildState`.
     @discardableResult
     func refreshCodexQuotaContainerReadings(
         for credentials: [OAuthCredential], force: Bool = false,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        now: Date = Date()
     ) async -> Int {
         let homes = credentials.filter { $0.isCodexSnapshotOnly }.compactMap { $0.codexHome }
         guard !homes.isEmpty, CodexQuotaContainer.isEnabled(environment: environment) else { return 0 }
-        let now = Date()
         if !force, let last = lastCodexQuotaContainerRun,
            now.timeIntervalSince(last) < codexQuotaContainerInterval {
             return 0
@@ -1326,27 +1328,15 @@ class OAuthPoller: ObservableObject {
         }
         let plan = installation.plan(homes: homes, containers: containers)
         let image = CodexQuotaContainer.image(environment: environment)
-        if !plan.eligibleHomes.isEmpty, image.isBuiltIn, codexQuotaImageState != .ready {
-            if await CodexQuotaContainer.imageExists(docker: docker, image: image.name) {
-                codexQuotaImageState = .ready
-            } else {
-                if codexQuotaImageState == .unknown {
-                    codexQuotaImageState = .building
-                    noteCodexQuotaContainer("Codex quota container image \(image.name) not found — building it")
-                    Task { [weak self] in
-                        let failure = await CodexQuotaContainer.buildImage(docker: docker)
-                        guard let self = self else { return }
-                        self.codexQuotaImageState = failure == nil ? .ready : .failed
-                        if let failure = failure {
-                            self.noteCodexQuotaContainer(
-                                "Codex quota container image build failed: \(failure)", warning: true)
-                        } else {
-                            self.noteCodexQuotaContainer("Codex quota container image \(image.name) built")
-                            // Do not make the first reading wait a whole cadence.
-                            self.lastCodexQuotaContainerRun = nil
-                        }
-                    }
-                }
+        if !plan.eligibleHomes.isEmpty, image.isBuiltIn, !codexQuotaImageBuild.isReady {
+            let exists = await CodexQuotaContainer.imageExists(docker: docker, image: image.name)
+            switch codexQuotaImageBuild.inspect(imageExists: exists, at: now) {
+            case .useImage:
+                break
+            case .build(let attempt):
+                startCodexQuotaImageBuild(docker: docker, image: image.name, attempt: attempt)
+                return 0
+            case .wait:
                 return 0
             }
         }
@@ -1383,6 +1373,29 @@ class OAuthPoller: ObservableObject {
         noteCodexQuotaContainer("Codex quota containers: \(measured)/\(ready.count) profile(s) measured "
                                 + "(profiles without a Loom session container)")
         return measured
+    }
+
+    /// Build the built-in image in the background, so a slow build never
+    /// holds up a poll, and settle the retry schedule by how it ends.
+    private func startCodexQuotaImageBuild(docker: String, image: String, attempt: Int) {
+        let tries = attempt == 1 ? "" : " (attempt \(attempt))"
+        noteCodexQuotaContainer("Codex quota container image \(image) not found — building it\(tries)")
+        Task { [weak self] in
+            let failure = await CodexQuotaContainer.buildImage(docker: docker)
+            guard let self = self else { return }
+            self.codexQuotaImageBuild.recordBuild(failed: failure != nil, at: Date())
+            if let failure = failure {
+                let retry = formatInterval(
+                    CodexQuotaContainer.ImageBuildState.retryDelay(afterFailures: attempt))
+                self.noteCodexQuotaContainer(
+                    "Codex quota container image build\(tries) failed: \(failure); next retry in \(retry)",
+                    warning: true)
+            } else {
+                self.noteCodexQuotaContainer("Codex quota container image \(image) built")
+                // Do not make the first reading wait a whole cadence.
+                self.lastCodexQuotaContainerRun = nil
+            }
+        }
     }
 
     /// Whether `home` lives under Loom's Codex profile root, i.e. is owned by

@@ -73,6 +73,9 @@ enum SelfTest {
         ("CodexQuotaContainerRules", { testCodexQuotaContainerRules() }),
         ("CodexQuotaContainerFirstLogin", { testCodexQuotaContainerFirstLogin() }),
         ("CodexQuotaContainerProbeAgainstStub", { testCodexQuotaContainerProbeAgainstStub() }),
+        ("CodexQuotaContainerImageBuildSchedule", { testCodexQuotaContainerImageBuildSchedule() }),
+        ("CodexQuotaContainerImageBuildRetryAgainstStub", { testCodexQuotaContainerImageBuildRetryAgainstStub() }),
+        ("CodexQuotaContainerReleaseDigest", { testCodexQuotaContainerReleaseDigest() }),
         ("CodexListSnapshotSummary", { testCodexListSnapshotSummary() }),
         ("ClaudeTokenFileScanning", { testClaudeTokenFileScanning() }),
         ("ClaudeTokenTargetAndAccountsEnv", { testClaudeTokenTargetAndAccountsEnv() }),
@@ -182,6 +185,7 @@ enum SelfTest {
         ("AccountSyncPullImportsPeerBundle", { testAccountSyncPullImportsPeerBundle() }),
         ("AccountSyncPullRejectsUndecodableBodyWithoutEchoingIt", { testAccountSyncPullRejectsUndecodableBodyWithoutEchoingIt() }),
         ("PipeDrainDeliversEOFAfterChildWriteThenExit", { testPipeDrainDeliversEOFAfterChildWriteThenExit() }),
+        ("RunCapturingReturnsOutputHeldOpenByDescendant", { testRunCapturingReturnsOutputHeldOpenByDescendant() }),
         ("MergeDuplicateAccountsSharingEmail", { testMergeDuplicateAccountsSharingEmail() }),
         ("AccountDeletionRemovesCredentials", { testAccountDeletionRemovesCredentials() }),
         ("PurgeOrphanedCredentialsMigration", { testPurgeOrphanedCredentialsMigration() }),
@@ -487,6 +491,28 @@ enum SelfTest {
         try Data(body.utf8).write(to: URL(fileURLWithPath: path))
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
         return path
+    }
+
+    /// Runs `script` under `/bin/sh` with exactly `environment`, and returns
+    /// its exit status with stdout and stderr merged.
+    private static func runShell(
+        _ script: String, environment: [String: String]
+    ) -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", script]
+        process.environment = environment
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        do {
+            try process.run()
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
     // MARK: - Account name ordering
@@ -3521,6 +3547,301 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("quota-container stub test threw: \(error)")
+            }
+        }
+    }
+
+    /// The retry schedule of a failed built-in-image build, driven with fixed
+    /// times (#358): 30 minutes after the first failure, doubling per
+    /// consecutive failure to a six-hour cap, one build at a time, and a
+    /// clean slate once the image is built or found.
+    private static func testCodexQuotaContainerImageBuildSchedule() {
+        typealias Schedule = CodexQuotaContainer.ImageBuildState
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let minute: TimeInterval = 60
+        let hour: TimeInterval = 3600
+        expectEqual((1...6).map { Schedule.retryDelay(afterFailures: $0) },
+                    [30 * minute, hour, 2 * hour, 4 * hour, 6 * hour, 6 * hour],
+                    "a failed build is retried after 30 min, doubling per consecutive failure to a six-hour cap")
+        expectEqual(Schedule.retryDelay(afterFailures: 500), 6 * hour, "the cap holds however many failures pile up")
+
+        var state = Schedule()
+        expectEqual(state.inspect(imageExists: false, at: start), .build(attempt: 1),
+                    "a missing image is built on the first look")
+        expectEqual(state.inspect(imageExists: false, at: start.addingTimeInterval(hour)), .wait,
+                    "a second build never starts beside one in flight")
+        state.recordBuild(failed: true, at: start)
+        expectEqual(state.failures, 1, "the first failure is counted")
+        expectEqual(state.retryAt, start.addingTimeInterval(30 * minute), "…and schedules the first retry 30 minutes out")
+        expectEqual(state.inspect(imageExists: false, at: start.addingTimeInterval(30 * minute - 1)), .wait,
+                    "the instant before a backoff expires still waits")
+        expectEqual(state.inspect(imageExists: false, at: start.addingTimeInterval(30 * minute)), .build(attempt: 2),
+                    "the first poll at the deadline retries")
+
+        var now = start.addingTimeInterval(30 * minute)
+        for (index, wait) in [hour, 2 * hour, 4 * hour, 6 * hour, 6 * hour].enumerated() {
+            let attempt = index + 2
+            state.recordBuild(failed: true, at: now)
+            expectEqual(state.failures, attempt, "failure \(attempt) is counted")
+            expectEqual(state.retryAt, now.addingTimeInterval(wait), "failure \(attempt) delays the next retry as scheduled")
+            expectEqual(state.inspect(imageExists: false, at: now.addingTimeInterval(wait - 1)), .wait,
+                        "failure \(attempt): one second before the deadline waits")
+            expectEqual(state.inspect(imageExists: false, at: now.addingTimeInterval(wait)), .build(attempt: attempt + 1),
+                        "failure \(attempt): the first poll at the deadline retries")
+            now = now.addingTimeInterval(wait)
+        }
+
+        var found = Schedule()
+        _ = found.inspect(imageExists: true, at: now)
+        expectEqual(state.inspect(imageExists: true, at: now), .useImage,
+                    "an image found while a retry is pending is used by that poll")
+        expectEqual(state, found, "…and clears the failures and the pending retry")
+        expectEqual(state.inspect(imageExists: false, at: now), .useImage, "a ready image is not looked for again")
+
+        var recovering = Schedule()
+        _ = recovering.inspect(imageExists: false, at: start)
+        recovering.recordBuild(failed: true, at: start)
+        _ = recovering.inspect(imageExists: false, at: start.addingTimeInterval(30 * minute))
+        recovering.recordBuild(failed: false, at: start.addingTimeInterval(30 * minute + 60))
+        expectEqual(recovering, found, "a retried build that succeeds clears the schedule")
+        expectEqual(recovering.inspect(imageExists: false, at: start), .useImage, "…so the next poll uses the image")
+    }
+
+    /// Drives the poller against a Docker stub whose first build fails: a
+    /// failed build of the built-in image is retried on the first poll after
+    /// its backoff and never beside a build already running, and a built or
+    /// found image is used by the next poll (#358).
+    private static func testCodexQuotaContainerImageBuildRetryAgainstStub() {
+        withSelfTestTempDir("image-build") { dir in
+            do {
+                let log = dir.appendingPathComponent("docker.log").path
+                let listing = dir.appendingPathComponent("listing").path
+                let built = dir.appendingPathComponent("image-built").path
+                let buildFails = dir.appendingPathComponent("build-fails").path
+                let holdBuild = dir.appendingPathComponent("hold-build").path
+                let profileRoot = dir.appendingPathComponent("profiles").path
+                let home = dir.appendingPathComponent("profiles/agent-1").path
+                try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+                try Data(#"{"tokens":{"account_id":"agent-1"}}"#.utf8)
+                    .write(to: URL(fileURLWithPath: home).appendingPathComponent("auth.json"))
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                UsageStore(dbPath: dbPath).ensureDatabase()
+                let poller = OAuthPoller(dbPath: dbPath)
+                expectEqual(poller.syncCodexProfiles(root: profileRoot), 1, "the test profile registers")
+                let owner = CodexQuotaContainer.installation(in: dir)?.ownerID.uuidString ?? ""
+                let oneLine: (String) -> String = { $0.replacingOccurrences(of: "\n", with: "") }
+                let rateLimits = oneLine(codexRateLimitsFixture).replacingOccurrences(
+                    of: "1785967226", with: String(Int(Date().addingTimeInterval(86400).timeIntervalSince1970)))
+                let provisioned = "abc123\tllm-monitor-codex-quota-agent-1\trunning\t"
+                    + "\(CodexQuotaContainer.builtInImage)\t\(home)\t\(owner)"
+                let docker = try writeStub(in: dir, name: "docker", body: """
+                    #!/bin/sh
+                    echo "$*" >> '\(log)'
+                    case "$1" in
+                      ps) [ "$2" = "-a" ] || exit 1; cat '\(listing)' ;;
+                      image) [ -f '\(built)' ] ;;
+                      build) cat > /dev/null
+                             while [ -f '\(holdBuild)' ]; do sleep 0.05; done
+                             [ ! -f '\(buildFails)' ] && touch '\(built)' ;;
+                      container) [ "$2" = inspect ] && [ "$5" = abc123 ] || exit 1
+                                 echo '\(CodexQuotaContainer.builtInImage)' ;;
+                      run) echo '\(provisioned)' > '\(listing)'; echo abc123 ;;
+                      exec) [ "$3" = abc123 ] || exit 1
+                            echo '{"id":1,"result":{"userAgent":"stub"}}'
+                            echo '{"id":2,"result":\(oneLine(codexAccountFixture))}'
+                            echo '{"id":3,"result":\(rateLimits)}'
+                            cat > /dev/null ;;
+                      *) exit 1 ;;
+                    esac
+                    """)
+                let environment = ["LLM_MONITOR_DOCKER_BIN": docker, "LLM_MONITOR_CODEX_QUOTA_CONTAINER": "1"]
+
+                @MainActor func refresh(_ poller: OAuthPoller, force: Bool = true, now: Date = Date()) -> Int {
+                    var measured: Int?
+                    let task = Task {
+                        measured = await poller.refreshCodexQuotaContainerReadings(
+                            for: poller.loadActiveCredentials(), force: force, environment: environment, now: now)
+                    }
+                    let deadline = Date().addingTimeInterval(30)
+                    while measured == nil && Date() < deadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                    }
+                    if measured == nil { task.cancel() }
+                    return measured ?? -1
+                }
+                func calls(_ command: String) throws -> Int {
+                    try String(contentsOfFile: log, encoding: .utf8).split(whereSeparator: \.isNewline)
+                        .filter { $0.hasPrefix(command) }.count
+                }
+                func waitForBuildCalls(_ minimum: Int) throws -> Int {
+                    let deadline = Date().addingTimeInterval(30)
+                    var count = try calls("build ")
+                    while count < minimum && Date() < deadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                        count = try calls("build ")
+                    }
+                    return count
+                }
+                @MainActor func settleBuild() {
+                    let deadline = Date().addingTimeInterval(30)
+                    while poller.codexQuotaImageBuild.isBuilding, Date() < deadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                    }
+                }
+
+                // No containers yet; `docker ps` must still answer successfully.
+                try Data().write(to: URL(fileURLWithPath: listing))
+                let start = Date()
+                try Data().write(to: URL(fileURLWithPath: buildFails))
+                try Data().write(to: URL(fileURLWithPath: holdBuild))
+                expectEqual(refresh(poller), 0, "a missing built-in image starts a background build and measures nothing yet")
+                expectEqual(try waitForBuildCalls(1), 1, "the image is built in the background")
+                expectEqual(refresh(poller), 0, "a poll while the build runs measures nothing")
+                expectEqual(try calls("build "), 1, "only one build runs at a time")
+                try FileManager.default.removeItem(atPath: holdBuild)
+                settleBuild()
+                expectEqual(poller.codexQuotaImageBuild.failures, 1, "the failed build is recorded")
+                let retryAt = poller.codexQuotaImageBuild.retryAt ?? start
+                expect(retryAt >= start.addingTimeInterval(CodexQuotaContainer.ImageBuildState.firstRetryDelay),
+                       "the retry is scheduled 30 minutes after the failure")
+                expectEqual(refresh(poller, now: retryAt.addingTimeInterval(-1)), 0,
+                            "a poll one second before the backoff expires measures nothing")
+                expectEqual(try calls("build "), 1, "…and starts no second build")
+                try FileManager.default.removeItem(atPath: buildFails)
+                expectEqual(refresh(poller, now: retryAt), 0, "the first poll at the backoff retries the build")
+                expectEqual(try waitForBuildCalls(2), 2, "…exactly once more")
+                settleBuild()
+                expect(poller.codexQuotaImageBuild.isReady, "the retried build succeeded")
+                expectEqual(refresh(poller, force: false), 1, "a successful build lets the very next poll, unforced, measure")
+                expectEqual(try calls("build "), 2, "…without building again")
+                expectEqual(try calls("image "), 4, "a ready image is not looked for again")
+
+                let late = OAuthPoller(dbPath: dbPath)
+                expectEqual(refresh(late), 1, "an image found by a poll's inspection is used by that same poll")
+                expectEqual(try calls("build "), 2, "…with no build of its own")
+            } catch {
+                checks += 1
+                failures.append("image-build retry test threw: \(error)")
+            }
+        }
+    }
+
+    /// The built-in image's install step (#358): it checks the Codex release
+    /// archive against the digest pinned for the build's architecture before
+    /// extracting anything, and a missing or mismatching digest fails the
+    /// build. The script runs under the host's `/bin/sh` with every command
+    /// that touches the system stubbed; only the hashing is real.
+    private static func testCodexQuotaContainerReleaseDigest() {
+        // The `codex-<arch>-unknown-linux-musl.tar.gz` assets of the release
+        // `codexVersion` names, from GitHub's release metadata.
+        let releaseDigests = [
+            "x86_64": "01baa2e47809f8597be5b2f8abd4e4dfe3fb5bcb6e504c2fbaaad97056c15e8d",
+            "aarch64": "bcf50b836385e51bd2976ab2bbe92b1b08a1cbe37712eb8dbe378aa78d24871c",
+        ]
+        expectEqual(CodexQuotaContainer.codexReleaseSHA256.x86_64, releaseDigests["x86_64"],
+                    "the x86_64 release digest is pinned beside the version")
+        expectEqual(CodexQuotaContainer.codexReleaseSHA256.aarch64, releaseDigests["aarch64"],
+                    "the aarch64 release digest is pinned beside the version")
+        for (arch, digest) in releaseDigests {
+            expect(CodexQuotaContainer.buildArguments.contains("CODEX_SHA256_\(arch.uppercased())=\(digest)"),
+                   "the build passes the \(arch) digest as an argument")
+        }
+        expect(CodexQuotaContainer.dockerfile.contains("RUN \(CodexQuotaContainer.installScript)"),
+               "the image runs exactly the script under test")
+
+        withSelfTestTempDir("release-digest") { dir in
+            do {
+                let fm = FileManager.default
+                // The image's `sha256sum` is BusyBox's. The host has coreutils',
+                // or on macOS only `shasum`.
+                let hasher: String
+                if fm.isExecutableFile(atPath: "/usr/bin/sha256sum") {
+                    hasher = "/usr/bin/sha256sum"
+                } else if fm.isExecutableFile(atPath: "/usr/bin/shasum") {
+                    hasher = "/usr/bin/shasum -a 256"
+                } else {
+                    expect(false, "the host has no tool to hash with, so the install step cannot be exercised")
+                    return
+                }
+                let calls = dir.appendingPathComponent("calls").path
+                let bin = dir.appendingPathComponent("bin")
+                try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+                _ = try writeStub(in: bin, name: "uname", body: """
+                    #!/bin/sh
+                    echo "$ARCH"
+                    """)
+                _ = try writeStub(in: bin, name: "apk", body: "#!/bin/sh\nexit 0\n")
+                _ = try writeStub(in: bin, name: "wget", body: """
+                    #!/bin/sh
+                    echo "wget $3" >> '\(calls)'
+                    printf 'llm-monitor release archive fixture\\n' > "$2"
+                    """)
+                _ = try writeStub(in: bin, name: "sha256sum", body: """
+                    #!/bin/sh
+                    [ "$1" = "-c" ] || exit 2
+                    echo "sha256sum" >> '\(calls)'
+                    cat "$2" >> '\(calls)'
+                    actual=$(\(hasher) "$(cut -d' ' -f3- "$2")")
+                    [ "$(cut -d' ' -f1 "$2")" = "${actual%% *}" ]
+                    """)
+                for command in ["tar", "mv", "chmod"] {
+                    _ = try writeStub(in: bin, name: command, body: """
+                        #!/bin/sh
+                        echo "\(command) $*" >> '\(calls)'
+                        """)
+                }
+
+                // SHA-256 of what the `wget` stub writes.
+                let fixtureDigest = "a8c83edcb5530608cdbc29e47744805445fed28cc367546f85faf942c465b4fa"
+                @MainActor func install(
+                    arch: String, x86_64: String?, aarch64: String?
+                ) -> (status: Int32, calls: [String]) {
+                    try? fm.removeItem(atPath: calls)
+                    var environment = [
+                        "PATH": "\(bin.path):/usr/bin:/bin",
+                        "ARCH": arch,
+                        "CODEX_VERSION": CodexQuotaContainer.codexVersion,
+                    ]
+                    environment["CODEX_SHA256_X86_64"] = x86_64
+                    environment["CODEX_SHA256_AARCH64"] = aarch64
+                    let result = runShell(CodexQuotaContainer.installScript, environment: environment)
+                    let lines = ((try? String(contentsOfFile: calls, encoding: .utf8)) ?? "")
+                        .split(separator: "\n").map(String.init)
+                    return (result.status, lines)
+                }
+
+                let version = CodexQuotaContainer.codexVersion
+                for (arch, digest) in releaseDigests {
+                    let mismatch = install(arch: arch, x86_64: releaseDigests["x86_64"], aarch64: releaseDigests["aarch64"])
+                    expect(mismatch.calls.contains(
+                        "wget https://github.com/openai/codex/releases/download/rust-v\(version)/codex-\(arch)-unknown-linux-musl.tar.gz"),
+                        "\(arch): the archive for the build's architecture is the one downloaded")
+                    expect(mismatch.calls.contains("sha256sum") && mismatch.calls.contains { $0.hasPrefix("\(digest)  ") },
+                           "\(arch): the digest selected for that architecture is the one the archive is checked against")
+                    expect(mismatch.status != 0 && !mismatch.calls.contains { $0.hasPrefix("tar ") },
+                           "\(arch): bytes that do not match the digest fail the build before anything is extracted")
+                }
+
+                let matching = install(arch: "x86_64", x86_64: fixtureDigest, aarch64: releaseDigests["aarch64"])
+                expect(matching.status == 0, "bytes that match the digest pass verification (exit \(matching.status))")
+                expect(matching.calls.contains { $0.hasPrefix("tar -xzf ") && $0.hasSuffix(" -C /usr/local/bin") },
+                       "…and only then is the archive extracted")
+                expect(matching.calls.contains("mv /usr/local/bin/codex-x86_64-unknown-linux-musl /usr/local/bin/codex")
+                        && matching.calls.contains("chmod 0755 /usr/local/bin/codex"),
+                       "the extracted binary is installed as codex")
+
+                let missing = install(arch: "x86_64", x86_64: nil, aarch64: releaseDigests["aarch64"])
+                expect(missing.status != 0 && !missing.calls.contains { $0.hasPrefix("wget ") },
+                       "an architecture without a pinned digest fails before anything is downloaded")
+                let empty = install(arch: "aarch64", x86_64: releaseDigests["x86_64"], aarch64: "")
+                expect(empty.status != 0 && !empty.calls.contains { $0.hasPrefix("tar ") },
+                       "an empty digest fails the build")
+                let unsupported = install(arch: "armv7l", x86_64: releaseDigests["x86_64"], aarch64: releaseDigests["aarch64"])
+                expect(unsupported.status != 0 && !unsupported.calls.contains { $0.hasPrefix("wget ") },
+                       "an architecture without a release fails before anything is downloaded")
+            } catch {
+                checks += 1
+                failures.append("release digest test threw: \(error)")
             }
         }
     }
@@ -11712,6 +12033,50 @@ enum SelfTest {
             expectEqual(result.status, 3, "iteration \(iteration): the child's own exit status is observed")
             expectEqual(String(data: result.stderr, encoding: .utf8), "hi\n",
                         "iteration \(iteration): stderr written just before exit is still captured")
+        }
+    }
+
+    /// A descendant that inherits a child's pipes keeps them open past the
+    /// child's exit (#234). `runCapturing` must still return what was read —
+    /// a builder's error text, for one — with the child's own status (#358).
+    private static func testRunCapturingReturnsOutputHeldOpenByDescendant() {
+        withSelfTestTempDir("held-open") { dir in
+            do {
+                let plain = blockOnQuotaProbe {
+                    await SubprocessIO.runCapturing(
+                        executable: "/bin/sh",
+                        arguments: ["-c", "echo out-marker; echo err-marker >&2; exit 7"], timeout: 30)
+                } ?? nil
+                expectEqual(plain?.status, 7, "an ordinary exit keeps the child's status")
+                expectEqual(plain?.stdout, Data("out-marker\n".utf8), "…and its complete stdout")
+                expectEqual(plain?.stderr, Data("err-marker\n".utf8), "…and its complete stderr")
+
+                let pidFile = dir.appendingPathComponent("holder.pid").path
+                let holder = try writeStub(in: dir, name: "holder", body: """
+                    #!/bin/sh
+                    sleep 20 &
+                    echo $! > '\(pidFile)'
+                    echo out-marker
+                    echo err-marker >&2
+                    exit 7
+                    """)
+                let started = Date()
+                let held = blockOnQuotaProbe {
+                    await SubprocessIO.runCapturing(executable: holder, arguments: [], timeout: 30, drainTimeout: 0.5)
+                } ?? nil
+                let elapsed = Date().timeIntervalSince(started)
+                _ = runShell("kill \"$(cat '\(pidFile)')\" 2>/dev/null", environment: [:])
+                expectEqual(held?.status, 7, "the direct child's exit status is kept while a descendant holds the pipes")
+                expectEqual(held?.stdout, Data("out-marker\n".utf8),
+                            "stdout read before the wait ran out is returned, not discarded")
+                expectEqual(held?.stderr, Data("err-marker\n".utf8),
+                            "stderr read before the wait ran out is returned, not discarded")
+                expect(elapsed < 15, "it returns within the drain bound, before the 20 s descendant exits "
+                        + "(took \(String(format: "%.1f", elapsed))s)")
+            } catch {
+                checks += 1
+                failures.append("held-open output test threw: \(error)")
+            }
         }
     }
 
