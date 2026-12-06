@@ -8,12 +8,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-03T07:08:54Z (snapshot; compare against live labels)_
+_Generated: 2026-12-06T10:17:52Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#340**: feat: exclude personal accounts from sync and clipboard exports *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -46,7 +46,6 @@ Issues currently being built (`loom:building`).
 - **#285**: Show each account's available usage-limit resets (weekly and per-model) alongside utilization
 - **#320**: Codex accounts show "usage unknown" on a host that no longer runs Codex, though other hosts hold fresh readings
 - **#323**: Offer an in-app "Update now" when a newer release is available
-- **#392**: Codex app-server readings drop reset credits: parse rateLimitResetCredits, including each credit's expiry
 
 ## PRs Awaiting Review
 
@@ -58,7 +57,9 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
+- **#321**: feat: mirror Codex readings from peer hosts over ssh, read-only — closes #320
 - **#325**: feat: add in-app update check and one-click self-install for macOS — closes #323
+- **#340**: feat: exclude personal accounts from sync and clipboard exports — closes #338 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -69,7 +70,7 @@ Issues carrying `loom:curated`.
 - **#320**: Codex accounts show "usage unknown" on a host that no longer runs Codex, though other hosts hold fresh readings *(curated)*
 - **#323**: Offer an in-app "Update now" when a newer release is available *(curated)*
 - **#338**: Per-account scope (personal | work): push/export skip personal accounts; popover marks them *(curated)*
-- **#392**: Codex app-server readings drop reset credits: parse rateLimitResetCredits, including each credit's expiry *(curated)*
+- **#358**: Codex quota container hardening: build retry, tarball pin, partial subprocess output *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -83,14 +84,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 4 |
-| Held, no other bucket | 7 |
+| In Progress (`loom:building`) | 3 |
+| Held, no other bucket | 3 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
+| Approved PRs awaiting merge | 3 |
 | Curated | 6 |
 | Architect / Hermit proposals | 0 |
 | Active epics | 0 |
