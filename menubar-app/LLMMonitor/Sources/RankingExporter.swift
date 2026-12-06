@@ -244,9 +244,10 @@ enum RankingExporter {
             // popover's provider tabs and `accounts list` print, over every
             // configured account, never a recount. Each account's status is
             // the exported status itself.
+            let now = Date()
             var poolInputs: [PoolAccountInput] = []
             for row in accountRows {
-                let reading = statusReading(db: db, accountId: row.id)
+                let reading = statusReading(db: db, accountId: row.id, provider: row.provider, now: now)
                 poolInputs.append(PoolAccountInput(
                     account: Account(
                         id: row.id,
@@ -272,7 +273,8 @@ enum RankingExporter {
                 if let obj = buildAccount(db: db, accountId: row.id, email: email,
                                           plan: row.plan, provider: row.provider,
                                           isAbsent: row.isAbsent,
-                                          pool: ResetAdvisor.Pool(tally: poolTallies[row.provider])) {
+                                          pool: ResetAdvisor.Pool(tally: poolTallies[row.provider]),
+                                          now: now) {
                     accountObjects.append(obj)
                 }
             }
@@ -308,7 +310,8 @@ enum RankingExporter {
         plan: String?,
         provider: AccountProvider,
         isAbsent: Bool = false,
-        pool: ResetAdvisor.Pool
+        pool: ResetAdvisor.Pool,
+        now: Date = Date()
     ) -> [String: Any]? {
         // `provider` is emitted unconditionally (never omitted) so a consumer
         // can rely on its presence rather than defaulting per-account; rows that
@@ -329,7 +332,7 @@ enum RankingExporter {
         // Latest real (non-synthetic) usage reading for this account, and the
         // status derived from it — one shared implementation with
         // `accounts list` (#297).
-        let reading = RankingExporter.statusReading(db: db, accountId: accountId)
+        let reading = RankingExporter.statusReading(db: db, accountId: accountId, provider: provider, now: now)
 
         obj["status"] = reading.status
 
@@ -482,33 +485,39 @@ enum RankingExporter {
     }
 
     /// The account's status and latest real (non-synthetic) usage reading, as
-    /// the export path sees them.
-    static func statusReading(db: Connection, accountId: String) -> AccountStatusReading {
-        var sessionPercent: Double?
-        var weeklyPercent: Double?
-        var sessionReset: String?
-        var weeklyReset: String?
-        var rawData: String?
-        var updatedAt: String?
-
-        if let usageStmt = try? db.prepare("""
-            SELECT timestamp, session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
-            FROM usage_history
-            WHERE account_id = ? AND is_synthetic = 0
-            ORDER BY timestamp DESC LIMIT 1
-        """) {
-            for r in usageStmt.bind(accountId) {
-                updatedAt = r[0] as? String
-                sessionPercent = r[1] as? Double
-                weeklyPercent = r[2] as? Double
-                sessionReset = r[3] as? String
-                weeklyReset = r[4] as? String
-                rawData = r[5] as? String
-            }
+    /// the export path sees them. Uses `UsageStore.latestUsageRow` so OpenAI
+    /// accounts select the newest usable (non-expired) observation, matching
+    /// `UsageStore.loadFromDatabase` and `codex list` (#320).
+    static func statusReading(
+        db: Connection,
+        accountId: String,
+        provider: AccountProvider? = nil,
+        now: Date = Date()
+    ) -> AccountStatusReading {
+        let resolvedProvider: AccountProvider
+        if let provider = provider {
+            resolvedProvider = provider
+        } else if tableColumns(db, "accounts").contains("provider"),
+                  let raw = try? db.scalar("SELECT provider FROM accounts WHERE id = ?", accountId) as? String {
+            resolvedProvider = AccountProvider(stored: raw)
+        } else {
+            resolvedProvider = .anthropic
         }
 
-        // Parse the per-poll status blob written by OAuthPoller.writePingToDB().
-        let statuses = parseStoredStatuses(rawData)
+        let latestRow = try? UsageStore.latestUsageRow(
+            in: db, accountId: accountId, provider: resolvedProvider,
+            cutoffISO: nil, now: now, onlyReal: true
+        )
+        let updatedAt = latestRow?.timestamp
+        let sessionPercent = latestRow?.sessionPercent
+        let weeklyPercent = latestRow?.weeklyAllPercent
+        let sessionReset = latestRow?.sessionReset
+        let weeklyReset = latestRow?.weeklyReset
+        let rawData = latestRow?.rawData
+
+        // Parse the per-poll status blob written by OAuthPoller.writePingToDB(),
+        // clearing any window verdict whose reset has already passed.
+        let statuses = latestRow?.effectiveStoredStatuses ?? .unreported
         let credential = credentialState(db: db, accountId: accountId)
         // The stored window percentages join the parsed status strings (#367):
         // a reading whose `raw_data` carries no status at all — the Codex

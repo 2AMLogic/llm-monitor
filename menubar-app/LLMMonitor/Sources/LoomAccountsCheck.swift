@@ -214,11 +214,21 @@ enum LoomAccountsCheck {
         let observedAt: Date
         /// Whatever windows the probe could measure. Empty is a first-class
         /// state — see `detail`.
-        let rateLimit: RateLimitSnapshot
+        var rateLimit: RateLimitSnapshot
 
         /// True when this row carries a usable measurement. A row without one is
         /// not evidence about the account and must never displace a snapshot.
         var hasMeasurement: Bool { !rateLimit.isEmpty }
+
+        /// A cached observation can outlive one or both windows between
+        /// `refreshLoomCodexLiveReadings` and `pollCodexSnapshot` (for example
+        /// while a peer SSH fetch runs). Re-filter against `now` so an expired
+        /// live reading cannot displace a still-valid fallback.
+        func current(at now: Date) -> Self? {
+            var reading = self
+            reading.rateLimit = rateLimit.current(at: now)
+            return reading.hasMeasurement ? reading : nil
+        }
     }
 
     /// One `accounts check` run.
