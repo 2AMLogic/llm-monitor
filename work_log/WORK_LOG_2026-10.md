@@ -2,6 +2,11 @@
 
 Sections moved byte-for-byte from [WORK_LOG.md](../WORK_LOG.md) by `loom-daemon work-docs archive`.
 
+### 2026-10-07
+
+- **Issue #243** (closed): Calibration alert: replace menu-bar dot with popover footer notice; ignore near-empty token days
+- **PR #244**: Calibration alert: popover footer notice; ignore near-empty token days (#243)
+
 ### 2026-10-05
 
 - **PR #237**: feat(ui): say why a stale or never-read row is blank
