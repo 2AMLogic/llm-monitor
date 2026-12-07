@@ -898,8 +898,16 @@ class OAuthPoller: ObservableObject {
         + "account records one; this app never queries a Loom-owned profile directly."
 
     /// What a snapshot-mode row says once its newest reading has rolled over.
+    ///
+    /// Deliberately no longer says "usage unknown" (#320): a rolled-over
+    /// snapshot means this host has seen no Codex activity lately — the
+    /// account reads as **inactive on this host**, and the actionable fix when
+    /// the account is active elsewhere is the peer list, not waiting for a
+    /// turn that may never come here.
     nonisolated static let rolledOverCodexSnapshotMessage =
-        "Last Codex snapshot has rolled over; usage is unknown until the account's next Codex turn."
+        "No current Codex reading on this host — the account reads as inactive here. "
+            + "If it is active on another host, add that host to the Codex peer list "
+            + "(\(CodexPeerReadings.peersEnvKey) or \(CodexPeerReadings.peersFileBaseName)) to mirror its readings."
 
     /// What a snapshot-mode row says when its profile has no login at all —
     /// the one case where "wait for a Codex turn" is the wrong advice, because
@@ -919,10 +927,11 @@ class OAuthPoller: ObservableObject {
         return rolledOver ? rolledOverCodexSnapshotMessage : noCodexSnapshotMessage
     }
 
-    /// Read one Loom profile's current rate limits, from whichever of the
-    /// three sources saw the account most recently. The host reads identity
+    /// Read one Loom profile's current rate limits, from whichever of the four
+    /// sources saw the account most recently. The host reads identity
     /// metadata to check the registration (see `CodexProfiles` / `LoomAccountsCheck` /
-    /// `CodexQuotaContainer`); the two probed sources are cached per cycle.
+    /// `CodexQuotaContainer` / `CodexPeerReadings`); the probed and mirrored
+    /// sources are cached per cycle.
     ///
     /// 1. **Loom's live check** (`LoomAccountsCheck`, #230) — measured inside
     ///    the profile's own session container by the process that owns its
@@ -932,13 +941,21 @@ class OAuthPoller: ObservableObject {
     /// 3. **This app's own quota container** (`CodexQuotaContainer`) — run only
     ///    for a profile with no Loom session container, and cached by
     ///    `refreshCodexQuotaContainerReadings`.
+    /// 4. **A peer host's reading** (`CodexPeerReadings`, #320) — mirrored over
+    ///    ssh from a host where the account is still active, cached by
+    ///    `refreshCodexPeerReadings`. This is what keeps the pool visible on a
+    ///    host Codex no longer runs on.
     ///
-    /// A probed reading wins **only when it is newer**, never merely because it
-    /// is live: a host whose container is down reports `session_unavailable`
-    /// with no measurement at all, and letting that displace a good local
-    /// reading is precisely the stale-overwrite the freshness rules (#148)
-    /// exist to prevent. Either way the row carries *the observation's own*
-    /// timestamp, so `AccountFreshness`'s backstop applies unchanged.
+    /// **Newer-wins, strictly.** A source wins only when it is genuinely newer
+    /// than what is already chosen (a tie keeps the incumbent, in the order
+    /// rollout → live → container → peer), never merely because it is live,
+    /// local, or a peer: a host whose container is down reports
+    /// `session_unavailable` with no measurement at all, and a peer that
+    /// measured nothing carries no evidence about the account. Letting either
+    /// displace a good reading is precisely the stale-overwrite the freshness
+    /// rules (#148) exist to prevent. Either way the row carries *the
+    /// observation's own* timestamp, so `AccountFreshness`'s backstop applies
+    /// unchanged.
     // Not private: SelfTest drives it directly (it is synchronous, so the
     // real poll path runs without an async hop), like `updateCredentialStatus`.
     func pollCodexSnapshot(_ credential: OAuthCredential) {
@@ -968,49 +985,55 @@ class OAuthPoller: ObservableObject {
             if let id = credential.id { persistCredentialError(id: id, error: message) }
             return
         }
-        let rollout = CodexProfiles.latestSnapshot(home: home)
+        let now = Date()
+        let rollout = CodexProfiles.latestSnapshot(home: home, now: now)
         let usableRollout = rollout.flatMap { $0.rateLimit.isEmpty ? nil : $0 }
-        let live = loomCodexLiveReading(home: home)
+        let live = loomCodexLiveReading(home: home, now: now)
 
-        let observedAt: Date
-        let rateLimit: RateLimitSnapshot
-        let plan: String?
-        let source: String
-        // Strictly-newer wins at each step, so on a tie the rollout snapshot
-        // beats either probe and Loom's live check beats this app's container.
-        var best = usableRollout.map {
-            (observedAt: $0.observedAt, rateLimit: $0.rateLimit, plan: $0.plan, source: "codex-rollout-snapshot")
+        // Candidates in precedence order (rollout → live → container → peer);
+        // each displaces the incumbent only when strictly newer, so an exact tie
+        // keeps the earlier source.
+        var best: (observedAt: Date, rateLimit: RateLimitSnapshot, plan: String?, source: String)?
+        func prefer(observedAt: Date, rateLimit: RateLimitSnapshot, plan: String?, source: String) {
+            if let current = best, current.observedAt >= observedAt { return }
+            best = (observedAt, rateLimit, plan, source)
         }
-        if let live = live, best.map({ live.observedAt > $0.observedAt }) ?? true {
-            // `accounts check` reports availability, not the plan name.
-            best = (live.observedAt, live.rateLimit, nil, "loom-accounts-check-live")
+        if let snapshot = usableRollout {
+            prefer(observedAt: snapshot.observedAt, rateLimit: snapshot.rateLimit,
+                   plan: snapshot.plan, source: "codex-rollout-snapshot")
         }
-        if let quota = codexQuotaContainerReading(home: home),
-           best.map({ quota.observedAt > $0.observedAt }) ?? true,
+        if let live = live {
+            prefer(observedAt: live.observedAt, rateLimit: live.rateLimit,
+                   plan: nil,  // `accounts check` reports availability, not the plan name.
+                   source: "loom-accounts-check-live")
+        }
+        if let quota = codexQuotaContainerReading(home: home, now: now),
            quota.accountId == login.accountId,
            Self.compareProfileIdentity(storedID: registration.id, storedEmail: registration.email,
                                        loginID: quota.accountId, email: quota.email) == .match {
-            best = (quota.observedAt, quota.rateLimit, quota.plan, "codex-quota-container")
+            prefer(observedAt: quota.observedAt, rateLimit: quota.rateLimit,
+                   plan: quota.plan, source: "codex-quota-container")
         }
-        if let best = best {
-            observedAt = best.observedAt
-            rateLimit = best.rateLimit
-            plan = best.plan
-            source = best.source
-        } else {
-            // Neither source has a current reading. `rolledOver` distinguishes
+        if let peer = codexPeerReading(home: home, now: now) {
+            prefer(observedAt: peer.observedAt, rateLimit: peer.rateLimit,
+                   plan: peer.plan, source: CodexPeerReadings.peerSourcePrefix + peer.host)
+        }
+
+        guard let chosen = best else {
+            // No source has a current reading. `rolledOver` distinguishes
             // "this profile has never recorded one" from "its newest one has
             // since rolled over", because the two have different remedies.
             reportNoReading(rolledOver: rollout != nil)
             return
         }
+        let observedISO = UsageRecord.preciseISO(chosen.observedAt)
         writeSnapshotToDB(accountId: accountId, snapshot: ProviderUsageSnapshot(
             provider: .openai, accountKey: accountId, httpStatus: 200,
-            rateLimit: rateLimit, plan: plan,
-            rawFields: ["source": source,
-                        "observed_at": ISO8601DateFormatter().string(from: observedAt)]
-        ), observedAt: observedAt)
-        if let plan = plan, let db = try? openDatabase(dbPath) {
+            rateLimit: chosen.rateLimit, plan: chosen.plan,
+            rawFields: ["source": chosen.source,
+                        "observed_at": observedISO]
+        ), observedAt: chosen.observedAt, evaluationNow: now)
+        if let plan = chosen.plan, let db = try? openDatabase(dbPath) {
             try? db.run("UPDATE accounts SET plan = ? WHERE id = ?", plan, accountId)
         }
         updateCredentialLastPoll(credential, error: nil)
@@ -1036,15 +1059,15 @@ class OAuthPoller: ObservableObject {
     /// steady state, not a fault, so it is said once per process.
     private var reportedLoomDaemonUnavailable = false
 
-    /// The live reading for a profile home, or nil when none was measured.
-    /// A row the probe could not measure (`not_logged_in`,
-    /// `session_unavailable`, …) carries no windows and is **not** a reading —
-    /// it never displaces the rollout snapshot.
-    func loomCodexLiveReading(home: String) -> LoomAccountsCheck.Reading? {
+    /// The live reading for a profile home, or nil when none was measured or
+    /// every cached window has already rolled over by `now`. A row the probe
+    /// could not measure (`not_logged_in`, `session_unavailable`, …) carries no
+    /// windows and is **not** a reading — it never displaces another source.
+    func loomCodexLiveReading(home: String, now: Date = Date()) -> LoomAccountsCheck.Reading? {
         let profile = (home as NSString).lastPathComponent
         guard !profile.isEmpty else { return nil }
         let report = LoomAccountsCheck.Report(observedAt: .distantPast, readings: loomLiveReadings)
-        return report.reading(forProfile: profile).flatMap { $0.hasMeasurement ? $0 : nil }
+        return report.reading(forProfile: profile)?.current(at: now)
     }
 
     /// Why the last live check measured nothing for a profile home
@@ -1117,6 +1140,96 @@ class OAuthPoller: ObservableObject {
         return measured
     }
 
+    // MARK: - Codex peer readings (#320)
+
+    /// How often peers are fetched, in seconds. Matched to the usage poll and
+    /// to `loomLiveCheckInterval`: it *is* the usage reading for a profile
+    /// whose local sources went quiet, and a peer is one ssh round trip per
+    /// cycle, not per account.
+    var codexPeerInterval: TimeInterval = 600
+
+    private var lastCodexPeerCheck: Date?
+    /// Keep peers in observation order per profile. A newer short window
+    /// can reset while an older peer's weekly window is still current.
+    private var codexPeerReadingsByProfile: [String: [CodexPeerReadings.Reading]] = [:]
+    /// A host with no `ssh` binary cannot reach any peer. That is a normal
+    /// steady state (and a silent fallback either way), so it is said once per
+    /// process.
+    private var reportedCodexPeerSSHUnavailable = false
+
+    /// The newest peer reading for a profile home, or nil when no peer has a
+    /// measurement for it. Keyed on the profile's own name — the same key
+    /// `loomCodexLiveReading` matches on — and gated on `hasMeasurement`, so a
+    /// peer row that measured nothing is never a reading.
+    func codexPeerReading(home: String, now: Date = Date()) -> CodexPeerReadings.Reading? {
+        let profile = (home as NSString).lastPathComponent
+        for var reading in codexPeerReadingsByProfile[profile] ?? [] {
+            reading.rateLimit = reading.rateLimit.current(at: now)
+            if reading.hasMeasurement { return reading }
+        }
+        return nil
+    }
+
+    func setCodexPeerReadings(_ readings: [CodexPeerReadings.Reading]) {
+        let newestFirst = readings.filter(\.hasMeasurement).sorted { $0.observedAt > $1.observedAt }
+        codexPeerReadingsByProfile = Dictionary(grouping: newestFirst, by: \.profile)
+    }
+
+    /// Fetch every configured peer's readings once per cadence. Called beside
+    /// `refreshLoomCodexLiveReadings`, never once per account.
+    ///
+    /// Every failure mode — an empty peer list (the default, and a no-op by
+    /// design), no ssh binary, a refused connection, a timeout, undecodable
+    /// output — leaves behaviour exactly as it was before peers were
+    /// configured: the local sources are a complete fallback, and none of
+    /// these is a fault worth marking an account unhealthy for.
+    @discardableResult
+    func refreshCodexPeerReadings(
+        for credentials: [OAuthCredential] = [], force: Bool = false,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async -> Int {
+        let hosts = CodexPeerReadings.resolveHosts(
+            environment: environment,
+            dbDirectory: (dbPath as NSString).deletingLastPathComponent
+        )
+        guard !hosts.isEmpty else {
+            codexPeerReadingsByProfile = [:]
+            return 0
+        }
+        // A host with no snapshot-mode rows has no profile to join a peer
+        // reading onto — the same gate the live check applies (#230).
+        guard credentials.isEmpty || credentials.contains(where: { $0.isCodexSnapshotOnly }) else {
+            return 0
+        }
+        let now = Date()
+        if !force, let last = lastCodexPeerCheck, now.timeIntervalSince(last) < codexPeerInterval {
+            return 0
+        }
+        // Stamped before the run, not after: a slow or failing peer must not
+        // become a hot loop (the same rule the live check follows).
+        lastCodexPeerCheck = now
+        guard let ssh = AccountSyncRemote.resolveSSHBinary(environment: environment) else {
+            if !reportedCodexPeerSSHUnavailable {
+                reportedCodexPeerSSHUnavailable = true
+                flog.info("Codex peer readings unavailable (no ssh binary; set "
+                          + "\(AccountSyncRemote.sshOverrideEnvKey) to override) — using local sources only",
+                          category: fcat)
+            }
+            return 0
+        }
+
+        var readings: [CodexPeerReadings.Reading] = []
+        for host in hosts {
+            guard let document = await CodexPeerReadings.run(host: host, sshBinary: ssh) else { continue }
+            readings.append(contentsOf: document.readings)
+        }
+        setCodexPeerReadings(readings)
+        let count = codexPeerReadingsByProfile.count
+        flog.info("Codex peer readings: \(count) profile(s) freshest across \(hosts.count) peer(s)",
+                  category: fcat)
+        return count
+    }
+
     // MARK: - Codex quota containers
 
     /// A profile discovered before login has a local database key. Bind it once
@@ -1163,8 +1276,9 @@ class OAuthPoller: ObservableObject {
     /// newer-wins rule and the staleness backstop retire it.
     /// UTF-8 keys preserve distinct filesystem paths through quota attribution.
     private var codexQuotaContainerReadings: [Data: CodexQuotaContainer.Reading] = [:]
-    private enum CodexQuotaImageState { case unknown, building, ready, failed }
-    private var codexQuotaImageState = CodexQuotaImageState.unknown
+    /// The built-in image: found, being built, or waiting out a failed
+    /// build's backoff (#358). Readable for the self-test.
+    private(set) var codexQuotaImageBuild = CodexQuotaContainer.ImageBuildState()
     /// Last thing said about the feature as a whole and about each profile,
     /// so a steady state is logged once rather than every ten minutes.
     private var lastCodexQuotaContainerNotice: String?
@@ -1203,16 +1317,17 @@ class OAuthPoller: ObservableObject {
     ///
     /// Called after `refreshLoomCodexLiveReadings` and throttled the same way.
     /// Every failure leaves the cache alone and the other two sources in
-    /// charge. The built-in image is built in the background the first time
-    /// it is found missing, so a slow first build never holds up a poll.
+    /// charge. The built-in image is built in the background whenever it is
+    /// found missing, so a slow build never holds up a poll; a failed build
+    /// is retried on the backoff in `CodexQuotaContainer.ImageBuildState`.
     @discardableResult
     func refreshCodexQuotaContainerReadings(
         for credentials: [OAuthCredential], force: Bool = false,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        now: Date = Date()
     ) async -> Int {
         let homes = credentials.filter { $0.isCodexSnapshotOnly }.compactMap { $0.codexHome }
         guard !homes.isEmpty, CodexQuotaContainer.isEnabled(environment: environment) else { return 0 }
-        let now = Date()
         if !force, let last = lastCodexQuotaContainerRun,
            now.timeIntervalSince(last) < codexQuotaContainerInterval {
             return 0
@@ -1234,27 +1349,15 @@ class OAuthPoller: ObservableObject {
         }
         let plan = installation.plan(homes: homes, containers: containers)
         let image = CodexQuotaContainer.image(environment: environment)
-        if !plan.eligibleHomes.isEmpty, image.isBuiltIn, codexQuotaImageState != .ready {
-            if await CodexQuotaContainer.imageExists(docker: docker, image: image.name) {
-                codexQuotaImageState = .ready
-            } else {
-                if codexQuotaImageState == .unknown {
-                    codexQuotaImageState = .building
-                    noteCodexQuotaContainer("Codex quota container image \(image.name) not found — building it")
-                    Task { [weak self] in
-                        let failure = await CodexQuotaContainer.buildImage(docker: docker)
-                        guard let self = self else { return }
-                        self.codexQuotaImageState = failure == nil ? .ready : .failed
-                        if let failure = failure {
-                            self.noteCodexQuotaContainer(
-                                "Codex quota container image build failed: \(failure)", warning: true)
-                        } else {
-                            self.noteCodexQuotaContainer("Codex quota container image \(image.name) built")
-                            // Do not make the first reading wait a whole cadence.
-                            self.lastCodexQuotaContainerRun = nil
-                        }
-                    }
-                }
+        if !plan.eligibleHomes.isEmpty, image.isBuiltIn, !codexQuotaImageBuild.isReady {
+            let exists = await CodexQuotaContainer.imageExists(docker: docker, image: image.name)
+            switch codexQuotaImageBuild.inspect(imageExists: exists, at: now) {
+            case .useImage:
+                break
+            case .build(let attempt):
+                startCodexQuotaImageBuild(docker: docker, image: image.name, attempt: attempt)
+                return 0
+            case .wait:
                 return 0
             }
         }
@@ -1291,6 +1394,29 @@ class OAuthPoller: ObservableObject {
         noteCodexQuotaContainer("Codex quota containers: \(measured)/\(ready.count) profile(s) measured "
                                 + "(profiles without a Loom session container)")
         return measured
+    }
+
+    /// Build the built-in image in the background, so a slow build never
+    /// holds up a poll, and settle the retry schedule by how it ends.
+    private func startCodexQuotaImageBuild(docker: String, image: String, attempt: Int) {
+        let tries = attempt == 1 ? "" : " (attempt \(attempt))"
+        noteCodexQuotaContainer("Codex quota container image \(image) not found — building it\(tries)")
+        Task { [weak self] in
+            let failure = await CodexQuotaContainer.buildImage(docker: docker)
+            guard let self = self else { return }
+            self.codexQuotaImageBuild.recordBuild(failed: failure != nil, at: Date())
+            if let failure = failure {
+                let retry = formatInterval(
+                    CodexQuotaContainer.ImageBuildState.retryDelay(afterFailures: attempt))
+                self.noteCodexQuotaContainer(
+                    "Codex quota container image build\(tries) failed: \(failure); next retry in \(retry)",
+                    warning: true)
+            } else {
+                self.noteCodexQuotaContainer("Codex quota container image \(image) built")
+                // Do not make the first reading wait a whole cadence.
+                self.lastCodexQuotaContainerRun = nil
+            }
+        }
     }
 
     /// Whether `home` lives under Loom's Codex profile root, i.e. is owned by
@@ -2444,6 +2570,8 @@ class OAuthPoller: ObservableObject {
         // Warmed before the loop so every snapshot-mode row in this pass reads
         // the same report, rather than one probe per account (#230).
         await refreshLoomCodexLiveReadings(for: credentials)
+        // And the peers fetched once per cycle too, not once per account (#320).
+        await refreshCodexPeerReadings(for: credentials)
         await refreshCodexQuotaContainerReadings(for: credentials)
 
         for credential in credentials {
@@ -2470,6 +2598,7 @@ class OAuthPoller: ObservableObject {
         // Self-throttling on its own cadence, so calling it every tick is cheap
         // when it is not due (#230).
         await refreshLoomCodexLiveReadings(for: credentials, environment: environment)
+        await refreshCodexPeerReadings(for: credentials, environment: environment)
         await refreshCodexQuotaContainerReadings(for: credentials, environment: environment)
 
         let now = Date()
@@ -3613,7 +3742,12 @@ class OAuthPoller: ObservableObject {
     /// 0 — an OpenAI account may legitimately report no session window, and
     /// storing 0 there would read downstream as "no session capacity used",
     /// inflating the account's apparent headroom.
-    private func writeSnapshotToDB(accountId: String, snapshot: ProviderUsageSnapshot, observedAt: Date? = nil) {
+    private func writeSnapshotToDB(
+        accountId: String,
+        snapshot: ProviderUsageSnapshot,
+        observedAt: Date? = nil,
+        evaluationNow: Date = Date()
+    ) {
         let windows = snapshot.rateLimit
         writeUsageToDB(
             accountId: accountId,
@@ -3625,7 +3759,8 @@ class OAuthPoller: ObservableObject {
             probeModel: "\(snapshot.provider.rawValue)-usage",
             httpStatus: snapshot.httpStatus,
             namedLimits: windows.named,
-            observedAt: observedAt
+            observedAt: observedAt,
+            evaluationNow: evaluationNow
         )
     }
 
@@ -3649,7 +3784,8 @@ class OAuthPoller: ObservableObject {
         probeModel: String,
         httpStatus: Int,
         namedLimits: [String: RateLimitWindow] = [:],
-        observedAt: Date? = nil
+        observedAt: Date? = nil,
+        evaluationNow: Date = Date()
     ) {
         guard FileManager.default.fileExists(atPath: dbPath) else { return }
 
@@ -3665,25 +3801,80 @@ class OAuthPoller: ObservableObject {
             // tie on a whole second, and the real row (inserted last) wins the
             // `rowid DESC` tiebreak every "newest row" read now carries.
             let nowDate = observedAt ?? Date()
-            let now = ISO8601DateFormatter().string(from: nowDate)
+            // Preserve subsecond observations across every source participating
+            // in the comparison. Whole-second rows keep their canonical `...Z`
+            // spelling via `UsageRecord.preciseISO`.
+            let now = observedAt.map { rawFields["observed_at"] ?? UsageRecord.preciseISO($0) }
+                ?? ISO8601DateFormatter().string(from: nowDate)
+            var supersedesAtSameInstant = false
             if observedAt != nil {
-                let seen = try db.scalar(
-                    "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND timestamp = ? AND is_synthetic = 0",
-                    accountId, now
-                ) as? Int64 ?? 0
-                if seen > 0 { return }
+                // Repeated polls of the same winner are idempotent, and a peer
+                // never displaces a usable local row at the same instant. A
+                // local winner supersedes a mirrored `peer:*` row at `now`, and
+                // any usable reading supersedes rows at `now` whose windows have
+                // all rolled over so display, ranking, and CLI all see it.
+                func hasUsableWindow(
+                    sessionPercent: Double?, weeklyPercent: Double?,
+                    sessionReset: String?, weeklyReset: String?
+                ) -> Bool {
+                    let session = sessionPercent.map {
+                        RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(sessionReset))
+                    }
+                    let weekly = weeklyPercent.map {
+                        RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(weeklyReset))
+                    }
+                    return !RateLimitSnapshot(session: session, weekly: weekly).current(at: evaluationNow).isEmpty
+                }
+
+                let incomingIsPeer = rawFields["source"]?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true
+                let incomingUsable = hasUsableWindow(
+                    sessionPercent: sessionPercent, weeklyPercent: weeklyPercent,
+                    sessionReset: sessionReset, weeklyReset: weeklyReset
+                )
+                let existingStmt = try db.prepare("""
+                    SELECT session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
+                    FROM usage_history
+                    WHERE account_id = ? AND timestamp = ? AND is_synthetic = 0
+                """)
+                var hasAny = false
+                var hasUsablePeer = false
+                var hasUsableNonPeer = false
+                for row in existingStmt.bind(accountId, now) {
+                    hasAny = true
+                    guard hasUsableWindow(
+                        sessionPercent: row[0] as? Double, weeklyPercent: row[1] as? Double,
+                        sessionReset: row[2] as? String, weeklyReset: row[3] as? String
+                    ) else { continue }
+                    let source = OpenAIUsageResponse.storedReadingSource(row[4] as? String)
+                    if source?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true {
+                        hasUsablePeer = true
+                    } else {
+                        hasUsableNonPeer = true
+                        break
+                    }
+                }
+                if hasAny {
+                    if !incomingUsable { return }
+                    if hasUsableNonPeer || (incomingIsPeer && hasUsablePeer) { return }
+                    supersedesAtSameInstant = true
+                }
             }
 
             let primaryPercent = [sessionPercent, weeklyPercent].compactMap { $0 }.max()
 
             // Reset detection: a large drop in the weekly figure means the
             // window rolled over. Only meaningful when this provider actually
-            // reports a weekly window.
-            if let weeklyPercent = weeklyPercent {
+            // reports a weekly window and we are advancing in time (not
+            // superseding a same-instant row or backfilling an older fallback
+            // observation after a newer expired row).
+            if let weeklyPercent = weeklyPercent, !supersedesAtSameInstant {
                 let prevStmt = try db.prepare(
-                    "SELECT primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, timestamp FROM usage_history WHERE account_id = ? ORDER BY timestamp DESC, rowid DESC LIMIT 1"
+                    "SELECT primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, timestamp FROM usage_history WHERE account_id = ? ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
                 )
                 for prev in prevStmt.bind(accountId) {
+                    if let prevDate = UsageRecord.parseISO(prev[4] as? String), prevDate > nowDate {
+                        break
+                    }
                     let prevWeekly = (prev[2] as? Double) ?? 0
                     if prevWeekly - weeklyPercent > 5 {
                         // Bracket the real row, which carries `observedAt`
@@ -3699,10 +3890,9 @@ class OAuthPoller: ObservableObject {
                             prevWeekly, (prev[3] as? Double) ?? 0
                         )
 
-                        let zeroISO = ISO8601DateFormatter().string(from: midpointDate)
                         try db.run(
                             "INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic) VALUES (?, ?, 0, 0, 0, 0, NULL, NULL, NULL, 1)",
-                            accountId, zeroISO
+                            accountId, now
                         )
                     }
                     break

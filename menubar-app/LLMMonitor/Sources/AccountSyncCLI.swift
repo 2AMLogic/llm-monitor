@@ -312,7 +312,7 @@ enum AccountSyncCLI {
             PoolAccountInput(
                 account: account,
                 usage: store.latestUsage[account.id],
-                status: RankingExporter.statusReading(db: db, accountId: account.id).status
+                status: RankingExporter.statusReading(db: db, accountId: account.id, provider: account.provider).status
             )
         }
 

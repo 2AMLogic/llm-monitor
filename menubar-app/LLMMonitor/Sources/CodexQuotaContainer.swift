@@ -74,11 +74,31 @@ struct CodexQuotaContainer: Sendable {
 
     /// The Codex release baked into the built-in image. Bump it here; the tag
     /// carries it, so a new version builds a new image instead of silently
-    /// reusing the old one.
+    /// reusing the old one. Move `codexReleaseSHA256` with it.
     static let codexVersion = "0.171.0"
+
+    /// SHA-256 of the compressed release archive the built-in image downloads
+    /// per architecture (`uname -m`), from the release's asset digests. The
+    /// image verifies its download against the one for its own architecture
+    /// before extracting anything, so a tampered or truncated archive fails
+    /// the build instead of running against a live login (#358).
+    static let codexReleaseSHA256 = (
+        x86_64: "01baa2e47809f8597be5b2f8abd4e4dfe3fb5bcb6e504c2fbaaad97056c15e8d",
+        aarch64: "bcf50b836385e51bd2976ab2bbe92b1b08a1cbe37712eb8dbe378aa78d24871c"
+    )
 
     /// The image this app builds for itself when none is configured.
     static var builtInImage: String { "llm-monitor-codex-quota:\(codexVersion)" }
+
+    /// The arguments that build the built-in image from `dockerfile` on
+    /// stdin: the Codex version and both release digests as build arguments.
+    static let buildArguments = [
+        "build", "-q",
+        "--build-arg", "CODEX_VERSION=\(codexVersion)",
+        "--build-arg", "CODEX_SHA256_X86_64=\(codexReleaseSHA256.x86_64)",
+        "--build-arg", "CODEX_SHA256_AARCH64=\(codexReleaseSHA256.aarch64)",
+        "-t", builtInImage, "-",
+    ]
 
     /// The image to run and whether this app is responsible for building it.
     /// `LLM_MONITOR_CODEX_QUOTA_IMAGE` names any image with `codex` on its
@@ -97,18 +117,39 @@ struct CodexQuotaContainer: Sendable {
     /// release binary for the build host's architecture. Nothing else — no
     /// shell tooling, no workspace, no git. Fed to `docker build -` on stdin,
     /// so there is no build context and nothing on disk to keep in sync.
+    /// The build arguments reach `installScript` as environment variables.
     static let dockerfile = """
     FROM alpine:3.20
     ARG CODEX_VERSION
-    RUN set -eu; apk add --no-cache ca-certificates; \\
-        arch="$(uname -m)"; \\
-        case "$arch" in aarch64|x86_64) ;; *) echo "unsupported architecture: $arch" >&2; exit 1 ;; esac; \\
-        wget -qO- "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-${arch}-unknown-linux-musl.tar.gz" \\
-          | tar -xz -C /usr/local/bin; \\
-        mv "/usr/local/bin/codex-${arch}-unknown-linux-musl" /usr/local/bin/codex; \\
-        chmod 0755 /usr/local/bin/codex
+    ARG CODEX_SHA256_X86_64
+    ARG CODEX_SHA256_AARCH64
+    RUN \(installScript)
     ENTRYPOINT []
 
+    """
+
+    /// The image's one `RUN` step: install the CA certificates, download the
+    /// pinned Codex release for the build's architecture, verify the archive
+    /// against that architecture's digest, and only then extract it (#358).
+    /// On its own so the self-test can run exactly this text.
+    static let installScript = """
+    set -eu; \\
+    arch="$(uname -m)"; \\
+    case "$arch" in \\
+      aarch64) sha="$CODEX_SHA256_AARCH64" ;; \\
+      x86_64) sha="$CODEX_SHA256_X86_64" ;; \\
+      *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \\
+    esac; \\
+    [ -n "$sha" ] || { echo "no release digest pinned for $arch" >&2; exit 1; }; \\
+    apk add --no-cache ca-certificates; \\
+    work="$(mktemp -d)"; \\
+    wget -qO "$work/codex.tar.gz" "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-${arch}-unknown-linux-musl.tar.gz"; \\
+    echo "$sha  $work/codex.tar.gz" > "$work/codex.sha256"; \\
+    sha256sum -c "$work/codex.sha256"; \\
+    tar -xzf "$work/codex.tar.gz" -C /usr/local/bin; \\
+    rm -rf "$work"; \\
+    mv "/usr/local/bin/codex-${arch}-unknown-linux-musl" /usr/local/bin/codex; \\
+    chmod 0755 /usr/local/bin/codex
     """
 
     // MARK: - Runtime resolution
@@ -335,9 +376,7 @@ struct CodexQuotaContainer: Sendable {
     /// (the tail of the builder's stderr, home paths collapsed).
     static func buildImage(docker: String, timeout: TimeInterval = 600) async -> String? {
         guard let result = await SubprocessIO.runCapturing(
-            executable: docker,
-            arguments: ["build", "-q", "--build-arg", "CODEX_VERSION=\(codexVersion)",
-                        "-t", builtInImage, "-"],
+            executable: docker, arguments: buildArguments,
             input: Data(dockerfile.utf8), timeout: timeout
         ) else { return "could not start the container runtime" }
         if result.succeeded { return nil }
@@ -350,6 +389,74 @@ struct CodexQuotaContainer: Sendable {
         let tail = String(decoding: result.stderr.suffix(400), as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return redactHomePaths(inText: tail.isEmpty ? "exit \(status)" : tail)
+    }
+
+    // MARK: - Built-in image build schedule
+
+    /// Whether the built-in image needs building, and when a failed build may
+    /// be tried again (#358).
+    ///
+    /// The build downloads the Codex release, so most failures are transient
+    /// — DNS, a GitHub 5xx, a proxy. One failure used to leave the feature
+    /// off until the app restarted. A failed build is now retried after 30
+    /// minutes, doubling per consecutive failure up to six hours: a broken
+    /// release costs at most four builds a day, and a hiccup heals by itself.
+    /// At most one build runs at a time. Every method takes `now`, so the
+    /// schedule is pure and the self-test drives it with fixed times.
+    struct ImageBuildState: Equatable, Sendable {
+        /// Wait before the first retry; doubled per consecutive failure.
+        static let firstRetryDelay: TimeInterval = 30 * 60
+        static let maximumRetryDelay: TimeInterval = 6 * 60 * 60
+
+        /// What a poll does about the built-in image.
+        enum Inspection: Equatable, Sendable {
+            /// Use the image — found now, or at an earlier poll.
+            case useImage
+            /// Start a build in the background; `attempt` is 1 for the first.
+            case build(attempt: Int)
+            /// A build is running, or a failed one's backoff has not run out.
+            case wait
+        }
+
+        /// The image was found or built. It is not looked for again.
+        private(set) var isReady = false
+        /// A background build has started and not yet finished.
+        private(set) var isBuilding = false
+        /// Consecutive builds that failed since the image was last built or found.
+        private(set) var failures = 0
+        /// Earliest start of the next build; nil when none is pending.
+        private(set) var retryAt: Date?
+
+        /// Delay before the retry that follows `failures` consecutive failures.
+        static func retryDelay(afterFailures failures: Int) -> TimeInterval {
+            guard failures >= 1 else { return 0 }
+            let doublings = min(failures - 1, 4)
+            return min(firstRetryDelay * Double(1 << doublings), maximumRetryDelay)
+        }
+
+        /// Decide a poll's next step. `imageExists` is what the runtime just
+        /// answered for the image.
+        mutating func inspect(imageExists: Bool, at now: Date) -> Inspection {
+            if isReady || imageExists {
+                self = ImageBuildState(isReady: true)
+                return .useImage
+            }
+            if isBuilding { return .wait }
+            if let retryAt, now < retryAt { return .wait }
+            isBuilding = true
+            return .build(attempt: failures + 1)
+        }
+
+        /// Record how the build that `inspect` started has ended.
+        mutating func recordBuild(failed: Bool, at now: Date) {
+            isBuilding = false
+            if failed {
+                failures += 1
+                retryAt = now.addingTimeInterval(Self.retryDelay(afterFailures: failures))
+            } else {
+                self = ImageBuildState(isReady: true)
+            }
+        }
     }
 
     // MARK: - Reconciling the persistent containers
@@ -487,11 +594,8 @@ struct CodexQuotaContainer: Sendable {
 
         /// A cached observation can outlive one or both primary windows.
         func current(at now: Date) -> Self? {
-            func active(_ window: RateLimitWindow) -> Bool { window.resetAt.map { $0 > now } ?? true }
             var reading = self
-            reading.rateLimit.session = rateLimit.session.flatMap { active($0) ? $0 : nil }
-            reading.rateLimit.weekly = rateLimit.weekly.flatMap { active($0) ? $0 : nil }
-            reading.rateLimit.named = rateLimit.named.filter { active($0.value) }
+            reading.rateLimit = rateLimit.current(at: now)
             return reading.rateLimit.isEmpty ? nil : reading
         }
     }

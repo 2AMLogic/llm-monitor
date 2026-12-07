@@ -63,9 +63,20 @@ enum SelfTest {
         ("LoomDaemonBinaryAndWorkspaceResolution", { testLoomDaemonBinaryAndWorkspaceResolution() }),
         ("LoomLiveCheckSpawnAgainstStub", { testLoomLiveCheckSpawnAgainstStub() }),
         ("LoomLiveReadingPreferredOnlyWhenNewer", { testLoomLiveReadingPreferredOnlyWhenNewer() }),
+        ("CodexPeerHostResolution", { testCodexPeerHostResolution() }),
+        ("CodexPeerReadingsDocument", { testCodexPeerReadingsDocument() }),
+        ("CodexPeerFetchAgainstStub", { testCodexPeerFetchAgainstStub() }),
+        ("CodexPeerReadingPreferredOnlyWhenNewer", { testCodexPeerReadingPreferredOnlyWhenNewer() }),
+        ("CodexPeerExpiryPrecisionAndTiePrecedence", { testCodexPeerExpiryPrecisionAndTiePrecedence() }),
+        ("CodexPeerLongHistoryFallback", { testCodexPeerLongHistoryFallback() }),
+        ("CodexReadingsVerbDocument", { testCodexReadingsVerbDocument() }),
+        ("ExistingDatabasePathNeverMigrates", { testExistingDatabasePathNeverMigrates() }),
         ("CodexQuotaContainerRules", { testCodexQuotaContainerRules() }),
         ("CodexQuotaContainerFirstLogin", { testCodexQuotaContainerFirstLogin() }),
         ("CodexQuotaContainerProbeAgainstStub", { testCodexQuotaContainerProbeAgainstStub() }),
+        ("CodexQuotaContainerImageBuildSchedule", { testCodexQuotaContainerImageBuildSchedule() }),
+        ("CodexQuotaContainerImageBuildRetryAgainstStub", { testCodexQuotaContainerImageBuildRetryAgainstStub() }),
+        ("CodexQuotaContainerReleaseDigest", { testCodexQuotaContainerReleaseDigest() }),
         ("CodexListSnapshotSummary", { testCodexListSnapshotSummary() }),
         ("ClaudeTokenFileScanning", { testClaudeTokenFileScanning() }),
         ("ClaudeTokenTargetAndAccountsEnv", { testClaudeTokenTargetAndAccountsEnv() }),
@@ -110,6 +121,7 @@ enum SelfTest {
         ("FullHistoryDecimationMatchesLoadHistory", { testFullHistoryDecimationMatchesLoadHistory() }),
         ("FullHistoryDecimationAlwaysKeepsNilWeeklyPercent", { testFullHistoryDecimationAlwaysKeepsNilWeeklyPercent() }),
         ("ProviderTotals", { testProviderTotals() }),
+        ("HistoryOrdersMixedPrecision", { testHistoryOrdersMixedPrecision() }),
         ("HistoryCutoffExcludesOlderRows", { testHistoryCutoffExcludesOlderRows() }),
         ("TokenHistoryRoundTripAndCutoff", { testTokenHistoryRoundTripAndCutoff() }),
         ("UnattributedTokenDataFallsBackToHostTotal", { testUnattributedTokenDataFallsBackToHostTotal() }),
@@ -179,6 +191,7 @@ enum SelfTest {
         ("AccountSyncPullImportsPeerBundle", { testAccountSyncPullImportsPeerBundle() }),
         ("AccountSyncPullRejectsUndecodableBodyWithoutEchoingIt", { testAccountSyncPullRejectsUndecodableBodyWithoutEchoingIt() }),
         ("PipeDrainDeliversEOFAfterChildWriteThenExit", { testPipeDrainDeliversEOFAfterChildWriteThenExit() }),
+        ("RunCapturingReturnsOutputHeldOpenByDescendant", { testRunCapturingReturnsOutputHeldOpenByDescendant() }),
         ("MergeDuplicateAccountsSharingEmail", { testMergeDuplicateAccountsSharingEmail() }),
         ("AccountDeletionRemovesCredentials", { testAccountDeletionRemovesCredentials() }),
         ("PurgeOrphanedCredentialsMigration", { testPurgeOrphanedCredentialsMigration() }),
@@ -484,6 +497,28 @@ enum SelfTest {
         try Data(body.utf8).write(to: URL(fileURLWithPath: path))
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
         return path
+    }
+
+    /// Runs `script` under `/bin/sh` with exactly `environment`, and returns
+    /// its exit status with stdout and stderr merged.
+    private static func runShell(
+        _ script: String, environment: [String: String]
+    ) -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", script]
+        process.environment = environment
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        do {
+            try process.run()
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
     // MARK: - Account name ordering
@@ -2706,8 +2741,10 @@ enum SelfTest {
             expectEqual(weeklyRows().last?.0, snapshotISO, "…and the row keeps the snapshot's own timestamp")
 
             // 2. A newer live reading wins, and carries its own observation time.
-            let liveAt = snapshotAt.addingTimeInterval(3600)
-            let liveISO = ISO8601DateFormatter().string(from: liveAt)
+            // Distinct observations within one second must survive the timestamp dedup.
+            let observationSecond = ISO8601DateFormatter().string(from: snapshotAt.addingTimeInterval(3600))
+            let liveISO = observationSecond.replacingOccurrences(of: "Z", with: ".250Z")
+            let liveAt = UsageRecord.parseISO(liveISO)!
             poller.setLoomCodexLiveReadings(["agent-1": reading(at: liveAt, weekly: 61)])
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(weeklyRows().last?.1, 61, "a newer live reading is preferred over the snapshot")
@@ -2748,15 +2785,19 @@ enum SelfTest {
             poller.setCodexQuotaContainerReading(quota(at: liveAt.addingTimeInterval(-60), weekly: 9), home: profileHome)
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(weeklyRows().last?.1, 61, "an older quota-container reading never displaces a newer one")
-            let quotaAt = liveAt.addingTimeInterval(1800)
+            let quotaISO = observationSecond.replacingOccurrences(of: "Z", with: ".750Z")
+            let quotaAt = UsageRecord.parseISO(quotaISO)!
             poller.setCodexQuotaContainerReading(quota(at: quotaAt, weekly: 88), home: profileHome)
             poller.setCodexQuotaContainerReading(quota(at: quotaAt, weekly: 21), home: "/p/\u{e9}")
             expect(poller.codexQuotaContainerReading(home: "/p/e\u{301}") == nil,
                    "a byte-distinct home cannot inherit another home's cached reading")
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(weeklyRows().last?.1, 88, "the newest of the three sources is the quota container")
-            expectEqual(weeklyRows().last?.0, ISO8601DateFormatter().string(from: quotaAt),
+            expectEqual(weeklyRows().last?.0, quotaISO,
                         "…and the row carries the container probe's own timestamp")
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(weeklyRows().map { $0.0 }, [snapshotISO, liveISO, quotaISO],
+                        "each distinct observation is stored once after polling the same container reading again")
             expectEqual(try! openDatabase(dbPath).scalar(
                 "SELECT plan FROM accounts WHERE id = 'acct-agent-1'") as? String,
                 "promax", "the container reading supplies the plan the live check cannot")
@@ -2910,8 +2951,8 @@ enum SelfTest {
                     home: home.path, stored: store.latestStoredCodexReading(accountId: "acct-agent-1"), now: now
                 )
                 expect(rolledOverOnly.contains("43.7d ago") && rolledOverOnly.contains("via rollout snapshot")
-                       && rolledOverOnly.contains("has rolled over; usage unknown"),
-                       "rolled-over rollout alone reports age, source, and unknown usage")
+                       && rolledOverOnly.contains("has rolled over · inactive on this host"),
+                       "rolled-over rollout alone reports age, source, and inactivity")
 
                 // A fresh quota-container reading stored in usage.db supersedes the rolled-over rollout.
                 let containerAt = now.addingTimeInterval(-300)
@@ -2982,8 +3023,8 @@ enum SelfTest {
                 )
                 let expiredSummary = CodexCLI.snapshotSummary(home: emptyHome, stored: expiredStored, now: now)
                 expect(expiredSummary.contains("2.0d ago") && expiredSummary.contains("via quota container")
-                       && expiredSummary.contains("has rolled over; usage unknown"),
-                       "fully rolled-over stored reading reports usage unknown instead of expired percentages")
+                       && expiredSummary.contains("has rolled over · inactive on this host"),
+                       "fully rolled-over stored reading reports inactivity and its last source")
 
                 // A newer stored reading whose only window has expired must not hide an
                 // older stored reading whose weekly window is still running (DB-level).
@@ -3530,6 +3571,301 @@ enum SelfTest {
         }
     }
 
+    /// The retry schedule of a failed built-in-image build, driven with fixed
+    /// times (#358): 30 minutes after the first failure, doubling per
+    /// consecutive failure to a six-hour cap, one build at a time, and a
+    /// clean slate once the image is built or found.
+    private static func testCodexQuotaContainerImageBuildSchedule() {
+        typealias Schedule = CodexQuotaContainer.ImageBuildState
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let minute: TimeInterval = 60
+        let hour: TimeInterval = 3600
+        expectEqual((1...6).map { Schedule.retryDelay(afterFailures: $0) },
+                    [30 * minute, hour, 2 * hour, 4 * hour, 6 * hour, 6 * hour],
+                    "a failed build is retried after 30 min, doubling per consecutive failure to a six-hour cap")
+        expectEqual(Schedule.retryDelay(afterFailures: 500), 6 * hour, "the cap holds however many failures pile up")
+
+        var state = Schedule()
+        expectEqual(state.inspect(imageExists: false, at: start), .build(attempt: 1),
+                    "a missing image is built on the first look")
+        expectEqual(state.inspect(imageExists: false, at: start.addingTimeInterval(hour)), .wait,
+                    "a second build never starts beside one in flight")
+        state.recordBuild(failed: true, at: start)
+        expectEqual(state.failures, 1, "the first failure is counted")
+        expectEqual(state.retryAt, start.addingTimeInterval(30 * minute), "…and schedules the first retry 30 minutes out")
+        expectEqual(state.inspect(imageExists: false, at: start.addingTimeInterval(30 * minute - 1)), .wait,
+                    "the instant before a backoff expires still waits")
+        expectEqual(state.inspect(imageExists: false, at: start.addingTimeInterval(30 * minute)), .build(attempt: 2),
+                    "the first poll at the deadline retries")
+
+        var now = start.addingTimeInterval(30 * minute)
+        for (index, wait) in [hour, 2 * hour, 4 * hour, 6 * hour, 6 * hour].enumerated() {
+            let attempt = index + 2
+            state.recordBuild(failed: true, at: now)
+            expectEqual(state.failures, attempt, "failure \(attempt) is counted")
+            expectEqual(state.retryAt, now.addingTimeInterval(wait), "failure \(attempt) delays the next retry as scheduled")
+            expectEqual(state.inspect(imageExists: false, at: now.addingTimeInterval(wait - 1)), .wait,
+                        "failure \(attempt): one second before the deadline waits")
+            expectEqual(state.inspect(imageExists: false, at: now.addingTimeInterval(wait)), .build(attempt: attempt + 1),
+                        "failure \(attempt): the first poll at the deadline retries")
+            now = now.addingTimeInterval(wait)
+        }
+
+        var found = Schedule()
+        _ = found.inspect(imageExists: true, at: now)
+        expectEqual(state.inspect(imageExists: true, at: now), .useImage,
+                    "an image found while a retry is pending is used by that poll")
+        expectEqual(state, found, "…and clears the failures and the pending retry")
+        expectEqual(state.inspect(imageExists: false, at: now), .useImage, "a ready image is not looked for again")
+
+        var recovering = Schedule()
+        _ = recovering.inspect(imageExists: false, at: start)
+        recovering.recordBuild(failed: true, at: start)
+        _ = recovering.inspect(imageExists: false, at: start.addingTimeInterval(30 * minute))
+        recovering.recordBuild(failed: false, at: start.addingTimeInterval(30 * minute + 60))
+        expectEqual(recovering, found, "a retried build that succeeds clears the schedule")
+        expectEqual(recovering.inspect(imageExists: false, at: start), .useImage, "…so the next poll uses the image")
+    }
+
+    /// Drives the poller against a Docker stub whose first build fails: a
+    /// failed build of the built-in image is retried on the first poll after
+    /// its backoff and never beside a build already running, and a built or
+    /// found image is used by the next poll (#358).
+    private static func testCodexQuotaContainerImageBuildRetryAgainstStub() {
+        withSelfTestTempDir("image-build") { dir in
+            do {
+                let log = dir.appendingPathComponent("docker.log").path
+                let listing = dir.appendingPathComponent("listing").path
+                let built = dir.appendingPathComponent("image-built").path
+                let buildFails = dir.appendingPathComponent("build-fails").path
+                let holdBuild = dir.appendingPathComponent("hold-build").path
+                let profileRoot = dir.appendingPathComponent("profiles").path
+                let home = dir.appendingPathComponent("profiles/agent-1").path
+                try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+                try Data(#"{"tokens":{"account_id":"agent-1"}}"#.utf8)
+                    .write(to: URL(fileURLWithPath: home).appendingPathComponent("auth.json"))
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                UsageStore(dbPath: dbPath).ensureDatabase()
+                let poller = OAuthPoller(dbPath: dbPath)
+                expectEqual(poller.syncCodexProfiles(root: profileRoot), 1, "the test profile registers")
+                let owner = CodexQuotaContainer.installation(in: dir)?.ownerID.uuidString ?? ""
+                let oneLine: (String) -> String = { $0.replacingOccurrences(of: "\n", with: "") }
+                let rateLimits = oneLine(codexRateLimitsFixture).replacingOccurrences(
+                    of: "1785967226", with: String(Int(Date().addingTimeInterval(86400).timeIntervalSince1970)))
+                let provisioned = "abc123\tllm-monitor-codex-quota-agent-1\trunning\t"
+                    + "\(CodexQuotaContainer.builtInImage)\t\(home)\t\(owner)"
+                let docker = try writeStub(in: dir, name: "docker", body: """
+                    #!/bin/sh
+                    echo "$*" >> '\(log)'
+                    case "$1" in
+                      ps) [ "$2" = "-a" ] || exit 1; cat '\(listing)' ;;
+                      image) [ -f '\(built)' ] ;;
+                      build) cat > /dev/null
+                             while [ -f '\(holdBuild)' ]; do sleep 0.05; done
+                             [ ! -f '\(buildFails)' ] && touch '\(built)' ;;
+                      container) [ "$2" = inspect ] && [ "$5" = abc123 ] || exit 1
+                                 echo '\(CodexQuotaContainer.builtInImage)' ;;
+                      run) echo '\(provisioned)' > '\(listing)'; echo abc123 ;;
+                      exec) [ "$3" = abc123 ] || exit 1
+                            echo '{"id":1,"result":{"userAgent":"stub"}}'
+                            echo '{"id":2,"result":\(oneLine(codexAccountFixture))}'
+                            echo '{"id":3,"result":\(rateLimits)}'
+                            cat > /dev/null ;;
+                      *) exit 1 ;;
+                    esac
+                    """)
+                let environment = ["LLM_MONITOR_DOCKER_BIN": docker, "LLM_MONITOR_CODEX_QUOTA_CONTAINER": "1"]
+
+                @MainActor func refresh(_ poller: OAuthPoller, force: Bool = true, now: Date = Date()) -> Int {
+                    var measured: Int?
+                    let task = Task {
+                        measured = await poller.refreshCodexQuotaContainerReadings(
+                            for: poller.loadActiveCredentials(), force: force, environment: environment, now: now)
+                    }
+                    let deadline = Date().addingTimeInterval(30)
+                    while measured == nil && Date() < deadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                    }
+                    if measured == nil { task.cancel() }
+                    return measured ?? -1
+                }
+                func calls(_ command: String) throws -> Int {
+                    try String(contentsOfFile: log, encoding: .utf8).split(whereSeparator: \.isNewline)
+                        .filter { $0.hasPrefix(command) }.count
+                }
+                func waitForBuildCalls(_ minimum: Int) throws -> Int {
+                    let deadline = Date().addingTimeInterval(30)
+                    var count = try calls("build ")
+                    while count < minimum && Date() < deadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                        count = try calls("build ")
+                    }
+                    return count
+                }
+                @MainActor func settleBuild() {
+                    let deadline = Date().addingTimeInterval(30)
+                    while poller.codexQuotaImageBuild.isBuilding, Date() < deadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                    }
+                }
+
+                // No containers yet; `docker ps` must still answer successfully.
+                try Data().write(to: URL(fileURLWithPath: listing))
+                let start = Date()
+                try Data().write(to: URL(fileURLWithPath: buildFails))
+                try Data().write(to: URL(fileURLWithPath: holdBuild))
+                expectEqual(refresh(poller), 0, "a missing built-in image starts a background build and measures nothing yet")
+                expectEqual(try waitForBuildCalls(1), 1, "the image is built in the background")
+                expectEqual(refresh(poller), 0, "a poll while the build runs measures nothing")
+                expectEqual(try calls("build "), 1, "only one build runs at a time")
+                try FileManager.default.removeItem(atPath: holdBuild)
+                settleBuild()
+                expectEqual(poller.codexQuotaImageBuild.failures, 1, "the failed build is recorded")
+                let retryAt = poller.codexQuotaImageBuild.retryAt ?? start
+                expect(retryAt >= start.addingTimeInterval(CodexQuotaContainer.ImageBuildState.firstRetryDelay),
+                       "the retry is scheduled 30 minutes after the failure")
+                expectEqual(refresh(poller, now: retryAt.addingTimeInterval(-1)), 0,
+                            "a poll one second before the backoff expires measures nothing")
+                expectEqual(try calls("build "), 1, "…and starts no second build")
+                try FileManager.default.removeItem(atPath: buildFails)
+                expectEqual(refresh(poller, now: retryAt), 0, "the first poll at the backoff retries the build")
+                expectEqual(try waitForBuildCalls(2), 2, "…exactly once more")
+                settleBuild()
+                expect(poller.codexQuotaImageBuild.isReady, "the retried build succeeded")
+                expectEqual(refresh(poller, force: false), 1, "a successful build lets the very next poll, unforced, measure")
+                expectEqual(try calls("build "), 2, "…without building again")
+                expectEqual(try calls("image "), 4, "a ready image is not looked for again")
+
+                let late = OAuthPoller(dbPath: dbPath)
+                expectEqual(refresh(late), 1, "an image found by a poll's inspection is used by that same poll")
+                expectEqual(try calls("build "), 2, "…with no build of its own")
+            } catch {
+                checks += 1
+                failures.append("image-build retry test threw: \(error)")
+            }
+        }
+    }
+
+    /// The built-in image's install step (#358): it checks the Codex release
+    /// archive against the digest pinned for the build's architecture before
+    /// extracting anything, and a missing or mismatching digest fails the
+    /// build. The script runs under the host's `/bin/sh` with every command
+    /// that touches the system stubbed; only the hashing is real.
+    private static func testCodexQuotaContainerReleaseDigest() {
+        // The `codex-<arch>-unknown-linux-musl.tar.gz` assets of the release
+        // `codexVersion` names, from GitHub's release metadata.
+        let releaseDigests = [
+            "x86_64": "01baa2e47809f8597be5b2f8abd4e4dfe3fb5bcb6e504c2fbaaad97056c15e8d",
+            "aarch64": "bcf50b836385e51bd2976ab2bbe92b1b08a1cbe37712eb8dbe378aa78d24871c",
+        ]
+        expectEqual(CodexQuotaContainer.codexReleaseSHA256.x86_64, releaseDigests["x86_64"],
+                    "the x86_64 release digest is pinned beside the version")
+        expectEqual(CodexQuotaContainer.codexReleaseSHA256.aarch64, releaseDigests["aarch64"],
+                    "the aarch64 release digest is pinned beside the version")
+        for (arch, digest) in releaseDigests {
+            expect(CodexQuotaContainer.buildArguments.contains("CODEX_SHA256_\(arch.uppercased())=\(digest)"),
+                   "the build passes the \(arch) digest as an argument")
+        }
+        expect(CodexQuotaContainer.dockerfile.contains("RUN \(CodexQuotaContainer.installScript)"),
+               "the image runs exactly the script under test")
+
+        withSelfTestTempDir("release-digest") { dir in
+            do {
+                let fm = FileManager.default
+                // The image's `sha256sum` is BusyBox's. The host has coreutils',
+                // or on macOS only `shasum`.
+                let hasher: String
+                if fm.isExecutableFile(atPath: "/usr/bin/sha256sum") {
+                    hasher = "/usr/bin/sha256sum"
+                } else if fm.isExecutableFile(atPath: "/usr/bin/shasum") {
+                    hasher = "/usr/bin/shasum -a 256"
+                } else {
+                    expect(false, "the host has no tool to hash with, so the install step cannot be exercised")
+                    return
+                }
+                let calls = dir.appendingPathComponent("calls").path
+                let bin = dir.appendingPathComponent("bin")
+                try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+                _ = try writeStub(in: bin, name: "uname", body: """
+                    #!/bin/sh
+                    echo "$ARCH"
+                    """)
+                _ = try writeStub(in: bin, name: "apk", body: "#!/bin/sh\nexit 0\n")
+                _ = try writeStub(in: bin, name: "wget", body: """
+                    #!/bin/sh
+                    echo "wget $3" >> '\(calls)'
+                    printf 'llm-monitor release archive fixture\\n' > "$2"
+                    """)
+                _ = try writeStub(in: bin, name: "sha256sum", body: """
+                    #!/bin/sh
+                    [ "$1" = "-c" ] || exit 2
+                    echo "sha256sum" >> '\(calls)'
+                    cat "$2" >> '\(calls)'
+                    actual=$(\(hasher) "$(cut -d' ' -f3- "$2")")
+                    [ "$(cut -d' ' -f1 "$2")" = "${actual%% *}" ]
+                    """)
+                for command in ["tar", "mv", "chmod"] {
+                    _ = try writeStub(in: bin, name: command, body: """
+                        #!/bin/sh
+                        echo "\(command) $*" >> '\(calls)'
+                        """)
+                }
+
+                // SHA-256 of what the `wget` stub writes.
+                let fixtureDigest = "a8c83edcb5530608cdbc29e47744805445fed28cc367546f85faf942c465b4fa"
+                @MainActor func install(
+                    arch: String, x86_64: String?, aarch64: String?
+                ) -> (status: Int32, calls: [String]) {
+                    try? fm.removeItem(atPath: calls)
+                    var environment = [
+                        "PATH": "\(bin.path):/usr/bin:/bin",
+                        "ARCH": arch,
+                        "CODEX_VERSION": CodexQuotaContainer.codexVersion,
+                    ]
+                    environment["CODEX_SHA256_X86_64"] = x86_64
+                    environment["CODEX_SHA256_AARCH64"] = aarch64
+                    let result = runShell(CodexQuotaContainer.installScript, environment: environment)
+                    let lines = ((try? String(contentsOfFile: calls, encoding: .utf8)) ?? "")
+                        .split(separator: "\n").map(String.init)
+                    return (result.status, lines)
+                }
+
+                let version = CodexQuotaContainer.codexVersion
+                for (arch, digest) in releaseDigests {
+                    let mismatch = install(arch: arch, x86_64: releaseDigests["x86_64"], aarch64: releaseDigests["aarch64"])
+                    expect(mismatch.calls.contains(
+                        "wget https://github.com/openai/codex/releases/download/rust-v\(version)/codex-\(arch)-unknown-linux-musl.tar.gz"),
+                        "\(arch): the archive for the build's architecture is the one downloaded")
+                    expect(mismatch.calls.contains("sha256sum") && mismatch.calls.contains { $0.hasPrefix("\(digest)  ") },
+                           "\(arch): the digest selected for that architecture is the one the archive is checked against")
+                    expect(mismatch.status != 0 && !mismatch.calls.contains { $0.hasPrefix("tar ") },
+                           "\(arch): bytes that do not match the digest fail the build before anything is extracted")
+                }
+
+                let matching = install(arch: "x86_64", x86_64: fixtureDigest, aarch64: releaseDigests["aarch64"])
+                expect(matching.status == 0, "bytes that match the digest pass verification (exit \(matching.status))")
+                expect(matching.calls.contains { $0.hasPrefix("tar -xzf ") && $0.hasSuffix(" -C /usr/local/bin") },
+                       "…and only then is the archive extracted")
+                expect(matching.calls.contains("mv /usr/local/bin/codex-x86_64-unknown-linux-musl /usr/local/bin/codex")
+                        && matching.calls.contains("chmod 0755 /usr/local/bin/codex"),
+                       "the extracted binary is installed as codex")
+
+                let missing = install(arch: "x86_64", x86_64: nil, aarch64: releaseDigests["aarch64"])
+                expect(missing.status != 0 && !missing.calls.contains { $0.hasPrefix("wget ") },
+                       "an architecture without a pinned digest fails before anything is downloaded")
+                let empty = install(arch: "aarch64", x86_64: releaseDigests["x86_64"], aarch64: "")
+                expect(empty.status != 0 && !empty.calls.contains { $0.hasPrefix("tar ") },
+                       "an empty digest fails the build")
+                let unsupported = install(arch: "armv7l", x86_64: releaseDigests["x86_64"], aarch64: releaseDigests["aarch64"])
+                expect(unsupported.status != 0 && !unsupported.calls.contains { $0.hasPrefix("wget ") },
+                       "an architecture without a release fails before anything is downloaded")
+            } catch {
+                checks += 1
+                failures.append("release digest test threw: \(error)")
+            }
+        }
+    }
+
     /// `runBlocking`'s counterpart for the live check, whose result type is a
     /// `LoomAccountsCheck.Report?` rather than a `ProviderUsageSnapshot`.
     private static func runBlockingReport(
@@ -3551,6 +3887,1025 @@ enum SelfTest {
     private final class ReportBox: @unchecked Sendable {
         var report: LoomAccountsCheck.Report?
     }
+
+    /// `runBlockingReport`'s counterpart for the peer fetch, whose result type
+    /// is a `CodexPeerReadings.Document?`.
+    private static func runBlockingDocument(
+        _ operation: @escaping @Sendable () async -> CodexPeerReadings.Document?
+    ) -> CodexPeerReadings.Document? {
+        let box = DocumentBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached {
+            box.document = await operation()
+            semaphore.signal()
+        }
+        guard semaphore.wait(timeout: .now() + 60) == .success else { return nil }
+        return box.document
+    }
+
+    /// `@unchecked Sendable` on the same basis as `ReportBox`.
+    private final class DocumentBox: @unchecked Sendable {
+        var document: CodexPeerReadings.Document?
+    }
+
+    // MARK: Codex peer readings (#320)
+
+    /// Peer-list resolution: empty by default (nothing changes for a host that
+    /// never configured peers), `$LLM_MONITOR_CODEX_PEERS` replacing the file,
+    /// and the file's comment/blank-line/indentation/dedupe rules.
+    private static func testCodexPeerHostResolution() {
+        expectEqual(CodexPeerReadings.resolveHosts(environment: [:], dbDirectory: nil), [],
+                    "no configuration at all is an empty peer list, not an error")
+        expectEqual(CodexPeerReadings.resolveHosts(environment: [:], dbDirectory: "/nonexistent-dir-xyz"), [],
+                    "a missing peers file is an empty list, never an error")
+        expectEqual(
+            CodexPeerReadings.resolveHosts(
+                environment: [CodexPeerReadings.peersEnvKey: "worker-1, worker-2 worker-1\nworker-3"],
+                dbDirectory: nil),
+            ["worker-1", "worker-2", "worker-3"],
+            "the env list splits on commas and whitespace and keeps the first occurrence of a duplicate")
+        expectEqual(
+            CodexPeerReadings.resolveHosts(environment: [CodexPeerReadings.peersEnvKey: "   "], dbDirectory: nil),
+            [], "a whitespace-only env value is not a peer list")
+        expectEqual(
+            CodexPeerReadings.resolveHosts(environment: [CodexPeerReadings.peersEnvKey: "worker-9"], dbDirectory: "/tmp"),
+            ["worker-9"], "the env override replaces the file entirely rather than merging with it")
+
+        withSelfTestTempDir("peers") { dir in
+            let path = dir.appendingPathComponent(CodexPeerReadings.peersFileBaseName).path
+            _ = FileManager.default.createFile(atPath: path, contents: Data("""
+                # Loom worker pool — one ssh host per line
+                worker-1
+                  worker-2   # inline comment
+                #worker-disabled
+                worker-1
+
+                """.utf8))
+            expectEqual(
+                CodexPeerReadings.resolveHosts(environment: [:], dbDirectory: dir.path),
+                ["worker-1", "worker-2"],
+                "the file: full-line and inline comments, blank lines, indentation, dedupe")
+        }
+    }
+
+    /// The peer wire document: decode tolerance (nameless rows skipped,
+    /// duration drives the kind, rolled-over windows dropped), the failure
+    /// shapes (undecodable, empty-but-valid), the encode → decode round trip,
+    /// and the poller's choice among peers as their windows expire.
+    private static func testCodexPeerReadingsDocument() {
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        let ahead = iso.string(from: now.addingTimeInterval(3600))
+        let behind = iso.string(from: now.addingTimeInterval(-3600))
+        let document = """
+            {"schema":\(CodexPeerReadings.schemaVersion),"generated_at":"\(iso.string(from: now.addingTimeInterval(-30)))",
+             "readings":[
+               {"profile":"agent-1","observed_at":"\(iso.string(from: now.addingTimeInterval(-60)))","plan":"pro",
+                "windows":[{"kind":"5h","used_percent":12.0,"duration_seconds":18000,"reset_at":"\(ahead)"},
+                           {"kind":"7d","used_percent":43.0,"reset_at":"\(ahead)"}]},
+               {"profile":"agent-2","observed_at":"\(iso.string(from: now.addingTimeInterval(-60)))",
+                "windows":[{"kind":"7d","used_percent":90.0,"reset_at":"\(behind)"}]},
+               {"profile":"","observed_at":"\(ahead)","windows":[]}
+             ]}
+            """
+        guard let decoded = CodexPeerReadings.decode(Data(document.utf8), host: "worker-3", now: now) else {
+            expect(false, "a well-formed peer document decodes"); return
+        }
+        expectEqual(decoded.readings.count, 2, "a nameless row is skipped; a windowless-but-named one is kept")
+        let agent1 = decoded.readings.first { $0.profile == "agent-1" }
+        expect(agent1?.host == "worker-3", "the fetcher tags each reading with the peer it came from")
+        expectEqual(agent1?.rateLimit.session?.usedPercent, 12,
+                    "duration_seconds drives the kind: 18000s files as the session bucket")
+        expectEqual(agent1?.rateLimit.weekly?.usedPercent, 43,
+                    "the kind key falls back to the bucket when no duration is carried")
+        expect(agent1?.rateLimit.weekly?.resetAt != nil, "reset instants survive the decode")
+        expectEqual(agent1?.plan, "pro", "the plan name rides the wire")
+        expect(agent1?.hasMeasurement == true, "a row with live windows is a measurement")
+        let agent2 = decoded.readings.first { $0.profile == "agent-2" }
+        expect(agent2?.hasMeasurement == false,
+               "a row whose only window has rolled over measured nothing — never treated as a reading")
+
+        let undated = #"{"schema":1,"generated_at":"\#(iso.string(from: now))","readings":[{"profile":"a","windows":[{"kind":"7d","used_percent":95.0}]},{"profile":"b","observed_at":"garbage","windows":[{"kind":"7d","used_percent":95.0}]}]}"#
+        expectEqual(CodexPeerReadings.decode(Data(undated.utf8), host: "h", now: now)?.readings.count, 0,
+                    "a row with a missing or malformed observed_at is skipped, never stamped with the clock")
+        expect(CodexPeerReadings.decode(Data("not json".utf8), host: "h", now: now) == nil,
+               "undecodable output is not a document")
+        expect(CodexPeerReadings.decode(Data(#"{"schema":1,"readings":[]}"#.utf8), host: "h", now: now) != nil,
+               "an empty readings array is a valid, empty document — a peer with no Codex pool")
+
+        let reading = CodexPeerReadings.Reading(
+            profile: "agent-1", observedAt: now.addingTimeInterval(-60), plan: "pro",
+            rateLimit: RateLimitSnapshot(
+                session: RateLimitWindow(kind: .session, usedPercent: 12, resetAt: now.addingTimeInterval(3600)),
+                weekly: RateLimitWindow(kind: .weekly, usedPercent: 43, resetAt: now.addingTimeInterval(3 * 86400))))
+        let roundTripped = CodexPeerReadings.decode(
+            CodexPeerReadings.encodeDocument(readings: [reading], generatedAt: now),
+            host: "worker-1", now: now)
+        expectEqual(roundTripped?.readings.count, 1, "encode → decode round trips the row")
+        expectEqual(roundTripped?.readings.first?.rateLimit.session?.usedPercent, 12, "…with the session figure")
+        expectEqual(roundTripped?.readings.first?.rateLimit.weekly?.usedPercent, 43, "…and the weekly figure")
+        expect(roundTripped?.readings.first?.rateLimit.weekly?.resetAt != nil, "…and the reset instant")
+
+        let poller = OAuthPoller(dbPath: ":memory:")
+        poller.setCodexPeerReadings([
+            reading,
+            CodexPeerReadings.Reading(
+                profile: "agent-1", observedAt: now.addingTimeInterval(-120), plan: nil,
+                rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 5))),
+            CodexPeerReadings.Reading(
+                profile: "agent-2", observedAt: now, plan: nil,
+                rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 7))),
+            CodexPeerReadings.Reading(profile: "agent-3", observedAt: now, plan: nil,
+                                      rateLimit: RateLimitSnapshot()),
+        ])
+        expectEqual(poller.codexPeerReading(home: "agent-1", now: now)?.rateLimit.weekly?.usedPercent, 43,
+                    "the newest usable peer wins")
+        expectEqual(poller.codexPeerReading(home: "agent-2", now: now)?.rateLimit.weekly?.usedPercent, 7,
+                    "another profile keeps its own reading")
+        expect(poller.codexPeerReading(home: "agent-3", now: now) == nil, "an unmeasured row does not compete")
+        let afterReset = now.addingTimeInterval(4 * 86400)
+        expectEqual(poller.codexPeerReading(home: "agent-1", now: afterReset)?.rateLimit.weekly?.usedPercent, 5,
+                    "after the newer peer's windows reset the older usable peer wins")
+    }
+
+    /// The fetch, against a stub `ssh` (never a real connection): argv shape,
+    /// stderr noise ignored, the host tagged onto each reading, and the
+    /// failure shapes — garbage output, spawn failure — falling back to nil.
+    /// The request carries only the read-only verb: no home path, no bundle,
+    /// nothing credential-shaped ever leaves this host.
+    private static func testCodexPeerFetchAgainstStub() {
+        withSelfTestTempDir("peer-fetch") { dir in
+            do {
+                let now = Date()
+                let iso = ISO8601DateFormatter()
+                let payload = """
+                    {"schema":\(CodexPeerReadings.schemaVersion),
+                     "generated_at":"\(iso.string(from: now.addingTimeInterval(-30)))",
+                     "readings":[{"profile":"agent-1","observed_at":"\(iso.string(from: now.addingTimeInterval(-60)))",
+                       "windows":[{"kind":"7d","used_percent":61.0,"reset_at":"\(iso.string(from: now.addingTimeInterval(3 * 86400)))"}]}]}
+                    """
+                let oneLine = payload.replacingOccurrences(of: "\n", with: " ")
+                let argvFile = dir.appendingPathComponent("ssh-argv").path
+                let homePath = "/home/someone/.loom/codex-profiles/agent-1"
+                let ssh = try writeStub(in: dir, name: "ssh", body: """
+                    #!/bin/sh
+                    printf '%s\\n' "$*" > \(argvFile)
+                    echo 'banner noise on stderr' >&2
+                    echo '\(oneLine)'
+                    """)
+
+                // Resolved through the same environment seam `accounts push`
+                // uses (`remoteSyncTestEnvironment`), so the override key the
+                // poller's refresh hands to the resolver is the one proven here.
+                guard let resolved = AccountSyncRemote.resolveSSHBinary(
+                    environment: remoteSyncTestEnvironment(ssh: ssh)) else {
+                    expect(false, "the ssh override resolves the stub"); return
+                }
+                guard let document = runBlockingDocument({
+                    await CodexPeerReadings.run(
+                        host: "worker-3", sshBinary: resolved, timeout: 20, now: now)
+                }) else {
+                    expect(false, "a stub printing the document on stdout is read (stderr noise ignored)"); return
+                }
+                expectEqual(document.readings.count, 1, "the peer's reading decodes")
+                expectEqual(document.readings.first?.host, "worker-3", "…tagged with the peer it came from")
+                expectEqual(document.readings.first?.rateLimit.weekly?.usedPercent, 61, "…with its weekly figure")
+
+                let argv = (try? String(contentsOfFile: argvFile, encoding: .utf8)) ?? ""
+                expect(argv.contains("BatchMode=yes"), "the fetch runs ssh in batch mode; argv was: \(argv)")
+                expect(argv.contains("worker-3"), "the peer host is passed to ssh; argv was: \(argv)")
+                expect(argv.contains("'llm-monitor' codex readings"),
+                       "the remote command is exactly the read-only verb; argv was: \(argv)")
+                expect(!argv.contains("accounts export"),
+                       "never the credential-carrying export verb; argv was: \(argv)")
+                expect(!argv.contains(homePath) && !argv.contains("~"),
+                       "no home path crosses the request; argv was: \(argv)")
+
+                let late = try writeStub(in: dir, name: "slow-ssh", body: """
+                    #!/bin/sh
+                    echo '\(oneLine)'
+                    exec sleep 5
+                    """)
+                expect(runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-3", sshBinary: late, timeout: 0.2, now: now)
+                }) == nil, "a timed-out SSH command discards even a complete document")
+
+                let nonzero = try writeStub(in: dir, name: "nonzero-ssh", body: """
+                    #!/bin/sh
+                    echo '\(oneLine)'
+                    exit 255
+                    """)
+                expect(runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-3", sshBinary: nonzero, timeout: 20, now: now)
+                }) == nil, "a failing SSH command discards even a complete document")
+
+                let silent = try writeStub(in: dir, name: "silent-ssh", body: "#!/bin/sh\necho oops >&2\nexit 255\n")
+                expect(runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-3",
+                                                sshBinary: silent, timeout: 20, now: now)
+                }) == nil, "a peer that prints no JSON yields no document, and no error state")
+
+                expect(runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-3",
+                                                sshBinary: dir.appendingPathComponent("gone").path,
+                                                timeout: 20, now: now)
+                }) == nil, "a spawn failure is a silent fallback to local sources")
+            } catch {
+                checks += 1
+                failures.append("codex peer fetch test threw: \(error)")
+            }
+        }
+    }
+
+    /// `pollCodexSnapshot`'s source choice with the peer added: a peer reading
+    /// wins only when it is strictly newer than both local sources, never when
+    /// it measured nothing, and the live check still outranks an older peer.
+    /// Drives the poller offline through its injection seam, exactly as the
+    /// live-check test does.
+    private static func testCodexPeerReadingPreferredOnlyWhenNewer() {
+        withSelfTestTempDir("codex-peer-poll") { dir in
+            let fm = FileManager.default
+            let root = dir.appendingPathComponent("codex-profiles").path
+            let dbPath = dir.appendingPathComponent("usage.db").path
+            UsageStore(dbPath: dbPath).ensureDatabase()
+
+            let home = (root as NSString).appendingPathComponent("agent-1")
+            try? fm.createDirectory(atPath: home + "/sessions/2026/09/23", withIntermediateDirectories: true)
+            let auth = try! JSONSerialization.data(withJSONObject: ["tokens": ["account_id": "acct-agent-1"]])
+            _ = fm.createFile(atPath: home + "/auth.json", contents: auth)
+
+            // The local rollout snapshot: recorded two hours ago, 43% weekly.
+            let snapshotAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 7200)
+            let snapshotISO = ISO8601DateFormatter().string(from: snapshotAt)
+            let line = #"{"timestamp":"\#(snapshotISO)","payload":{"rate_limits":{"primary":{"used_percent":43.0,"window_minutes":10080,"resets_at":\#(Int(Date().timeIntervalSince1970) + 3 * 86400)},"secondary":null,"plan_type":"pro"}}}"#
+            _ = fm.createFile(atPath: home + "/sessions/2026/09/23/rollout-a.jsonl",
+                              contents: Data((line + "\n").utf8))
+
+            let poller = OAuthPoller(dbPath: dbPath)
+            expectEqual(poller.syncCodexProfiles(root: root), 1, "the fixture profile registers")
+            @MainActor func credential() -> OAuthCredential? {
+                poller.loadActiveCredentials().first { $0.isCodexSnapshotOnly }
+            }
+            func latestRow() -> (timestamp: String?, weekly: Double?, source: String?) {
+                let db = try! openDatabase(dbPath)
+                for r in try! db.prepare("""
+                    SELECT timestamp, weekly_all_percent, raw_data FROM usage_history
+                    WHERE account_id = 'acct-agent-1' AND is_synthetic = 0
+                    ORDER BY timestamp DESC, rowid DESC LIMIT 1
+                """) {
+                    return (r[0] as? String, r[1] as? Double,
+                            OpenAIUsageResponse.storedReadingSource(r[2] as? String))
+                }
+                return (nil, nil, nil)
+            }
+            func rowCount() -> Int {
+                let db = try! openDatabase(dbPath)
+                return (try! db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-agent-1' AND is_synthetic = 0"
+                ) as? Int64).map({ Int($0) }) ?? 0
+            }
+            func peerReading(at observedAt: Date, weekly: Double?) -> CodexPeerReadings.Reading {
+                let window = weekly.map {
+                    RateLimitWindow(kind: .weekly, usedPercent: $0,
+                                    resetAt: Date().addingTimeInterval(3 * 86400), status: "allowed")
+                }
+                return CodexPeerReadings.Reading(
+                    profile: "agent-1", host: "worker-3", observedAt: observedAt, plan: nil,
+                    rateLimit: RateLimitSnapshot(weekly: window))
+            }
+            func liveReading(at observedAt: Date, weekly: Double) -> LoomAccountsCheck.Reading {
+                LoomAccountsCheck.Reading(
+                    name: "agent-1", status: "available", detail: nil, observedAt: observedAt,
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: weekly,
+                        resetAt: Date().addingTimeInterval(3 * 86400), status: "allowed")))
+            }
+
+            // 1. A peer reading OLDER than the local snapshot must not win.
+            poller.setCodexPeerReadings(
+                [peerReading(at: snapshotAt.addingTimeInterval(-3600), weekly: 5)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(latestRow().weekly, 43, "an older peer reading never overwrites the newer local snapshot")
+            expectEqual(latestRow().source, "codex-rollout-snapshot", "…and the row keeps the local snapshot's source")
+
+            let cachedAt = snapshotAt.addingTimeInterval(60)
+            var cached = peerReading(at: cachedAt, weekly: 75)
+            let expired = RateLimitWindow(kind: .session, usedPercent: 95, resetAt: cachedAt.addingTimeInterval(30))
+            cached.rateLimit.session = expired
+            poller.setCodexPeerReadings([cached])
+            expectEqual(poller.codexPeerReading(home: home, now: cachedAt)?.rateLimit.session?.usedPercent, 95,
+                        "the cached session was current when the peer supplied it")
+            let current = poller.codexPeerReading(home: home)
+            expect(current?.rateLimit.session == nil && current?.rateLimit.weekly?.usedPercent == 75,
+                   "a cached peer reading loses only the window that reset after fetching")
+            cached.rateLimit.weekly = nil
+            poller.setCodexPeerReadings([cached])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(latestRow().source, "codex-rollout-snapshot",
+                        "a fully expired cached peer cannot displace the local weekly reading")
+
+            // 2. A newer peer reading wins, and the row carries the peer's own
+            //    timestamp and source host — so staleness and origin both read
+            //    back from the store.
+            let peerAt = snapshotAt.addingTimeInterval(3600.9)
+            let peerISO = UsageRecord.preciseISO(peerAt)
+            poller.setCodexPeerReadings([peerReading(at: peerAt, weekly: 61)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(latestRow().weekly, 61, "a newer peer reading is preferred over the local snapshot")
+            expectEqual(latestRow().timestamp, peerISO, "the row carries the peer observation's own timestamp")
+            expectEqual(latestRow().source, "peer:worker-3", "the row records which peer it came from")
+
+            // 3. A newer peer row that measured NOTHING is not a reading at all.
+            poller.setCodexPeerReadings(
+                [peerReading(at: peerAt.addingTimeInterval(3600), weekly: nil)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(latestRow().weekly, 61,
+                        "a measurement-less peer row never displaces real numbers")
+
+            // 4. The live check still outranks an older peer reading.
+            poller.setLoomCodexLiveReadings(
+                ["agent-1": liveReading(at: peerAt.addingTimeInterval(3600), weekly: 77)])
+            poller.setCodexPeerReadings([peerReading(at: peerAt, weekly: 61)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(latestRow().weekly, 77, "the live check outranks an older peer reading")
+            expectEqual(latestRow().source, "loom-accounts-check-live", "…as the live row's own source records")
+
+            // 4b. An exact tie between the live check and the rollout keeps the
+            //     rollout (the pre-peer rule), with peers disabled.
+            poller.setCodexPeerReadings([])
+            poller.setLoomCodexLiveReadings(["agent-1": liveReading(at: UsageRecord.parseISO(snapshotISO) ?? snapshotAt, weekly: 88)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expect(latestRow().weekly != 88, "an exact live/rollout tie never stores the live figure")
+
+            // 4c. `codex list` compares usable windows: an expired stored
+            //     window loses to a usable rollout, and a usable peer reading
+            //     names its host.
+            let nowRef = Date()
+            let expiredStored = StoredCodexReading(
+                observedAt: nowRef.addingTimeInterval(-3600),
+                rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                    kind: .weekly, usedPercent: 61, resetAt: nowRef.addingTimeInterval(-60))),
+                source: "peer:middle")
+            let rolloutLine = CodexCLI.snapshotSummary(home: home, stored: expiredStored, now: nowRef)
+            expect(!rolloutLine.contains("via middle") && rolloutLine.contains("43%"),
+                   "a stored reading whose weekly window has reset never beats the usable rollout")
+            let peerStored = StoredCodexReading(
+                observedAt: (UsageRecord.parseISO(snapshotISO) ?? snapshotAt).addingTimeInterval(3600),
+                rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                    kind: .weekly, usedPercent: 61, resetAt: nowRef.addingTimeInterval(86400))),
+                source: "peer:worker-3")
+            let peerLine = CodexCLI.snapshotSummary(home: home, stored: peerStored, now: nowRef)
+            expect(peerLine.contains("61%") && peerLine.contains("via worker-3"),
+                   "a newer usable peer-fed reading is reported with its origin host")
+
+            let tie = StoredCodexReading(observedAt: snapshotAt, rateLimit: peerStored.rateLimit,
+                                         source: peerStored.source)
+            let tiedLine = CodexCLI.snapshotSummary(home: home, stored: tie, now: nowRef)
+            expect(tiedLine.contains("43%") && tiedLine.contains("via rollout snapshot"),
+                   "a tied peer loses to the usable local rollout")
+            let staleTie = CodexCLI.snapshotSummary(home: home, stored: tie, now: nowRef.addingTimeInterval(4 * 86400))
+            expect(staleTie.contains("via rollout snapshot") && staleTie.contains("inactive on this host"),
+                   "a tied peer also loses when both readings have rolled over")
+
+            // 5. No peer readings at all: the rollout snapshot still polls,
+            //    unchanged, and a re-read writes no duplicate row.
+            poller.setCodexPeerReadings([])
+            poller.setLoomCodexLiveReadings([:])
+            let before = rowCount()
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(rowCount(), before, "no peer readings: the unchanged snapshot writes no duplicate row")
+            expectEqual(try! openDatabase(dbPath).scalar(
+                "SELECT COUNT(*) FROM oauth_credentials WHERE account_id = 'acct-agent-1' AND last_error IS NOT NULL"
+            ) as? Int64, 0, "the local fallback is a normal successful poll, not an error state")
+
+            // 6. The no-current-reading diagnostic says the account is
+            //    inactive on this host and points at the peer list — never
+            //    "usage unknown", which implied the numbers were unknowable
+            //    rather than just not local (#320).
+            let rolledOver = OAuthPoller.rolledOverCodexSnapshotMessage
+            expect(rolledOver.contains("inactive"), "the rolled-over diagnostic reads as inactive-on-this-host")
+            expect(rolledOver.contains("peer"), "…and names the peer list as the fix when the account is active elsewhere")
+            expect(!rolledOver.lowercased().contains("usage unknown"), "…and never says 'usage unknown'")
+        }
+    }
+
+    /// End-to-end checks for Codex peer/local interaction across display,
+    /// ranking, and export:
+    /// 1. When a newer peer's capped session window expires, the next poll's
+    ///    fallback to a still-valid local weekly rollout clears `rate_limited`
+    ///    and 100% across `UsageStore.loadFromDatabase`, `RankingExporter`,
+    ///    `ranking.json`, and `codex list`.
+    /// 2. Local and peer observation times persist at the same millisecond
+    ///    precision so a newer sub-second local rollout beats an earlier
+    ///    same-second peer and exports with full precision.
+    /// 3. A local rollout wins an exact whole-second tie with an already-stored
+    ///    peer row (without emitting spurious reset synthetics), while repeated
+    ///    polls of the same winner remain idempotent.
+    private static func testCodexPeerExpiryPrecisionAndTiePrecedence() {
+        withSelfTestTempDir("codex-peer-consistency") { dir in
+            do {
+                let fm = FileManager.default
+                let root = dir.appendingPathComponent("codex-profiles").path
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let rankingPath = dir.appendingPathComponent("ranking.json").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let poller = OAuthPoller(dbPath: dbPath)
+                let db = try openDatabase(dbPath)
+
+                @MainActor func makeProfile(_ name: String, accountId: String, email: String) throws -> String {
+                    let home = (root as NSString).appendingPathComponent(name)
+                    try fm.createDirectory(atPath: home + "/sessions/2026/12/06", withIntermediateDirectories: true)
+                    let auth = try JSONSerialization.data(withJSONObject: ["tokens": ["account_id": accountId]])
+                    _ = fm.createFile(atPath: home + "/auth.json", contents: auth)
+                    _ = poller.syncCodexProfiles(root: root)
+                    try db.run("UPDATE accounts SET email = ?, account_name = ? WHERE id = ?", email, email, accountId)
+                    return home
+                }
+                func writeRollout(home: String, filename: String, timestamp: String, weekly: Double, resetAt: Int) {
+                    let line = #"{"timestamp":"\#(timestamp)","payload":{"rate_limits":{"primary":{"used_percent":\#(weekly),"window_minutes":10080,"resets_at":\#(resetAt)},"secondary":null,"plan_type":"pro"}}}"#
+                    _ = fm.createFile(atPath: home + "/sessions/2026/12/06/" + filename,
+                                      contents: Data((line + "\n").utf8))
+                }
+                @MainActor func credential(for accountId: String) -> OAuthCredential? {
+                    poller.loadActiveCredentials().first { $0.accountId == accountId }
+                }
+
+                // 1. Expired peer window falls back cleanly across summary and ranking.
+                let expHome = try makeProfile("exp-seat", accountId: "acct-exp", email: "exp@example.com")
+                let futureWeeklyReset = Int(Date().timeIntervalSince1970) + 3 * 86400
+                let rolloutAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3600)
+                writeRollout(home: expHome, filename: "rollout-1.jsonl",
+                             timestamp: UsageRecord.preciseISO(rolloutAt), weekly: 19.0,
+                             resetAt: Int(rolloutAt.timeIntervalSince1970) + 60)
+
+                let peerObservedAt = Date().addingTimeInterval(-2)
+                let shortSessionReset = Date().addingTimeInterval(1.5)
+                let cappedPeer = CodexPeerReadings.Reading(
+                    profile: "exp-seat", host: "worker-3", observedAt: peerObservedAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(session: RateLimitWindow(
+                        kind: .session, usedPercent: 100, resetAt: shortSessionReset, status: "rejected")))
+                poller.setCodexPeerReadings([cappedPeer])
+                guard let expCred = credential(for: "acct-exp") else {
+                    expect(false, "exp-seat credential registered"); return
+                }
+                poller.pollCodexSnapshot(expCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent, 100,
+                            "poll 1 displays the newer peer's 100% session")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-exp").status, "rate_limited",
+                            "poll 1 marks the capped session rate_limited before reset")
+
+                Thread.sleep(forTimeInterval: 1.7)
+                // Both sources have rolled over. The last peer is still identifiable,
+                // but neither its rejection nor its figures represent current usage.
+                poller.setCodexPeerReadings([])
+                poller.pollCodexSnapshot(expCred)
+                store.loadFromDatabase()
+                let idle = store.latestUsage["acct-exp"]
+                expectEqual(idle?.readingSource, "peer:worker-3", "inactive account retains peer attribution")
+                expectEqual(idle?.timestamp, UsageRecord.parseISO(UsageRecord.preciseISO(peerObservedAt)),
+                            "inactive account retains the peer observation time")
+                expect(idle?.rateLimit.isEmpty == true && idle?.primaryPercent == nil,
+                       "the headless summary has no current percentage after the peer reset")
+                expect(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent == nil,
+                       "the account list clears the expired percentage")
+                let pool = ProviderPoolSummary.poolInputs(
+                    accounts: store.accounts, latestUsage: store.latestUsage, blockedIds: [])
+                expectEqual(ProviderPoolSummary.tally(pool).usable, 0,
+                            "the expired peer observation contributes no usable seat")
+                let idleSummary = CodexCLI.snapshotSummary(
+                    home: expHome, stored: store.latestStoredCodexReading(accountId: "acct-exp"))
+                expect(idleSummary.contains("via worker-3") && idleSummary.contains("inactive on this host"),
+                       "codex list names the expired peer in the inactive message")
+                let idleRanking = RankingExporter.statusReading(db: db, accountId: "acct-exp")
+                expectEqual(idleRanking.status, "available", "the expired session no longer rate-limits ranking")
+                expect(idleRanking.sessionPercent == nil && idleRanking.weeklyPercent == nil
+                       && idleRanking.sessionReset == nil && idleRanking.weeklyReset == nil,
+                       "ranking has no utilization or reset to publish for an expired reading")
+
+                // A subsequently discovered local rollout has an older observation
+                // time, but its weekly window is still current.
+                writeRollout(home: expHome, filename: "rollout-1.jsonl",
+                             timestamp: UsageRecord.preciseISO(rolloutAt), weekly: 19.0, resetAt: futureWeeklyReset)
+                poller.pollCodexSnapshot(expCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent, 19,
+                            "fallback poll summary percent recovers to the usable 19% local rollout")
+                let expUsage = store.latestUsage["acct-exp"]
+                expectEqual(expUsage?.weeklyAllPercent, 19, "fallback poll latestUsage carries the 19% weekly window")
+                expect(expUsage?.sessionPercent == nil, "fallback poll latestUsage drops the expired 100% session")
+                expectEqual(expUsage?.readingSource, "codex-rollout-snapshot",
+                            "fallback poll latestUsage attributes the fallback to the local rollout")
+
+                RankingExporter.exportNow(dbPath: dbPath, outputPath: rankingPath)
+                let rankingData = try Data(contentsOf: URL(fileURLWithPath: rankingPath))
+                let rankingRoot = try JSONSerialization.jsonObject(with: rankingData) as? [String: Any]
+                let rankedAccounts = rankingRoot?["accounts"] as? [[String: Any]] ?? []
+                let expRanked = rankedAccounts.first { ($0["email"] as? String) == "exp@example.com" }
+                expectEqual(expRanked?["status"] as? String, "available",
+                            "fallback poll ranking.json clears rate_limited once the peer session has reset")
+                let expUtil = expRanked?["utilization"] as? [String: Any]
+                expectEqual(expUtil?["7d"] as? Double, 0.19, "fallback poll ranking.json publishes the 19% weekly reading")
+                expect(expUtil?["5h"] == nil, "fallback poll ranking.json omits the expired 5h window")
+                let expResets = expRanked?["resets"] as? [String: Any]
+                expect(expResets?["5h"] == nil && expResets?["7d"] != nil,
+                       "fallback poll ranking.json drops the past 5h reset and keeps the active 7d reset")
+                let expSummary = CodexCLI.snapshotSummary(
+                    home: expHome, stored: store.latestStoredCodexReading(accountId: "acct-exp"))
+                expect(expSummary.contains("19%") && expSummary.contains("via rollout snapshot"),
+                       "codex list agrees with summary and ranking after peer session expiry")
+
+                // Mixed row: one expired 100% session + one active 30% weekly on the same row.
+                let mixedAt = UsageRecord.preciseISO(Date().addingTimeInterval(-1))
+                let pastReset = UsageRecord.preciseISO(Date().addingTimeInterval(-60))
+                let futureResetISO = UsageRecord.preciseISO(Date().addingTimeInterval(2 * 86400))
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent,
+                                               weekly_all_percent, session_reset, weekly_reset, raw_data, is_synthetic)
+                    VALUES ('acct-exp', ?, 100, 100, 30, ?, ?, '{"session_status":"rejected","weekly_status":"allowed"}', 0)
+                """, mixedAt, pastReset, futureResetISO)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent, 30,
+                            "mixed row drops its expired 100% session for account percentage")
+                expect(store.latestUsage["acct-exp"]?.sessionPercent == nil
+                       && store.latestUsage["acct-exp"]?.weeklyAllPercent == 30,
+                       "mixed row keeps only the unexpired weekly window in latestUsage")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-exp").status, "available",
+                            "mixed row clears an expired session rejection in ranking status")
+
+                // 2. Local and peer observation times persist at the same precision.
+                let precHome = try makeProfile("prec-seat", accountId: "acct-prec", email: "prec@example.com")
+                guard let precCred = credential(for: "acct-prec") else {
+                    expect(false, "prec-seat credential registered"); return
+                }
+                let baseSec = floor(Date().timeIntervalSince1970) - 30
+                let peerSubsecAt = Date(timeIntervalSince1970: baseSec + 0.5)
+                let localSubsecAt = Date(timeIntervalSince1970: baseSec + 0.9)
+                let localSubsecISO = UsageRecord.preciseISO(localSubsecAt)
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "prec-seat", host: "worker-3", observedAt: peerSubsecAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: 88, resetAt: Date().addingTimeInterval(3 * 86400))))])
+                poller.pollCodexSnapshot(precCred)
+                writeRollout(home: precHome, filename: "rollout-subsec.jsonl",
+                             timestamp: localSubsecISO, weekly: 43.0, resetAt: futureWeeklyReset)
+                poller.pollCodexSnapshot(precCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-prec" })?.latestPercent, 43,
+                            "newer sub-second local rollout beats earlier same-second peer in summary")
+                expectEqual(store.latestUsage["acct-prec"]?.readingSource, "codex-rollout-snapshot",
+                            "sub-second local winner keeps its rollout source")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-prec").weeklyPercent, 43,
+                            "sub-second local winner appears in ranking")
+                let exportedPrec = CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: dbPath), host: "self")?
+                    .readings.first { $0.profile == "prec-seat" }
+                expectEqual(exportedPrec?.rateLimit.weekly?.usedPercent, 43,
+                            "codex readings exports the newer sub-second local rollout")
+                expectEqual(exportedPrec?.observedAt, localSubsecAt,
+                            "codex readings preserves the local rollout's millisecond precision")
+
+                // 3. Exact whole-second tie with an already-stored peer persists the local winner.
+                let tieHome = try makeProfile("tie-seat", accountId: "acct-tie-peer", email: "tie@example.com")
+                guard let tieCred = credential(for: "acct-tie-peer") else {
+                    expect(false, "tie-seat credential registered"); return
+                }
+                let tieAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 20)
+                let tieISO = UsageRecord.preciseISO(tieAt)
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "tie-seat", host: "worker-3", observedAt: tieAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: 88, resetAt: Date().addingTimeInterval(3 * 86400))))])
+                poller.pollCodexSnapshot(tieCred)
+                store.loadFromDatabase()
+                expectEqual(store.latestUsage["acct-tie-peer"]?.weeklyAllPercent, 88,
+                            "peer reading is stored first when no local rollout exists")
+
+                writeRollout(home: tieHome, filename: "rollout-tie.jsonl",
+                             timestamp: tieISO, weekly: 43.0, resetAt: futureWeeklyReset)
+                poller.pollCodexSnapshot(tieCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-tie-peer" })?.latestPercent, 43,
+                            "local rollout supersedes a same-second stored peer in summary")
+                expectEqual(store.latestUsage["acct-tie-peer"]?.weeklyAllPercent, 43,
+                            "local rollout wins latestUsage on an exact whole-second tie")
+                expectEqual(store.latestUsage["acct-tie-peer"]?.readingSource, "codex-rollout-snapshot",
+                            "local rollout replaces peer attribution on an exact tie")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-tie-peer").weeklyPercent, 43,
+                            "ranking reports the local winner on an exact tie")
+                let exportedTie = CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: dbPath), host: "self")?
+                    .readings.first { $0.profile == "tie-seat" }
+                expectEqual(exportedTie?.rateLimit.weekly?.usedPercent, 43,
+                            "codex readings exports the local winner after it supersedes the tied peer")
+                let tieSynthetics = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-tie-peer' AND is_synthetic = 1"
+                ) as? Int64 ?? -1
+                expectEqual(tieSynthetics, 0,
+                            "superseding a same-second peer emits no synthetic reset rows")
+                let tieRealBefore = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-tie-peer' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                poller.pollCodexSnapshot(tieCred)
+                let tieRealAfter = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-tie-peer' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                expectEqual(tieRealAfter, tieRealBefore,
+                            "repeated polls of the winning local observation remain idempotent")
+
+                // 4. Cached Loom live windows are rechecked at selection time so
+                //    a short live window that resets during a slower peer fetch
+                //    cannot displace a still-valid peer reading.
+                let partialNow = Date()
+                let mixedLive = LoomAccountsCheck.Reading(
+                    name: "live-exp-seat", status: "rate_limited", detail: nil, observedAt: partialNow,
+                    rateLimit: RateLimitSnapshot(
+                        session: RateLimitWindow(kind: .session, usedPercent: 100,
+                                                 resetAt: partialNow.addingTimeInterval(-1), status: "rejected"),
+                        weekly: RateLimitWindow(kind: .weekly, usedPercent: 25,
+                                                resetAt: partialNow.addingTimeInterval(86400), status: "allowed"),
+                        overallStatus: "rate_limited"))
+                let filteredLive = mixedLive.current(at: partialNow)
+                expect(filteredLive?.rateLimit.session == nil && filteredLive?.rateLimit.weekly?.usedPercent == 25,
+                       "LoomAccountsCheck.Reading.current(at:) drops an expired session and keeps an active weekly window")
+
+                let liveExpHome = try makeProfile("live-exp-seat", accountId: "acct-live-exp", email: "live-exp@example.com")
+                guard let liveExpCred = credential(for: "acct-live-exp") else {
+                    expect(false, "live-exp-seat credential registered"); return
+                }
+                let liveStart = Date()
+                let liveSessionReset = Date(timeIntervalSince1970: floor(liveStart.timeIntervalSince1970) + 2)
+                let liveStub = try writeStub(in: dir, name: "loom-live-expiring", body: """
+                    #!/bin/sh
+                    cat <<'EOF'
+                    {"workspace":"/tmp","report":{"ranked_at":"\(UsageRecord.preciseISO(liveStart))","accounts":[
+                      {"name":"live-exp-seat","status":"rate_limited","5h_utilization":1.0,
+                       "5h_reset":"\(UsageRecord.preciseISO(liveSessionReset))","7d_utilization":null,"7d_reset":null}
+                    ]}}
+                    EOF
+                    """)
+                guard let liveReport = runBlockingReport({
+                    await LoomAccountsCheck.run(binary: liveStub, workspace: dir.path, timeout: 10)
+                }) else {
+                    expect(false, "live-check stub returned a readable report"); return
+                }
+                poller.setLoomCodexLiveReadings(liveReport.readings)
+                expect(poller.loomCodexLiveReading(home: liveExpHome, now: liveStart)?.rateLimit.session?.usedPercent == 100,
+                       "cached live reading is active before the slower peer fetch begins")
+
+                // 5. Set up both same-timestamp expiry fixtures before a single
+                //    wait so all short sessions roll over together.
+                let sameAt = Date(timeIntervalSince1970: floor(liveStart.timeIntervalSince1970) - 30)
+                let sameISO = UsageRecord.preciseISO(sameAt)
+                let sameLocalHome = try makeProfile("same-local-seat", accountId: "acct-same-local", email: "same-local@example.com")
+                let samePeerHome = try makeProfile("same-peer-seat", accountId: "acct-same-peer", email: "same-peer@example.com")
+                guard let sameLocalCred = credential(for: "acct-same-local"),
+                      let samePeerCred = credential(for: "acct-same-peer") else {
+                    expect(false, "same-timestamp expiry credentials registered"); return
+                }
+                let sessionLine = #"{"timestamp":"\#(sameISO)","payload":{"rate_limits":{"primary":{"used_percent":91.0,"window_minutes":300,"resets_at":\#(Int(liveSessionReset.timeIntervalSince1970))},"secondary":null,"plan_type":"pro"}}}"#
+                _ = fm.createFile(atPath: sameLocalHome + "/sessions/2026/12/06/rollout-session.jsonl",
+                                  contents: Data((sessionLine + "\n").utf8))
+                poller.setCodexPeerReadings([])
+                poller.pollCodexSnapshot(sameLocalCred)
+
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "same-peer-seat", host: "worker-one", observedAt: sameAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(session: RateLimitWindow(
+                        kind: .session, usedPercent: 91, resetAt: liveSessionReset, status: "allowed")))])
+                poller.pollCodexSnapshot(samePeerCred)
+
+                // Slow peer fetch outlasts the cached live session (and the two
+                // 91% sessions above) before returning a current 37% weekly row.
+                let peerObserved = liveStart.addingTimeInterval(-600)
+                let peerWeeklyReset = liveStart.addingTimeInterval(86400)
+                let slowPeerPayload = String(decoding: CodexPeerReadings.encodeDocument(readings: [
+                    CodexPeerReadings.Reading(
+                        profile: "live-exp-seat", observedAt: peerObserved, plan: "pro",
+                        rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                            kind: .weekly, usedPercent: 37, resetAt: peerWeeklyReset))),
+                ], generatedAt: liveStart), as: UTF8.self)
+                let sleepSeconds = max(2, Int(ceil(liveSessionReset.timeIntervalSinceNow)) + 1)
+                let slowPeerSSH = try writeStub(in: dir, name: "ssh-slow-peer", body: """
+                    #!/bin/sh
+                    sleep \(sleepSeconds)
+                    printf '%s\\n' '\(slowPeerPayload)'
+                    """)
+                guard let slowPeerDoc = runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-fixture", sshBinary: slowPeerSSH, timeout: 15)
+                }) else {
+                    expect(false, "slow peer SSH stub returned a readable document"); return
+                }
+                let remainingWait = liveSessionReset.timeIntervalSinceNow + 0.25
+                if remainingWait > 0 { Thread.sleep(forTimeInterval: remainingWait) }
+
+                poller.setCodexPeerReadings(slowPeerDoc.readings)
+                poller.pollCodexSnapshot(liveExpCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-live-exp" })?.latestPercent, 37,
+                            "expired cached live session falls back to older current peer in summary")
+                expectEqual(store.latestUsage["acct-live-exp"]?.weeklyAllPercent, 37,
+                            "fallback stores the peer's 37% weekly reading")
+                expect(store.latestUsage["acct-live-exp"]?.sessionPercent == nil,
+                       "expired cached live session is not stored")
+                expectEqual(store.latestUsage["acct-live-exp"]?.readingSource, "peer:worker-fixture",
+                            "fallback attributes the row to worker-fixture")
+                let liveExpRanking = RankingExporter.statusReading(db: db, accountId: "acct-live-exp")
+                expectEqual(liveExpRanking.status, "available", "ranking stays available after cached live session expires")
+                expectEqual(liveExpRanking.weeklyPercent, 37, "ranking publishes the peer's 37% weekly figure")
+                let liveExpSummary = CodexCLI.snapshotSummary(
+                    home: liveExpHome, stored: store.latestStoredCodexReading(accountId: "acct-live-exp"))
+                expect(liveExpSummary.contains("37%") && liveExpSummary.contains("via worker-fixture")
+                       && !liveExpSummary.contains("inactive on this host"),
+                       "codex list shows the peer reading instead of inactive after cached live expiry; got: \(liveExpSummary)")
+                let liveExpRows = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-live-exp' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                expectEqual(liveExpRows, 1, "only the winning peer reading was persisted for live-exp-seat")
+
+                // 5a & 5b. A usable peer reading at the exact same timestamp
+                //          replaces an expired rollout row and an expired peer row.
+                poller.setCodexPeerReadings([
+                    CodexPeerReadings.Reading(
+                        profile: "same-local-seat", host: "worker-two", observedAt: sameAt, plan: "pro",
+                        rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                            kind: .weekly, usedPercent: 37, resetAt: peerWeeklyReset))),
+                    CodexPeerReadings.Reading(
+                        profile: "same-peer-seat", host: "worker-two", observedAt: sameAt, plan: "pro",
+                        rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                            kind: .weekly, usedPercent: 37, resetAt: peerWeeklyReset))),
+                ])
+                poller.pollCodexSnapshot(sameLocalCred)
+                poller.pollCodexSnapshot(samePeerCred)
+                store.loadFromDatabase()
+
+                for (label, accountId, home, cred) in [
+                    ("expired local rollout", "acct-same-local", sameLocalHome, sameLocalCred),
+                    ("expired earlier peer", "acct-same-peer", samePeerHome, samePeerCred),
+                ] {
+                    expectEqual(store.accounts.first(where: { $0.id == accountId })?.latestPercent, 37,
+                                "usable peer replaces \(label) at the same timestamp in summary")
+                    expectEqual(store.latestUsage[accountId]?.weeklyAllPercent, 37,
+                                "usable peer replaces \(label) in latestUsage")
+                    expect(store.latestUsage[accountId]?.sessionPercent == nil,
+                           "expired session is cleared once peer replaces \(label)")
+                    expectEqual(store.latestUsage[accountId]?.readingSource, "peer:worker-two",
+                                "peer attribution updates to worker-two after replacing \(label)")
+                    let ranked = RankingExporter.statusReading(db: db, accountId: accountId)
+                    expectEqual(ranked.status, "available", "ranking is available after peer replaces \(label)")
+                    expectEqual(ranked.weeklyPercent, 37, "ranking reports 37% after peer replaces \(label)")
+                    let summary = CodexCLI.snapshotSummary(
+                        home: home, stored: store.latestStoredCodexReading(accountId: accountId))
+                    expect(summary.contains("37%") && summary.contains("via worker-two")
+                           && !summary.contains("inactive on this host"),
+                           "codex list shows 37% via worker-two after replacing \(label); got: \(summary)")
+                    let synthetics = try db.scalar(
+                        "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 1", accountId
+                    ) as? Int64 ?? -1
+                    expectEqual(synthetics, 0, "replacing \(label) at the same instant emits no synthetic rows")
+                    let countBefore = try db.scalar(
+                        "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 0", accountId
+                    ) as? Int64 ?? 0
+                    poller.pollCodexSnapshot(cred)
+                    let countAfter = try db.scalar(
+                        "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 0", accountId
+                    ) as? Int64 ?? 0
+                    expectEqual(countAfter, countBefore,
+                                "repeated poll after peer replaces \(label) stays idempotent")
+                }
+
+                // 5c. Local precedence still holds when both local and peer are usable at the same instant.
+                let sameUsableHome = try makeProfile("same-usable-seat", accountId: "acct-same-usable", email: "same-usable@example.com")
+                guard let sameUsableCred = credential(for: "acct-same-usable") else {
+                    expect(false, "same-usable-seat credential registered"); return
+                }
+                writeRollout(home: sameUsableHome, filename: "rollout-usable.jsonl",
+                             timestamp: sameISO, weekly: 43.0, resetAt: futureWeeklyReset)
+                poller.setCodexPeerReadings([])
+                poller.pollCodexSnapshot(sameUsableCred)
+                try fm.removeItem(atPath: sameUsableHome + "/sessions/2026/12/06/rollout-usable.jsonl")
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "same-usable-seat", host: "worker-two", observedAt: sameAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: 88, resetAt: peerWeeklyReset)))])
+                poller.pollCodexSnapshot(sameUsableCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-same-usable" })?.latestPercent, 43,
+                            "peer does not displace a still-usable local reading at the same timestamp")
+                expectEqual(store.latestUsage["acct-same-usable"]?.readingSource, "codex-rollout-snapshot",
+                            "still-usable local reading keeps its rollout attribution against a tied peer")
+                let usableCount = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-same-usable' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                expectEqual(usableCount, 1, "tied peer writes no duplicate row over a usable local reading")
+            } catch {
+                checks += 1
+                failures.append("codex peer expiry/precision/tie test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testCodexPeerLongHistoryFallback() {
+        do {
+            try withSelfTestTempDir("peer-long-history") { dir in
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let db = try openDatabase(dbPath)
+                try db.run("INSERT INTO accounts (id, provider) VALUES ('seat', 'openai')")
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, weekly_all_percent, weekly_reset, raw_data)
+                    VALUES ('seat', strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days'), 19,
+                            strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 day'), '{"source":"codex-rollout-snapshot"}')
+                """)
+                try db.run("""
+                    WITH RECURSIVE minutes(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM minutes WHERE n < 1000)
+                    INSERT INTO usage_history (account_id, timestamp, session_percent, session_reset, raw_data)
+                    SELECT 'seat', strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 day','+' || n || ' minutes'), 100,
+                           strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 minute'),
+                           '{"source":"peer:worker-3","session_status":"rejected","overall_status":"rejected"}'
+                    FROM minutes
+                """)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first?.latestPercent, 19, "1,000 expired peer rows cannot hide usable headroom")
+                let ranking = RankingExporter.statusReading(db: db, accountId: "seat")
+                expectEqual(ranking.weeklyPercent, 19, "ranking selects the usable weekly reading across all history")
+                expectEqual(ranking.status, "available", "the newer expired caps do not rate-limit the account")
+                let reading = store.latestStoredCodexReading(accountId: "seat")
+                expectEqual(reading?.rateLimit.weekly?.usedPercent, 19, "codex list finds the same weekly reading")
+                expectEqual(reading?.source, "codex-rollout-snapshot", "codex list retains its local source")
+
+                let afterWeeklyReset = Date().addingTimeInterval(2 * 86400)
+                let expired = RankingExporter.statusReading(db: db, accountId: "seat", now: afterWeeklyReset)
+                expectEqual(expired.status, "available", "archived rejections clear once every window has expired")
+                expect(expired.sessionPercent == nil && expired.weeklyPercent == nil,
+                       "an entirely expired archive has no current figures")
+            }
+        } catch {
+            expect(false, "long Codex peer history fixture failed: \(error)")
+        }
+    }
+
+    /// Export a WAL-backed profile, mirror it through stub SSH, and check the
+    /// recipient's stored reading. The standalone home has the same basename
+    /// and a newer observation, so a join on all registrations fails visibly.
+    private static func testCodexReadingsVerbDocument() {
+        do {
+            try withSelfTestTempDir("peer-verb") { dir in
+                let fm = FileManager.default
+                let sourceDir = dir.appendingPathComponent("source")
+                try fm.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+                let path = sourceDir.appendingPathComponent("usage.db").path
+                @MainActor func export(_ targetPath: String = path) -> CodexPeerReadings.Document? {
+                    CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: targetPath), host: "worker-3")
+                }
+                expectEqual(export()?.readings.count, 0, "a missing database serves an empty document")
+                expect(!fm.fileExists(atPath: path), "querying a missing database creates nothing")
+                let iso = ISO8601DateFormatter()
+                let second = iso.string(from: Date().addingTimeInterval(-120))
+                let observed = second.replacingOccurrences(of: "Z", with: ".900Z")
+                let later = iso.string(from: Date().addingTimeInterval(-60))
+
+                // 1. Open-writer case: uncheckpointed rows live in -wal while the writer holds the DB open.
+                UsageStore(dbPath: path).ensureDatabase()
+                do {
+                    let writer = try openDatabase(path)
+                    defer { withExtendedLifetime(writer) {} }
+                    try writer.run("""
+                        INSERT INTO accounts (id, provider, codex_home, codex_home_mode) VALUES
+                            ('loom', 'openai', '/pool/agent-1', 'snapshot'),
+                            ('standalone', 'openai', '/unrelated/agent-1', NULL),
+                            ('other', 'anthropic', '/home/other', NULL),
+                            ('absent', 'openai', NULL, NULL)
+                        """)
+                    try writer.run("""
+                        INSERT INTO usage_history (account_id, timestamp, session_percent, weekly_all_percent,
+                                                   session_reset, is_synthetic, raw_data) VALUES
+                            ('loom', ?, 12, 43, NULL, 0, NULL),
+                            ('loom', ?, NULL, 10, NULL, 0, NULL),
+                            ('loom', ?, 99, NULL, ?, 0, NULL),
+                            ('loom', ?, NULL, 98, NULL, 0, '{"source":"peer:origin"}'),
+                            ('loom', ?, NULL, 97, NULL, 1, NULL),
+                            ('standalone', ?, NULL, 13, NULL, 0, NULL)
+                        """, observed, second, later, second, later, later, later)
+                    expect(fm.fileExists(atPath: path + "-wal"), "the open writer holds an active WAL")
+                    let data = CodexCLI.readingsDocument(dbPath: path)
+                    let text = String(decoding: data, as: UTF8.self)
+                    expect(!text.lowercased().contains("token") && !text.contains("/pool"),
+                           "the wire carries neither token keys nor home paths")
+                    let rows = CodexPeerReadings.decode(data, host: "worker-3")?.readings
+                    expectEqual(rows?.count, 1, "only the Loom registration may export agent-1")
+                    expectEqual(rows?.first?.profile, "agent-1", "the join key is the profile name")
+                    expectEqual(rows?.first?.rateLimit.session?.usedPercent, 12, "session usage survives export")
+                    expectEqual(rows?.first?.rateLimit.weekly?.usedPercent, 43,
+                                "skip synthetic, mirrored and expired rows and compare timestamps chronologically")
+                    expectEqual(rows?.first?.observedAt, UsageRecord.parseISO(observed),
+                                "the wire retains the selected observation's fractional seconds")
+
+                    if let cli = resolveCLIBinary() {
+                        let stub = try writeStub(in: dir, name: "ssh", body: """
+                            #!/bin/sh
+                            export \(reentryGuardEnvKey)=1
+                            exec \(AccountSyncRemote.shellQuote(cli)) codex readings --db \(AccountSyncRemote.shellQuote(path))
+                            """)
+                        guard let document = runBlockingDocument({
+                            await CodexPeerReadings.run(host: "worker-3", sshBinary: stub)
+                        }) else { expect(false, "SSH reads the writer's committed WAL"); return }
+
+                        let receiverPath = dir.appendingPathComponent("receiver.db").path
+                        let receiver = UsageStore(dbPath: receiverPath)
+                        receiver.ensureDatabase()
+                        let poller = OAuthPoller(dbPath: receiverPath)
+                        let root = dir.appendingPathComponent("profiles")
+                        let home = root.appendingPathComponent("agent-1")
+                        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+                        try Data(#"{"tokens":{"account_id":"recipient"}}"#.utf8).write(to: home.appendingPathComponent("auth.json"))
+                        _ = poller.syncCodexProfiles(root: root.path)
+                        guard let credential = poller.loadActiveCredentials().first(where: { $0.isCodexSnapshotOnly }) else {
+                            expect(false, "the recipient registers its own Loom profile"); return
+                        }
+                        let receiverDB = try openDatabase(receiverPath)
+                        try receiverDB.run("""
+                            INSERT INTO usage_history (account_id, timestamp, weekly_all_percent, is_synthetic)
+                            VALUES ('recipient', ?, 10, 0)
+                            """, second)
+                        poller.setCodexPeerReadings(document.readings)
+                        poller.pollCodexSnapshot(credential)
+                        let stored = receiver.latestStoredCodexReading(accountId: "recipient")
+                        expectEqual(stored?.observedAt, UsageRecord.parseISO(observed), "the recipient preserves observation time")
+                        receiver.loadFromDatabase()
+                        expectEqual(receiver.latestUsage["recipient"]?.weeklyAllPercent, 43,
+                                    "the popover selects the newer peer within the same second")
+                        expectEqual(RankingExporter.statusReading(db: receiverDB, accountId: "recipient").weeklyPercent, 43,
+                                    "the ranking export selects the same observation")
+                        let line = CodexCLI.snapshotSummary(home: home.path, stored: stored)
+                        expect(line.contains("weekly 43%") && line.contains("via worker-3"),
+                               "the recipient displays the Loom reading despite the newer standalone namesake")
+                    }
+
+                    // Flush the WAL into usage.db before closing so the sidecar-free copy below holds every row.
+                    try writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                }
+
+                // 2. Closed in-place database (Apple's libsqlite3 keeps persistent -wal/-shm on close;
+                //    Linux unlinks them — either way, exporting must serve 43% and leave the dir untouched).
+                let closedBefore = try fm.contentsOfDirectory(atPath: sourceDir.path).sorted()
+                expectEqual(export()?.readings.first?.rateLimit.weekly?.usedPercent, 43,
+                            "a closed WAL database still serves its latest usable reading")
+                let closedAfter = try fm.contentsOfDirectory(atPath: sourceDir.path).sorted()
+                expectEqual(closedAfter, closedBefore,
+                            "exporting the closed in-place database leaves its directory unchanged")
+
+                // 3. Checkpointed, sidecar-free WAL database (exercises the no-sidecar path on macOS too).
+                let checkpointedPath = try copyDatabase(from: path, into: dir, named: "checkpointed", withWAL: false)
+                let checkpointedDir = (checkpointedPath as NSString).deletingLastPathComponent
+                let filesBefore = try fm.contentsOfDirectory(atPath: checkpointedDir).sorted()
+                expectEqual(filesBefore, ["usage.db"], "the checkpointed WAL fixture has no sidecar files")
+                expectEqual(export(checkpointedPath)?.readings.first?.rateLimit.weekly?.usedPercent, 43,
+                            "a checkpointed sidecar-free WAL database serves its latest usable reading")
+                if let cli = resolveCLIBinary() {
+                    let coldStub = try writeStub(in: dir, name: "ssh-cold", body: """
+                        #!/bin/sh
+                        export \(reentryGuardEnvKey)=1
+                        exec \(AccountSyncRemote.shellQuote(cli)) codex readings --db \(AccountSyncRemote.shellQuote(checkpointedPath))
+                        """)
+                    let coldDoc = runBlockingDocument({
+                        await CodexPeerReadings.run(host: "worker-3", sshBinary: coldStub)
+                    })
+                    expectEqual(coldDoc?.readings.first?.rateLimit.weekly?.usedPercent, 43,
+                                "SSH export reads the checkpointed sidecar-free WAL database")
+                }
+                let filesAfter = try fm.contentsOfDirectory(atPath: checkpointedDir).sorted()
+                expectEqual(filesAfter, filesBefore,
+                            "exporting the checkpointed database creates no WAL or SHM file")
+            }
+        } catch {
+            expect(false, "peer export fixture failed: \(error)")
+        }
+    }
+
+    /// The default `codex readings` lookup is read-only: it must never run the
+    /// legacy-directory migration or create `.llm-monitor`.
+    private static func testExistingDatabasePathNeverMigrates() {
+        withSelfTestTempDir("peer-verb-home") { dir in
+            let fm = FileManager.default
+            let home = dir.path
+            expect(AppPaths.existingDatabasePath(home: home) == nil, "an empty home has no database")
+            expect(!fm.fileExists(atPath: home + "/.llm-monitor"), "…and the lookup created nothing")
+            try? fm.createDirectory(atPath: home + "/.claude-monitor", withIntermediateDirectories: true)
+            _ = fm.createFile(atPath: home + "/.claude-monitor/sentinel", contents: Data())
+            expect(AppPaths.existingDatabasePath(home: home) == nil, "a legacy dir with no database yields nil")
+            expect(fm.fileExists(atPath: home + "/.claude-monitor/sentinel") && !fm.fileExists(atPath: home + "/.llm-monitor"),
+                   "…and the legacy directory is not renamed")
+            _ = fm.createFile(atPath: home + "/.claude-monitor/usage.db", contents: Data())
+            expectEqual(AppPaths.existingDatabasePath(home: home), home + "/.claude-monitor/usage.db",
+                        "an un-migrated legacy database is read in place")
+            try? fm.createDirectory(atPath: home + "/.llm-monitor", withIntermediateDirectories: true)
+            _ = fm.createFile(atPath: home + "/.llm-monitor/usage.db", contents: Data())
+            expectEqual(AppPaths.existingDatabasePath(home: home), home + "/.llm-monitor/usage.db",
+                        "the current directory wins over the legacy one")
+        }
+    }
+
 
     // MARK: Data directory rename (2.0)
 
@@ -4499,8 +5854,14 @@ enum SelfTest {
                 /// account row, then `writeSnapshotToDB`'s exact write.
                 @MainActor
                 func archive(_ accountId: String, email: String, reply: String) throws {
+                    // The capture's static weekly reset is long past; an expired
+                    // window is dropped as unknown, so move it ahead of the
+                    // observation like a live reading's would be.
+                    let liveReset = Int(liveNow.addingTimeInterval(4 * 86400).timeIntervalSince1970.rounded(.down))
+                    let live = reply.replacingOccurrences(
+                        of: "\"resetsAt\":1785967226", with: "\"resetsAt\":\(liveReset)")
                     let snapshot = try CodexAppServerClient.snapshot(
-                        accountResult: nil, rateLimitsResult: Data(reply.utf8))
+                        accountResult: nil, rateLimitsResult: Data(live.utf8))
                     try db.run("""
                         INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider)
                         VALUES (?, ?, ?, 'pro', ?, 0, 'openai')
@@ -6926,6 +8287,34 @@ enum SelfTest {
             } catch {
                 failures.append("provider totals test threw: \(error)")
             }
+        }
+    }
+
+    private static func testHistoryOrdersMixedPrecision() {
+        do {
+            try withSelfTestTempDir("history-mixed-precision") { dir in
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let db = try openDatabase(dbPath)
+                let start = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 60)
+                let whole = UsageRecord.preciseISO(start)
+                let later = start.addingTimeInterval(0.5)
+                // Insert out of order. The two whole-second spellings denote
+                // the same instant, so their insertion IDs break the tie.
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, weekly_all_percent)
+                    VALUES ('chart', ?, 83), ('chart', ?, 19), ('chart', ?, 25)
+                """, UsageRecord.preciseISO(later), whole, whole.replacingOccurrences(of: "Z", with: ".000Z"))
+                expectEqual(store.loadHistory(for: "chart").map(\.weeklyPercent), [19, 25, 83],
+                            "weekly history sorts by instant then row ID")
+                expectEqual(store.loadFullHistory(for: "chart").map(\.weeklyAllPercent), [19, 25, 83],
+                            "the full chart ends at the newer fractional observation")
+                expectEqual(store.latestComparisonTimestamp(among: ["chart"]), later,
+                            "the comparison range includes the fractional observation")
+            }
+        } catch {
+            expect(false, "mixed precision chart fixture failed: \(error)")
         }
     }
 
@@ -11186,6 +12575,50 @@ enum SelfTest {
             expectEqual(result.status, 3, "iteration \(iteration): the child's own exit status is observed")
             expectEqual(String(data: result.stderr, encoding: .utf8), "hi\n",
                         "iteration \(iteration): stderr written just before exit is still captured")
+        }
+    }
+
+    /// A descendant that inherits a child's pipes keeps them open past the
+    /// child's exit (#234). `runCapturing` must still return what was read —
+    /// a builder's error text, for one — with the child's own status (#358).
+    private static func testRunCapturingReturnsOutputHeldOpenByDescendant() {
+        withSelfTestTempDir("held-open") { dir in
+            do {
+                let plain = blockOnQuotaProbe {
+                    await SubprocessIO.runCapturing(
+                        executable: "/bin/sh",
+                        arguments: ["-c", "echo out-marker; echo err-marker >&2; exit 7"], timeout: 30)
+                } ?? nil
+                expectEqual(plain?.status, 7, "an ordinary exit keeps the child's status")
+                expectEqual(plain?.stdout, Data("out-marker\n".utf8), "…and its complete stdout")
+                expectEqual(plain?.stderr, Data("err-marker\n".utf8), "…and its complete stderr")
+
+                let pidFile = dir.appendingPathComponent("holder.pid").path
+                let holder = try writeStub(in: dir, name: "holder", body: """
+                    #!/bin/sh
+                    sleep 20 &
+                    echo $! > '\(pidFile)'
+                    echo out-marker
+                    echo err-marker >&2
+                    exit 7
+                    """)
+                let started = Date()
+                let held = blockOnQuotaProbe {
+                    await SubprocessIO.runCapturing(executable: holder, arguments: [], timeout: 30, drainTimeout: 0.5)
+                } ?? nil
+                let elapsed = Date().timeIntervalSince(started)
+                _ = runShell("kill \"$(cat '\(pidFile)')\" 2>/dev/null", environment: [:])
+                expectEqual(held?.status, 7, "the direct child's exit status is kept while a descendant holds the pipes")
+                expectEqual(held?.stdout, Data("out-marker\n".utf8),
+                            "stdout read before the wait ran out is returned, not discarded")
+                expectEqual(held?.stderr, Data("err-marker\n".utf8),
+                            "stderr read before the wait ran out is returned, not discarded")
+                expect(elapsed < 15, "it returns within the drain bound, before the 20 s descendant exits "
+                        + "(took \(String(format: "%.1f", elapsed))s)")
+            } catch {
+                checks += 1
+                failures.append("held-open output test threw: \(error)")
+            }
         }
     }
 

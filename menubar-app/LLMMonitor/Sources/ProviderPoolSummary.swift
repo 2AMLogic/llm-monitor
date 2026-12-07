@@ -190,7 +190,11 @@ enum ProviderPoolSummary {
             // (absent) are presented as current by neither bucket; no reading
             // at all is unknown, not capacity.
             let eligible = !input.account.isAbsent && !stale && input.usage != nil
-            if eligible, input.status == "available" {
+            // A Codex row may retain only its observation time after both
+            // windows expire. It supplies attribution, but no usable capacity.
+            let hasUsage = input.account.provider != .openai
+                || input.usage?.sessionPercent != nil || input.usage?.weeklyAllPercent != nil
+            if eligible, hasUsage, input.status == "available" {
                 result.usable += 1
             } else {
                 if eligible, input.status == "exhausted" {

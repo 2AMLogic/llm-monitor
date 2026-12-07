@@ -116,6 +116,46 @@ final class Connection {
         throw SQLiteUnreadableError(path: path, underlying: probeFailure)
     }
 
+    private init(readOnlyURI uri: String) throws {
+        try open(uri, flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_FULLMUTEX)
+    }
+
+    /// A peer command may neither create WAL sidecars nor miss a committed WAL.
+    /// Pin the database with SQLite's own shared file lock before inspecting
+    /// the sidecars. This prevents the last writer from unlinking a WAL between
+    /// our check and the reader opening it, and blocks rollback-mode writes.
+    static func withReadOnlySnapshot<T>(at path: String, _ read: (Connection) throws -> T) throws -> T {
+        let uri = "file:\(percentEncodedURIPath(path))"
+        let pin = try Connection(readOnlyURI: uri)
+        var file: UnsafeMutablePointer<sqlite3_file>?
+        let rc = sqlite3_file_control(pin.handle, "main", SQLITE_FCNTL_FILE_POINTER, &file)
+        guard rc == SQLITE_OK, let file, let methods = file.pointee.pMethods,
+              let lock = methods.pointee.xLock, let unlock = methods.pointee.xUnlock else {
+            throw SQLiteError(code: rc, message: "Cannot lock the database for a peer reading")
+        }
+        let locked = lock(file, SQLITE_LOCK_SHARED)
+        guard locked == SQLITE_OK else { throw pin.lastError(locked) }
+        defer { withExtendedLifetime(pin) { _ = unlock(file, SQLITE_LOCK_NONE) } }
+
+        let fm = FileManager.default
+        let wal = path + "-wal"
+        let hasWAL = fm.fileExists(atPath: wal)
+        if !hasWAL && fm.fileExists(atPath: path + "-journal") {
+            throw SQLiteError(code: SQLITE_BUSY, message: "Database may require journal recovery")
+        }
+        // An active writer supplies the WAL and its shared index. Open the
+        // index read-only too. A checkpointed database needs neither sidecar.
+        let reader = try Connection(readOnlyURI: uri + (hasWAL ? "?readonly_shm=1" : "?immutable=1"))
+        try reader.execute("PRAGMA temp_store=MEMORY; BEGIN")
+        let result = try read(reader)
+        // A new WAL writer can start under a shared database lock. Discard
+        // the immutable view if that happened during the read.
+        if !hasWAL && fm.fileExists(atPath: wal) {
+            throw SQLiteError(code: SQLITE_BUSY, message: "WAL appeared during the peer reading")
+        }
+        return result
+    }
+
     deinit {
         sqlite3_close_v2(handle)
     }
