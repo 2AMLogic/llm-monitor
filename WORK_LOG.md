@@ -12,6 +12,15 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-07
+
+- **PR #340**: feat: exclude personal accounts from sync and clipboard exports
+- **Issue #338** (closed): Per-account scope (personal | work): push/export skip personal accounts; popover marks them
+- **Issue #285** (closed): Show each account's available usage-limit resets (weekly and per-model) alongside utilization
+- **Issue #358** (closed): Codex quota container hardening: build retry, tarball pin, partial subprocess output
+- **Issue #357** (closed): Codex quota container is replaced every cycle when LLM_MONITOR_CODEX_QUOTA_IMAGE is a digest reference
+- **Issue #320** (closed): Codex accounts show "usage unknown" on a host that no longer runs Codex, though other hosts hold fresh readings
+
 ### 2026-12-06
 
 - **PR #321**: feat: mirror Codex readings from peer hosts over ssh, read-only
@@ -176,9 +185,4 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 ### 2026-10-15
 
 - **PR #252**: Bump Repo Skills 0.19.5 -> 0.24.1
-
-### 2026-10-07
-
-- **Issue #243** (closed): Calibration alert: replace menu-bar dot with popover footer notice; ignore near-empty token days
-- **PR #244**: Calibration alert: popover footer notice; ignore near-empty token days (#243)
 
