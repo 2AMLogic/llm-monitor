@@ -28,6 +28,7 @@ struct Account: Identifiable {
     /// Which upstream this account belongs to. Rows written before
     /// multi-provider support resolve to `.anthropic` via the schema migration.
     let provider: AccountProvider
+    let scope: AccountScope
     let accountName: String?
     let email: String?
     let plan: String?
@@ -50,6 +51,7 @@ struct Account: Identifiable {
     init(
         id: String,
         provider: AccountProvider = .anthropic,
+        scope: AccountScope = .work,
         accountName: String?,
         email: String?,
         plan: String?,
@@ -60,6 +62,7 @@ struct Account: Identifiable {
     ) {
         self.id = id
         self.provider = provider
+        self.scope = scope
         self.accountName = accountName
         self.email = email
         self.plan = plan
@@ -683,6 +686,8 @@ class UsageStore: ObservableObject {
         addColumnIfMissing(db, table: "oauth_credentials",
                            column: "token_expires_at", definition: "TEXT")
 
+        addAccountScopeColumn(db)
+
         // Migration (per-account Codex home, #103): which `CODEX_HOME` speaks
         // for this account. Deliberately **nullable with no DEFAULT** — NULL
         // means "the ambient home" (`$CODEX_HOME`, else `~/.codex`), so every
@@ -911,6 +916,10 @@ class UsageStore: ObservableObject {
         }
     }
 
+    nonisolated static func addAccountScopeColumn(_ db: Connection) {
+        addColumnIfMissing(db, table: "accounts", column: "scope", definition: "TEXT DEFAULT 'work'")
+    }
+
     /// Adds a column only when it isn't already there. `ALTER TABLE ... ADD
     /// COLUMN` throws on a duplicate; checking first keeps the (expected)
     /// already-migrated path free of spurious errors and lets us log the one
@@ -994,7 +1003,14 @@ class UsageStore: ObservableObject {
             for (_, group) in groups where group.count > 1 {
                 let survivorId = pickMergeSurvivor(group.map { (id: $0.id, lastUpdated: $0.lastUpdated) })
                 for candidate in group where candidate.id != survivorId {
-                    mergeAccountRow(db, from: candidate.id, into: survivorId)
+                    mergeAccountRow(db, from: candidate.id, into: survivorId) {
+                        // Either duplicate may carry the local privacy preference.
+                        try db.run("""
+                            UPDATE accounts SET scope = ? WHERE id = ?
+                              AND EXISTS (SELECT 1 FROM accounts WHERE id = ? AND scope = ?)
+                        """, AccountScope.personal.rawValue, survivorId, candidate.id, AccountScope.personal.rawValue)
+                        return true
+                    }
                 }
             }
         } catch {
@@ -1018,14 +1034,20 @@ class UsageStore: ObservableObject {
 
     /// Merges `loserId`'s history, credential, and settings pin onto
     /// `survivorId`, then removes the now-empty `loserId` row. Runs inside a
-    /// transaction so a mid-merge failure never leaves history split across
-    /// two rows with neither id complete.
+    /// transaction with the caller's survivor preparation. Returning false
+    /// from that step cancels the merge before any history moves.
     // Pure function of its arguments — touches no instance/class main-actor
     // state.
     @discardableResult
-    nonisolated static func mergeAccountRow(_ db: Connection, from loserId: String, into survivorId: String) -> Bool {
+    private nonisolated static func mergeAccountRow(
+        _ db: Connection, from loserId: String, into survivorId: String, prepareSurvivor: () throws -> Bool
+    ) -> Bool {
         do {
-            try db.execute("BEGIN")
+            try db.execute("BEGIN IMMEDIATE")
+            guard try prepareSurvivor() else {
+                try db.execute("ROLLBACK")
+                return false
+            }
             try db.run("UPDATE usage_history SET account_id = ? WHERE account_id = ?", survivorId, loserId)
             try db.run("UPDATE probe_snapshots SET account_id = ? WHERE account_id = ?", survivorId, loserId)
             try db.run("UPDATE named_limits SET account_id = ? WHERE account_id = ?", survivorId, loserId)
@@ -1101,22 +1123,15 @@ class UsageStore: ObservableObject {
     /// two real accounts, not a re-key).
     @discardableResult
     nonisolated static func rekeyAccount(_ db: Connection, from oldId: String, to newId: String) -> Bool {
-        guard oldId != newId,
-              (try? db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", newId)) as? Int64 == 0,
-              (try? db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", oldId)) as? Int64 == 1 else { return false }
-        let others = tableColumns(db, "accounts").subtracting(["id"]).sorted()
-        let list = others.joined(separator: ", ")
-        do {
+        guard oldId != newId else { return false }
+        return mergeAccountRow(db, from: oldId, into: newId) {
+            guard (try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", newId)) as? Int64 == 0,
+                  (try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", oldId)) as? Int64 == 1 else { return false }
+            let others = tableColumns(db, "accounts").subtracting(["id"]).sorted()
+            let list = others.joined(separator: ", ")
             try db.run("INSERT INTO accounts (id, \(list)) SELECT ?, \(list) FROM accounts WHERE id = ?", newId, oldId)
-        } catch {
-            FileLogger.shared.error("rekeyAccount: could not copy \(oldId.prefix(8))…: \(error)", category: "DB")
-            return false
+            return true
         }
-        guard mergeAccountRow(db, from: oldId, into: newId) else {
-            try? db.run("DELETE FROM accounts WHERE id = ?", newId)
-            return false
-        }
-        return true
     }
 
     /// Seconds until the account has capacity again — the reset of whichever
@@ -1312,7 +1327,7 @@ class UsageStore: ObservableObject {
                 SELECT id, account_name, email, plan, last_updated,
                        \(hasProvider ? "provider" : "NULL"),
                        \(hasCodexHome ? "codex_home" : "NULL"),
-                       \(storedTokenCount), \(localReading)
+                       \(storedTokenCount), \(localReading), \(accountColumns.contains("scope") ? "scope" : "NULL")
                 FROM accounts ORDER BY last_updated DESC
             """)
 
@@ -1346,6 +1361,7 @@ class UsageStore: ObservableObject {
                 let account = Account(
                     id: accountId,
                     provider: acctProvider,
+                    scope: AccountScope(stored: row[9] as? String),
                     accountName: acctName,
                     email: acctEmail,
                     plan: acctPlan,
@@ -2128,11 +2144,14 @@ class UsageStore: ObservableObject {
                 let updatedAccount = Account(
                     id: oldAccount.id,
                     provider: oldAccount.provider,
+                    scope: oldAccount.scope,
                     accountName: newName,
                     email: backfilledEmail ?? oldAccount.email,
                     plan: oldAccount.plan,
                     lastUpdated: oldAccount.lastUpdated,
-                    latestPercent: oldAccount.latestPercent
+                    latestPercent: oldAccount.latestPercent,
+                    codexHome: oldAccount.codexHome,
+                    isAbsent: oldAccount.isAbsent
                 )
                 accounts[index] = updatedAccount
                 onAccountsChanged?()
@@ -2184,22 +2203,20 @@ class UsageStore: ObservableObject {
     /// a partial delete strands a plaintext OAuth token that nothing in the
     /// app can see (every UI/export query joins through `accounts`), so it is
     /// never rotated and never revoked.
-    func deleteAccount(accountId: String) {
+    @discardableResult
+    func deleteAccount(accountId: String, preservingPersonal: Bool = false) -> Bool {
         do {
-            guard FileManager.default.fileExists(atPath: dbPath) else {
-                return
-            }
+            guard FileManager.default.fileExists(atPath: dbPath) else { return false }
 
             let db = try openDatabase(dbPath)
-            try UsageStore.deleteAccountRows(db, accountId: accountId)
-
-            // Reload to reflect the change
+            let removed = try UsageStore.deleteAccountRows(db, accountId: accountId, preservingPersonal: preservingPersonal)
             loadFromDatabase()
-
+            return removed
         } catch {
             DispatchQueue.main.async {
                 self.error = "Failed to remove account: \(error.localizedDescription)"
             }
+            return false
         }
     }
 
@@ -2210,9 +2227,19 @@ class UsageStore: ObservableObject {
     // Pure function of its arguments — touches no instance/class main-actor
     // state, matching `mergeAccountRow`, so the row-level work stays callable
     // from non-UI contexts.
-    private nonisolated static func deleteAccountRows(_ db: Connection, accountId: String) throws {
+    private nonisolated static func deleteAccountRows(
+        _ db: Connection, accountId: String, preservingPersonal: Bool
+    ) throws -> Bool {
         do {
-            try db.execute("BEGIN")
+            // A separate process can change scope after Paste selects its candidates.
+            // Hold the write lock from this check through the last delete.
+            try db.execute("BEGIN IMMEDIATE")
+            if preservingPersonal,
+               try db.scalar("SELECT 1 FROM accounts WHERE id = ? AND scope IS NOT ?",
+                             accountId, AccountScope.personal.rawValue) == nil {
+                try db.execute("ROLLBACK")
+                return false
+            }
             try db.run("DELETE FROM usage_history WHERE account_id = ?", accountId)
             try db.run("DELETE FROM probe_snapshots WHERE account_id = ?", accountId)
             try db.run("DELETE FROM named_limits WHERE account_id = ?", accountId)
@@ -2225,7 +2252,9 @@ class UsageStore: ObservableObject {
             try db.run("DELETE FROM settings WHERE key = ? AND value = ?",
                        primaryAccountSettingKey, accountId)
             try db.run("DELETE FROM accounts WHERE id = ?", accountId)
+            let removed = try db.scalar("SELECT changes()") as? Int64 == 1
             try db.execute("COMMIT")
+            return removed
         } catch {
             try? db.execute("ROLLBACK")
             throw error

@@ -852,14 +852,14 @@ struct UsagePopoverView: View {
     /// only** — its email, provider, and home label — so the destination host
     /// can name the identity it is missing (#135).
     private func copyAccounts() {
-        // `exportAccountsEnv` returns nil only when there is truly nothing to
-        // report: the store is empty, or every credential is inactive for a
-        // reason unrelated to being a Codex identity. A Codex-only host still
-        // gets a non-nil result (count 0, identityOnly > 0) so its status
-        // message can name what was copied instead of reading a bare,
-        // misleading "Nothing to copy" (#129).
-        guard let (env, count, identityOnly) = oauthPoller.exportAccountsEnv() else {
+        guard let (env, count, identityOnly, skippedPersonal) = oauthPoller.exportAccountsEnv() else {
             flashTransferStatus("Nothing to copy")
+            return
+        }
+
+        let skipped = skippedPersonal == 0 ? "" : " · skipped \(skippedPersonal) personal"
+        guard !env.isEmpty else {
+            flashTransferStatus("Nothing to copy\(skipped)")
             return
         }
 
@@ -872,9 +872,9 @@ struct UsagePopoverView: View {
             ? ""
             : " + \(identityOnly) Codex \(identityOnly == 1 ? "identity" : "identities") (no credential)"
         if count == 0 {
-            flashTransferStatus("Copied \(identityOnly) Codex \(identityOnly == 1 ? "identity" : "identities") (no credentials — provision each host)")
+            flashTransferStatus("Copied \(identityOnly) Codex \(identityOnly == 1 ? "identity" : "identities") (no credentials — provision each host)\(skipped)")
         } else {
-            flashTransferStatus("Copied \(count) account\(count == 1 ? "" : "s")\(identityNote)")
+            flashTransferStatus("Copied \(count) account\(count == 1 ? "" : "s")\(identityNote)\(skipped)")
         }
     }
 
@@ -916,18 +916,19 @@ struct UsagePopoverView: View {
                 // silently unregisters a working, provisioned home — a
                 // destructive act the operator never asked for, to undo work
                 // (`codex provision`) that can only be redone interactively.
-                let providersInPaste = Set(results.filter { !$0.identityOnly }.map { $0.provider })
-                let pastedEmailsByProvider = Dictionary(grouping: results, by: { $0.provider })
-                    .mapValues { Set($0.map { $0.email.lowercased() }) }
-                let toRemove = store.accounts.filter { account in
-                    guard providersInPaste.contains(account.provider) else { return false }
-                    let pastedEmails = pastedEmailsByProvider[account.provider] ?? []
-                    return !pastedEmails.contains((account.email ?? "").lowercased())
+                //
+                // **Personal accounts (#338) are never removed**: Copy omits
+                // them, so their absence from a paste is not a request to
+                // delete them (see `PasteReplacement`).
+                let candidates = PasteReplacement.accountsToRemove(from: store.accounts, results: results)
+                var removed = 0
+                for account in candidates {
+                    if store.deleteAccount(accountId: account.id, preservingPersonal: true) {
+                        removed += 1
+                    }
                 }
-                for account in toRemove { removeAccount(account) }
-                if !toRemove.isEmpty { store.loadFromDatabase() }
 
-                let removedNote = toRemove.isEmpty ? "" : " · removed \(toRemove.count)"
+                let removedNote = removed == 0 ? "" : " · removed \(removed)"
                 flashTransferStatus("Imported \(ok) of \(results.count)\(removedNote)")
             }
         }
@@ -1487,6 +1488,15 @@ struct SummaryRow: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .foregroundColor(isAbsent ? .secondary : .primary)
+                        if account.scope == .personal {
+                            Text("Personal")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 4)
+                                .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                                .fixedSize()
+                                .help("Skipped by Copy and by default when syncing accounts")
+                        }
                         if isAbsent {
                             AbsentBadge()
                         }
