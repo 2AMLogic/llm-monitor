@@ -28,6 +28,7 @@ struct Account: Identifiable {
     /// Which upstream this account belongs to. Rows written before
     /// multi-provider support resolve to `.anthropic` via the schema migration.
     let provider: AccountProvider
+    let scope: AccountScope
     let accountName: String?
     let email: String?
     let plan: String?
@@ -50,6 +51,7 @@ struct Account: Identifiable {
     init(
         id: String,
         provider: AccountProvider = .anthropic,
+        scope: AccountScope = .work,
         accountName: String?,
         email: String?,
         plan: String?,
@@ -60,6 +62,7 @@ struct Account: Identifiable {
     ) {
         self.id = id
         self.provider = provider
+        self.scope = scope
         self.accountName = accountName
         self.email = email
         self.plan = plan
@@ -99,11 +102,30 @@ struct UsageRecord: Identifiable {
     var overageDisabledReason: String? = nil
     /// Whether the account is currently drawing on extra usage.
     var overageInUse: Bool? = nil
-    /// Unused Codex limit resets (`wham/usage`'s `rate_limit_reset_credits`),
-    /// parsed out of this row's `raw_data` archive (#298). nil = unknown —
-    /// never 0 — because most readings (Anthropic, `app-server`, rollout
-    /// snapshots) carry no such object.
+    /// Unused Codex limit resets (`wham/usage`'s `rate_limit_reset_credits`,
+    /// or `codex app-server`'s `rateLimitResetCredits` with each credit's
+    /// own expiry, #392), parsed out of this row's `raw_data` archive
+    /// (#298). nil = unknown — never 0 — because most readings (Anthropic,
+    /// rollout / loom-live snapshots) carry no such object.
     var resetCredits: OpenAIUsageResponse.ResetCredits? = nil
+    /// The latest pasted Claude `cedar_ember` reading for this account (#285),
+    /// from `claude_reset_readings`. nil = none imported (unknown, never 0).
+    var claudeResets: ClaudeResetCredits.Reading? = nil
+    /// The reading's own source tag from the same archive
+    /// (`OpenAIUsageResponse.storedReadingSource`): `codex-rollout-snapshot`,
+    /// `loom-accounts-check-live`, or `peer:<host>` (#320). nil for rows that
+    /// predate the tag. Display-only — `peerHost` renders it as "via <host>"
+    /// so a mirrored reading never masquerades as local.
+    var readingSource: String? = nil
+
+    /// The peer host when this reading was mirrored from one (`source` =
+    /// `peer:<host>`, written by `pollCodexSnapshot`), else nil.
+    var peerHost: String? {
+        guard let source = readingSource,
+              source.hasPrefix(CodexPeerReadings.peerSourcePrefix) else { return nil }
+        let host = String(source.dropFirst(CodexPeerReadings.peerSourcePrefix.count))
+        return host.isEmpty ? nil : host
+    }
 
     /// Overall and per-window provider verdicts from this reading's raw_data.
     var storedStatuses: RankingExporter.StoredStatuses = .unreported
@@ -139,6 +161,12 @@ struct UsageRecord: Identifiable {
     static func parseISO(_ string: String?) -> Date? {
         guard let string = string, !string.isEmpty else { return nil }
         return isoFractional.date(from: string) ?? isoWholeSeconds.date(from: string)
+    }
+
+    /// ISO 8601 at the same millisecond precision we accept from stored readings.
+    static func preciseISO(_ date: Date) -> String {
+        // Keep the canonical spelling of existing whole-second rows for deduplication.
+        isoFractional.string(from: date).replacingOccurrences(of: ".000Z", with: "Z")
     }
 
     // Built once: this is called per row over ~10^5-row tables (transcript
@@ -380,6 +408,15 @@ struct CalibrationDataPoint: Identifiable {
     let tokensPerPoint: Double
 }
 
+/// The latest non-synthetic `usage_history` row for a Codex account, carrying
+/// its archived source tag (`raw_data["source"]`) so `codex list` can report
+/// quota-container and Loom live readings alongside rollout logs.
+struct StoredCodexReading: Sendable {
+    let observedAt: Date
+    let rateLimit: RateLimitSnapshot
+    let source: String?
+}
+
 // `@Published`-driven state is only ever read/written from the main thread
 // today (SwiftUI views on macOS; a single Task-driven headless loop that
 // pumps via `dispatchMain()` on Linux) — @MainActor isolation matches actual
@@ -495,6 +532,7 @@ class UsageStore: ObservableObject {
             );
             CREATE INDEX IF NOT EXISTS idx_usage_account ON usage_history(account_id);
             CREATE INDEX IF NOT EXISTS idx_usage_timestamp ON usage_history(timestamp DESC);
+            CREATE INDEX IF NOT EXISTS idx_usage_account_instant ON usage_history(account_id, julianday(timestamp), id);
             CREATE INDEX IF NOT EXISTS idx_probe_account_time ON probe_snapshots(account_id, timestamp DESC);
             CREATE INDEX IF NOT EXISTS idx_named_limits_account_time
                 ON named_limits(account_id, limit_name, timestamp DESC);
@@ -606,6 +644,15 @@ class UsageStore: ObservableObject {
                 ON quota_calibration_daily(day, scope, IFNULL(account_id, ''));
             CREATE INDEX IF NOT EXISTS idx_quota_calibration_day
                 ON quota_calibration_daily(day DESC);
+
+            -- Latest pasted Claude limit-reset reading per account (#285). Not
+            -- a usage_history column: a pasted reading is not tied to a poll.
+            -- `grants_json` is the trimmed grant list only (no identity fields).
+            CREATE TABLE IF NOT EXISTS claude_reset_readings (
+                account_id TEXT PRIMARY KEY,
+                observed_at TEXT NOT NULL,
+                grants_json TEXT NOT NULL
+            );
         """)
 
         // Migration: add token_rolled_at to older DBs. `updated_at` can't serve
@@ -639,6 +686,8 @@ class UsageStore: ObservableObject {
         addColumnIfMissing(db, table: "oauth_credentials",
                            column: "token_expires_at", definition: "TEXT")
 
+        addAccountScopeColumn(db)
+
         // Migration (per-account Codex home, #103): which `CODEX_HOME` speaks
         // for this account. Deliberately **nullable with no DEFAULT** — NULL
         // means "the ambient home" (`$CODEX_HOME`, else `~/.codex`), so every
@@ -662,6 +711,11 @@ class UsageStore: ObservableObject {
         // session container owns that home's refresh chain (`CodexProfiles`).
         addColumnIfMissing(db, table: "accounts",
                            column: "codex_home_mode", definition: "TEXT")
+
+        // A profile discovered before login keeps its local row and history.
+        // The first verified quota probe records its native account ID here.
+        addColumnIfMissing(db, table: "accounts",
+                           column: "codex_profile_account_id", definition: "TEXT")
 
         // Migration (transcript ingest, #197): the Claude session a subagent
         // transcript belongs to.
@@ -862,6 +916,10 @@ class UsageStore: ObservableObject {
         }
     }
 
+    nonisolated static func addAccountScopeColumn(_ db: Connection) {
+        addColumnIfMissing(db, table: "accounts", column: "scope", definition: "TEXT DEFAULT 'work'")
+    }
+
     /// Adds a column only when it isn't already there. `ALTER TABLE ... ADD
     /// COLUMN` throws on a duplicate; checking first keeps the (expected)
     /// already-migrated path free of spurious errors and lets us log the one
@@ -945,7 +1003,14 @@ class UsageStore: ObservableObject {
             for (_, group) in groups where group.count > 1 {
                 let survivorId = pickMergeSurvivor(group.map { (id: $0.id, lastUpdated: $0.lastUpdated) })
                 for candidate in group where candidate.id != survivorId {
-                    mergeAccountRow(db, from: candidate.id, into: survivorId)
+                    mergeAccountRow(db, from: candidate.id, into: survivorId) {
+                        // Either duplicate may carry the local privacy preference.
+                        try db.run("""
+                            UPDATE accounts SET scope = ? WHERE id = ?
+                              AND EXISTS (SELECT 1 FROM accounts WHERE id = ? AND scope = ?)
+                        """, AccountScope.personal.rawValue, survivorId, candidate.id, AccountScope.personal.rawValue)
+                        return true
+                    }
                 }
             }
         } catch {
@@ -969,14 +1034,20 @@ class UsageStore: ObservableObject {
 
     /// Merges `loserId`'s history, credential, and settings pin onto
     /// `survivorId`, then removes the now-empty `loserId` row. Runs inside a
-    /// transaction so a mid-merge failure never leaves history split across
-    /// two rows with neither id complete.
+    /// transaction with the caller's survivor preparation. Returning false
+    /// from that step cancels the merge before any history moves.
     // Pure function of its arguments — touches no instance/class main-actor
     // state.
     @discardableResult
-    nonisolated static func mergeAccountRow(_ db: Connection, from loserId: String, into survivorId: String) -> Bool {
+    private nonisolated static func mergeAccountRow(
+        _ db: Connection, from loserId: String, into survivorId: String, prepareSurvivor: () throws -> Bool
+    ) -> Bool {
         do {
-            try db.execute("BEGIN")
+            try db.execute("BEGIN IMMEDIATE")
+            guard try prepareSurvivor() else {
+                try db.execute("ROLLBACK")
+                return false
+            }
             try db.run("UPDATE usage_history SET account_id = ? WHERE account_id = ?", survivorId, loserId)
             try db.run("UPDATE probe_snapshots SET account_id = ? WHERE account_id = ?", survivorId, loserId)
             try db.run("UPDATE named_limits SET account_id = ? WHERE account_id = ?", survivorId, loserId)
@@ -1052,22 +1123,15 @@ class UsageStore: ObservableObject {
     /// two real accounts, not a re-key).
     @discardableResult
     nonisolated static func rekeyAccount(_ db: Connection, from oldId: String, to newId: String) -> Bool {
-        guard oldId != newId,
-              (try? db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", newId)) as? Int64 == 0,
-              (try? db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", oldId)) as? Int64 == 1 else { return false }
-        let others = tableColumns(db, "accounts").subtracting(["id"]).sorted()
-        let list = others.joined(separator: ", ")
-        do {
+        guard oldId != newId else { return false }
+        return mergeAccountRow(db, from: oldId, into: newId) {
+            guard (try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", newId)) as? Int64 == 0,
+                  (try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", oldId)) as? Int64 == 1 else { return false }
+            let others = tableColumns(db, "accounts").subtracting(["id"]).sorted()
+            let list = others.joined(separator: ", ")
             try db.run("INSERT INTO accounts (id, \(list)) SELECT ?, \(list) FROM accounts WHERE id = ?", newId, oldId)
-        } catch {
-            FileLogger.shared.error("rekeyAccount: could not copy \(oldId.prefix(8))…: \(error)", category: "DB")
-            return false
+            return true
         }
-        guard mergeAccountRow(db, from: oldId, into: newId) else {
-            try? db.run("DELETE FROM accounts WHERE id = ?", newId)
-            return false
-        }
-        return true
     }
 
     /// Seconds until the account has capacity again — the reset of whichever
@@ -1233,9 +1297,10 @@ class UsageStore: ObservableObject {
 
             var loadedAccounts: [Account] = []
 
+            let now = Date()
             let isoFormatter = ISO8601DateFormatter()
             isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let nowString = isoFormatter.string(from: Date())
+            let nowString = isoFormatter.string(from: now)
 
             // Load accounts using raw SQL. `provider` and `codex_home` are
             // selected only when the column exists, so a database that hasn't
@@ -1262,7 +1327,7 @@ class UsageStore: ObservableObject {
                 SELECT id, account_name, email, plan, last_updated,
                        \(hasProvider ? "provider" : "NULL"),
                        \(hasCodexHome ? "codex_home" : "NULL"),
-                       \(storedTokenCount), \(localReading)
+                       \(storedTokenCount), \(localReading), \(accountColumns.contains("scope") ? "scope" : "NULL")
                 FROM accounts ORDER BY last_updated DESC
             """)
 
@@ -1283,49 +1348,51 @@ class UsageStore: ObservableObject {
                     hasLocalReading: ((row[8] as? Int64) ?? 0) != 0
                 )
 
-                // Get latest percent from usage_history
-                var percent: Double? = nil
-                let usageStmt = try db.prepare(
-                    "SELECT primary_percent FROM usage_history WHERE account_id = ? AND timestamp <= ? ORDER BY timestamp DESC, rowid DESC LIMIT 1"
+                // Load latest usage once for both `Account.latestPercent` and
+                // `latestUsage` so display surfaces never disagree. For OpenAI
+                // accounts, prefer the newest non-synthetic observation with a
+                // current (unexpired) window so a rolled-over peer/live reading
+                // cannot mask a still-valid local rollout (#320).
+                let latestRow = try Self.latestUsageRow(
+                    in: db, accountId: accountId, provider: acctProvider,
+                    cutoffISO: nowString, now: now, onlyReal: false
                 )
-                for usageRow in usageStmt.bind(accountId, nowString) {
-                    percent = usageRow[0] as? Double
-                }
 
                 let account = Account(
                     id: accountId,
                     provider: acctProvider,
+                    scope: AccountScope(stored: row[9] as? String),
                     accountName: acctName,
                     email: acctEmail,
                     plan: acctPlan,
                     lastUpdated: UsageRecord.parseISO(acctLastUpdated),
-                    latestPercent: percent,
+                    latestPercent: latestRow?.primaryPercent,
                     codexHome: acctCodexHome,
                     isAbsent: acctAbsent
                 )
                 loadedAccounts.append(account)
 
-                // Load latest usage for this account
-                let latestStmt = try db.prepare(
-                    "SELECT id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data FROM usage_history WHERE account_id = ? AND timestamp <= ? ORDER BY timestamp DESC, rowid DESC LIMIT 1"
-                )
-                for usageRow in latestStmt.bind(accountId, nowString) {
+                if let latestRow = latestRow {
                     var record = UsageRecord(
-                        id: (usageRow[0] as? Int64) ?? 0,
+                        id: latestRow.id,
                         accountId: accountId,
-                        timestamp: UsageRecord.parseISO(usageRow[1] as? String) ?? Date(),
-                        primaryPercent: usageRow[2] as? Double,
-                        sessionPercent: usageRow[3] as? Double,
-                        weeklyAllPercent: usageRow[4] as? Double,
-                        weeklySONnetPercent: usageRow[5] as? Double,
-                        sessionReset: usageRow[6] as? String,
-                        weeklyReset: usageRow[7] as? String
+                        timestamp: UsageRecord.parseISO(latestRow.timestamp) ?? now,
+                        primaryPercent: latestRow.primaryPercent,
+                        sessionPercent: latestRow.sessionPercent,
+                        weeklyAllPercent: latestRow.weeklyAllPercent,
+                        weeklySONnetPercent: latestRow.weeklySonnetPercent,
+                        sessionReset: latestRow.sessionReset,
+                        weeklyReset: latestRow.weeklyReset
                     )
                     // Unused Codex limit resets ride the row's `raw_data`
                     // archive (#298); nil for every reading that carries none.
-                    let rawData = usageRow[8] as? String
+                    let rawData = latestRow.rawData
                     record.resetCredits = OpenAIUsageResponse.parseStoredReading(rawData).credits
-                    record.storedStatuses = RankingExporter.parseStoredStatuses(rawData)
+                    record.storedStatuses = latestRow.effectiveStoredStatuses
+                    // The reading's own source tag (#320) — what names a
+                    // peer-fed row's origin host in the row tooltip.
+                    record.readingSource = OpenAIUsageResponse.storedReadingSource(rawData)
+                    record.claudeResets = Self.loadClaudeResets(db: db, accountId: accountId)
 
                     // Premium/Fable allocation + overage come from the latest
                     // Fable probe snapshot's raw headers.
@@ -1419,7 +1486,43 @@ class UsageStore: ObservableObject {
         return filteredPoints
     }
 
-    func loadHistory(for accountId: String, daysBack: Int = 7, minChangePercent: Double = 1.0) -> [UsageDataPoint] {
+    nonisolated func loadProviderHistory(for provider: AccountProvider) async throws -> ProviderUsageHistory {
+        try Task.checkCancellation()
+        let db = try openDatabase(dbPath, readonly: true)
+        try db.execute("BEGIN")
+        let history = try ProviderUsageHistory.load(db: db, provider: provider, now: Date())
+        try db.execute("COMMIT")
+        return history
+    }
+
+    /// The hidden comparison traces still set the slider's seven-day domain.
+    /// Read the newest plottable timestamp without building those traces.
+    nonisolated func latestComparisonTimestamp(among accounts: Set<String>, daysBack: Int = 7) -> Date? {
+        guard !accounts.isEmpty else { return nil }
+        do {
+            let db = try openDatabase(dbPath, readonly: true)
+            let stmt = try db.prepare("""
+                SELECT timestamp FROM usage_history
+                WHERE account_id = ? AND julianday(timestamp) >= julianday(?) AND weekly_all_percent IS NOT NULL
+                ORDER BY julianday(timestamp) DESC, id DESC
+            """)
+            let cutoff = cutoffISOString(daysBack: daysBack)
+            var latest: Date?
+            for account in accounts {
+                for row in stmt.bind(account, cutoff) {
+                    guard let date = UsageRecord.parseISO(row[0] as? String) else { continue }
+                    latest = max(latest ?? date, date)
+                    break
+                }
+            }
+            return latest
+        } catch {
+            print("Error loading comparison timestamp: \(error)")
+        }
+        return nil
+    }
+
+    nonisolated func loadHistory(for accountId: String, daysBack: Int = 7, minChangePercent: Double = 1.0) -> [UsageDataPoint] {
         do {
             guard FileManager.default.fileExists(atPath: dbPath) else {
                 return []
@@ -1428,9 +1531,11 @@ class UsageStore: ObservableObject {
             let db = try openDatabase(dbPath, readonly: true)
             let cutoffString = cutoffISOString(daysBack: daysBack)
 
-            let stmt = try db.prepare(
-                "SELECT timestamp, weekly_all_percent FROM usage_history WHERE account_id = ? AND timestamp >= ? ORDER BY timestamp ASC"
-            )
+            let stmt = try db.prepare("""
+                SELECT timestamp, weekly_all_percent FROM usage_history
+                WHERE account_id = ? AND julianday(timestamp) >= julianday(?)
+                ORDER BY julianday(timestamp), id
+            """)
 
             var rawPoints: [(Date, Double)] = []
 
@@ -1468,7 +1573,7 @@ class UsageStore: ObservableObject {
         }
     }
 
-    func loadFullHistory(for accountId: String, daysBack: Int = 7, minChangePercent: Double = 1.0) -> [FullUsageDataPoint] {
+    nonisolated func loadFullHistory(for accountId: String, daysBack: Int = 7, minChangePercent: Double = 1.0) -> [FullUsageDataPoint] {
         do {
             guard FileManager.default.fileExists(atPath: dbPath) else {
                 return []
@@ -1477,9 +1582,11 @@ class UsageStore: ObservableObject {
             let db = try openDatabase(dbPath, readonly: true)
             let cutoffString = cutoffISOString(daysBack: daysBack)
 
-            let stmt = try db.prepare(
-                "SELECT timestamp, session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? AND timestamp >= ? ORDER BY timestamp ASC"
-            )
+            let stmt = try db.prepare("""
+                SELECT timestamp, session_percent, weekly_all_percent FROM usage_history
+                WHERE account_id = ? AND julianday(timestamp) >= julianday(?)
+                ORDER BY julianday(timestamp), id
+            """)
 
             var rawPoints: [FullUsageDataPoint] = []
 
@@ -1561,7 +1668,7 @@ class UsageStore: ObservableObject {
               let stmt = try? db.prepare("""
                   SELECT raw_data FROM usage_history
                   WHERE account_id = ? AND is_synthetic = 0
-                  ORDER BY timestamp DESC LIMIT 1
+                  ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1
               """) else { return nil }
         for row in stmt.bind(accountId) {
             return OpenAIUsageResponse.parseStoredReading(row[0] as? String)
@@ -1569,43 +1676,284 @@ class UsageStore: ObservableObject {
         return nil
     }
 
+    /// The latest pasted Claude reset reading for an account (#285), or nil.
+    nonisolated static func loadClaudeResets(db: Connection, accountId: String) -> ClaudeResetCredits.Reading? {
+        guard let stmt = try? db.prepare(
+            "SELECT observed_at, grants_json FROM claude_reset_readings WHERE account_id = ?"
+        ) else { return nil }
+        for row in stmt.bind(accountId) {
+            guard let observed = UsageRecord.parseISO(row[0] as? String),
+                  let grants = ClaudeResetCredits.decode(row[1] as? String) else { return nil }
+            return ClaudeResetCredits.Reading(grants: grants, observedAt: observed)
+        }
+        return nil
+    }
+
+    /// Store the latest pasted reading for an existing account, replacing any
+    /// earlier one. Returns false (writing nothing) for an unknown account.
+    nonisolated func saveClaudeResets(accountId: String, grants: [ClaudeResetCredits.Grant], observedAt: Date) -> Bool {
+        guard let db = try? openDatabase(dbPath),
+              let json = ClaudeResetCredits.encode(grants),
+              (try? db.scalar("SELECT 1 FROM accounts WHERE id = ?", accountId)) != nil
+        else { return false }
+        let stamp = ISO8601DateFormatter().string(from: observedAt)
+        return (try? db.run(
+            "INSERT OR REPLACE INTO claude_reset_readings (account_id, observed_at, grants_json) VALUES (?, ?, ?)",
+            accountId, stamp, json)) != nil
+    }
+
+    /// Resolve `<id|email>` to a Claude account id, or nil.
+    nonisolated func claudeAccountId(matching key: String) -> String? {
+        guard let db = try? openDatabase(dbPath, readonly: true),
+              let stmt = try? db.prepare(
+                "SELECT id FROM accounts WHERE provider = 'anthropic' AND (id = ? OR LOWER(email) = LOWER(?)) LIMIT 1")
+        else { return nil }
+        for row in stmt.bind(key, key) { return row[0] as? String }
+        return nil
+    }
+
+    /// One selected `usage_history` row shared by `loadFromDatabase` and
+    /// `RankingExporter.statusReading` so account display, headless summary,
+    /// `accounts list`, and `ranking.json` always read the same observation.
+    struct LatestUsageRow {
+        let id: Int64
+        let timestamp: String?
+        let primaryPercent: Double?
+        let sessionPercent: Double?
+        let weeklyAllPercent: Double?
+        let weeklySonnetPercent: Double?
+        let sessionReset: String?
+        let weeklyReset: String?
+        let rawData: String?
+        /// True when a window on this row was dropped because its reset had
+        /// already passed at the evaluation instant.
+        let sessionExpired: Bool
+        let weeklyExpired: Bool
+
+        /// Parsed provider verdicts from `rawData`, clearing any window verdict
+        /// whose window already rolled over.
+        var effectiveStoredStatuses: RankingExporter.StoredStatuses {
+            let parsed = RankingExporter.parseStoredStatuses(rawData)
+            guard sessionExpired || weeklyExpired else { return parsed }
+            if sessionPercent == nil && weeklyAllPercent == nil { return .unreported }
+            let session = sessionExpired ? nil : parsed.session
+            let weekly = weeklyExpired ? nil : parsed.weekly
+            let overall: String?
+            if parsed.overall == "rejected" && session != "rejected" && weekly != "rejected" {
+                overall = nil
+            } else {
+                overall = parsed.overall
+            }
+            return RankingExporter.StoredStatuses(overall: overall, session: session, weekly: weekly)
+        }
+    }
+
+    /// Include the newest observation for attribution even when it has expired.
+    /// SQLite can skip older, expired windows before reading their JSON into Swift.
+    /// Unknown reset formats pass through to the normal window decoder, as do
+    /// resets in the evaluation millisecond (the decoder checks the exact instant).
+    private nonisolated static func codexHistoryCandidates(matching scope: String) -> String {
+        func possibleWindow(percent: String, reset: String) -> String {
+            let utcReset = "CASE WHEN \(reset) GLOB '????-??-??T??:??:??*Z' THEN julianday(\(reset)) END"
+            return "(\(percent) IS NOT NULL AND COALESCE(\(utcReset) >= julianday(:now), 1))"
+        }
+        return """
+            AND (id = (SELECT id FROM usage_history WHERE \(scope)
+                       ORDER BY julianday(timestamp) DESC, id DESC LIMIT 1)
+                 OR \(possibleWindow(percent: "session_percent", reset: "session_reset"))
+                 OR \(possibleWindow(percent: "weekly_all_percent", reset: "weekly_reset")))
+        """
+    }
+
+    /// Select the latest usage row for one account. For OpenAI accounts, walk
+    /// real (`is_synthetic = 0`) rows newest-first and return the newest row
+    /// that still has at least one current (unexpired) window, dropping any
+    /// individual expired window on that row — matching `latestStoredCodexReading`
+    /// so an expired peer or live reading cannot hide a still-valid local
+    /// observation (#320). Once every window has rolled over, keep the newest
+    /// observation's metadata for attribution. Other providers use the newest row.
+    nonisolated static func latestUsageRow(
+        in db: Connection,
+        accountId: String,
+        provider: AccountProvider,
+        cutoffISO: String? = nil,
+        now: Date = Date(),
+        onlyReal: Bool = false
+    ) throws -> LatestUsageRow? {
+        func decodeRaw(_ row: [Any?]) -> LatestUsageRow {
+            LatestUsageRow(
+                id: (row[0] as? Int64) ?? 0,
+                timestamp: row[1] as? String,
+                primaryPercent: row[2] as? Double,
+                sessionPercent: row[3] as? Double,
+                weeklyAllPercent: row[4] as? Double,
+                weeklySonnetPercent: row[5] as? Double,
+                sessionReset: row[6] as? String,
+                weeklyReset: row[7] as? String,
+                rawData: row[8] as? String,
+                sessionExpired: false,
+                weeklyExpired: false
+            )
+        }
+
+        func query(onlyReal: Bool, currentWindows: Bool = false) throws -> Statement {
+            var clauses = ["account_id = ?1"]
+            var bindings: [Any?] = [accountId]
+            if onlyReal { clauses.append("is_synthetic = 0") }
+            if let cutoffISO {
+                clauses.append("julianday(timestamp) <= julianday(?2)")
+                bindings.append(cutoffISO)
+            }
+            let scope = clauses.joined(separator: " AND ")
+            let candidates = currentWindows ? codexHistoryCandidates(matching: scope) : ""
+            if currentWindows { bindings.append(UsageRecord.preciseISO(now)) }
+            return try db.prepare("""
+                SELECT id, timestamp, primary_percent, session_percent, weekly_all_percent,
+                       weekly_sonnet_percent, session_reset, weekly_reset, raw_data
+                FROM usage_history
+                WHERE \(scope) \(candidates)
+                ORDER BY julianday(timestamp) DESC, id DESC
+                \(currentWindows ? "" : "LIMIT 1")
+            """).bind(values: bindings)
+        }
+
+        if provider != .openai {
+            let stmt = try query(onlyReal: onlyReal)
+            return try stmt.stepRow().map(decodeRaw)
+        }
+
+        // An older weekly window may outlive any number of newer sessions.
+        let stmt = try query(onlyReal: true, currentWindows: true)
+        var newest: LatestUsageRow?
+        while let row = try stmt.stepRow() {
+            let raw = decodeRaw(row)
+            let sessionWindow = raw.sessionPercent.map {
+                RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(raw.sessionReset))
+            }
+            let weeklyWindow = raw.weeklyAllPercent.map {
+                RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(raw.weeklyReset))
+            }
+            let current = RateLimitSnapshot(session: sessionWindow, weekly: weeklyWindow).current(at: now)
+            let activeSession = current.session?.usedPercent
+            let activeWeekly = current.weekly?.usedPercent
+            let projected = LatestUsageRow(
+                id: raw.id,
+                timestamp: raw.timestamp,
+                primaryPercent: [activeSession, activeWeekly].compactMap { $0 }.max(),
+                sessionPercent: activeSession,
+                weeklyAllPercent: activeWeekly,
+                weeklySonnetPercent: current.weekly == nil ? nil : raw.weeklySonnetPercent,
+                sessionReset: current.session == nil ? nil : raw.sessionReset,
+                weeklyReset: current.weekly == nil ? nil : raw.weeklyReset,
+                rawData: raw.rawData,
+                sessionExpired: sessionWindow != nil && current.session == nil,
+                weeklyExpired: weeklyWindow != nil && current.weekly == nil
+            )
+            if !current.isEmpty { return projected }
+            if newest == nil { newest = projected }
+        }
+        if let newest = newest { return newest }
+        if !onlyReal {
+            let fallback = try query(onlyReal: false)
+            return try fallback.stepRow().map(decodeRaw)
+        }
+        return nil
+    }
+
+    /// The stored reading `codex list` should report for one account, paired
+    /// with its archived `raw_data["source"]` tag when present: the newest real
+    /// (non-synthetic) row that still has a current window (reset in the
+    /// future or unknown) — so a newer reading whose only window has rolled
+    /// over cannot hide an older source whose window is still running. When
+    /// every row has fully expired, the newest row is returned so the caller
+    /// can still report its age and source. Read-only, never spawns a
+    /// subprocess, and returns nil when no dated row exists.
+    nonisolated func latestStoredCodexReading(accountId: String, now: Date = Date()) -> StoredCodexReading? {
+        guard FileManager.default.fileExists(atPath: dbPath),
+              let db = try? openDatabase(dbPath, readonly: true) else { return nil }
+        return try? Self.latestStoredCodexReading(in: db, accountId: accountId, now: now, forPeer: false)
+    }
+
+    /// The peer export uses the same chronological search as the CLI, but only
+    /// local observations can travel and an expired row has no display value.
+    nonisolated static func latestStoredCodexReading(
+        in db: Connection, accountId: String, now: Date, forPeer: Bool
+    ) throws -> StoredCodexReading? {
+        let scope = "account_id = ?1 AND is_synthetic = 0"
+        let stmt = try db.prepare("""
+            SELECT timestamp, session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
+            FROM usage_history
+            WHERE \(scope) \(codexHistoryCandidates(matching: scope))
+            ORDER BY julianday(timestamp) DESC, id DESC
+        """).bind(accountId, UsageRecord.preciseISO(now))
+        var newest: StoredCodexReading?
+        while let row = try stmt.stepRow() {
+            guard let observedAt = UsageRecord.parseISO(row[0] as? String) else { continue }
+            let source = OpenAIUsageResponse.storedReadingSource(row[5] as? String)
+            if forPeer && source?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true { continue }
+            let session = (row[1] as? Double).map {
+                RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(row[3] as? String))
+            }
+            let weekly = (row[2] as? Double).map {
+                RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(row[4] as? String))
+            }
+            let snapshot = RateLimitSnapshot(session: session, weekly: weekly)
+            let current = snapshot.current(at: now)
+            if !current.isEmpty {
+                return StoredCodexReading(observedAt: observedAt, rateLimit: current, source: source)
+            }
+            if !forPeer && newest == nil {
+                newest = StoredCodexReading(observedAt: observedAt, rateLimit: current, source: source)
+            }
+        }
+        return newest
+    }
+
     /// Load hourly token usage for an account from Claude Code data
-    func loadTokenHistory(for accountId: String, daysBack: Int = 7) -> [TokenDataPoint] {
+    nonisolated func loadTokenHistory(for accountId: String, daysBack: Int = 7) -> [TokenDataPoint] {
+        loadTokenHistoryByAccount(for: accountId, daysBack: daysBack)[accountId] ?? []
+    }
+
+    /// Group the visible comparison accounts in one pass over recent token usage.
+    nonisolated func loadTokenHistoryByAccount(for accountId: String? = nil, daysBack: Int = 7) -> [String: [TokenDataPoint]] {
         do {
             guard FileManager.default.fileExists(atPath: dbPath) else {
-                return []
+                return [:]
             }
 
             let db = try openDatabase(dbPath, readonly: true)
             let cutoffString = cutoffISOString(daysBack: daysBack)
 
+            let attribution = "COALESCE(ts.override_account_id, ts.inferred_account_id)"
+            let predicate = accountId == nil ? "IS NOT NULL" : "= ?"
             let sql = """
                 SELECT
                     strftime('%Y-%m-%dT%H:00:00Z', tu.timestamp) as hour,
                     SUM(tu.input_tokens) as input_tokens,
                     SUM(tu.output_tokens) as output_tokens,
                     SUM(tu.cache_creation_tokens) as cache_creation_tokens,
-                    SUM(tu.cache_read_tokens) as cache_read_tokens
+                    SUM(tu.cache_read_tokens) as cache_read_tokens,
+                    \(attribution) AS account
                 FROM token_usage tu
                 JOIN token_sessions ts ON tu.session_id = ts.session_id
-                WHERE COALESCE(ts.override_account_id, ts.inferred_account_id) = ?
-                  AND tu.timestamp >= ?
-                GROUP BY hour
+                WHERE tu.timestamp >= ? AND \(attribution) \(predicate)
+                GROUP BY account, hour
                 ORDER BY hour ASC
             """
 
-            var dataPoints: [TokenDataPoint] = []
+            var dataPoints: [String: [TokenDataPoint]] = [:]
             let statement = try db.prepare(sql)
 
-            for row in statement.bind(accountId, cutoffString) {
-                if let hourStr = row[0] as? String,
+            let bindings = [cutoffString] + (accountId.map { [$0] } ?? [])
+            for row in statement.bind(values: bindings) {
+                if let account = row[5] as? String, let hourStr = row[0] as? String,
                    let date = UsageRecord.parseISO(hourStr) {
                     let inputTokens = (row[1] as? Int64) ?? 0
                     let outputTokens = (row[2] as? Int64) ?? 0
                     let cacheCreationTokens = (row[3] as? Int64) ?? 0
                     let cacheReadTokens = (row[4] as? Int64) ?? 0
 
-                    dataPoints.append(TokenDataPoint(
+                    dataPoints[account, default: []].append(TokenDataPoint(
                         timestamp: date,
                         inputTokens: inputTokens,
                         outputTokens: outputTokens,
@@ -1619,7 +1967,7 @@ class UsageStore: ObservableObject {
 
         } catch {
             print("Error loading token history: \(error)")
-            return []
+            return [:]
         }
     }
 
@@ -1692,14 +2040,13 @@ class UsageStore: ObservableObject {
     /// nothing to show under any surface; a caller with `true` here but
     /// `hasTokenData(for:) == false` for every account should fall back to
     /// `loadHostTotalTokenHistory`.
-    func hasAnyTokenUsageData() -> Bool {
+    nonisolated func hasAnyTokenUsageData() -> Bool {
         do {
             guard FileManager.default.fileExists(atPath: dbPath) else {
                 return false
             }
             let db = try openDatabase(dbPath, readonly: true)
-            let count = try db.scalar("SELECT COUNT(*) FROM token_usage") as? Int64 ?? 0
-            return count > 0
+            return try db.scalar("SELECT 1 FROM token_usage LIMIT 1") != nil
         } catch {
             print("Error checking token_usage presence: \(error)")
             return false
@@ -1797,11 +2144,14 @@ class UsageStore: ObservableObject {
                 let updatedAccount = Account(
                     id: oldAccount.id,
                     provider: oldAccount.provider,
+                    scope: oldAccount.scope,
                     accountName: newName,
                     email: backfilledEmail ?? oldAccount.email,
                     plan: oldAccount.plan,
                     lastUpdated: oldAccount.lastUpdated,
-                    latestPercent: oldAccount.latestPercent
+                    latestPercent: oldAccount.latestPercent,
+                    codexHome: oldAccount.codexHome,
+                    isAbsent: oldAccount.isAbsent
                 )
                 accounts[index] = updatedAccount
                 onAccountsChanged?()
@@ -1853,22 +2203,20 @@ class UsageStore: ObservableObject {
     /// a partial delete strands a plaintext OAuth token that nothing in the
     /// app can see (every UI/export query joins through `accounts`), so it is
     /// never rotated and never revoked.
-    func deleteAccount(accountId: String) {
+    @discardableResult
+    func deleteAccount(accountId: String, preservingPersonal: Bool = false) -> Bool {
         do {
-            guard FileManager.default.fileExists(atPath: dbPath) else {
-                return
-            }
+            guard FileManager.default.fileExists(atPath: dbPath) else { return false }
 
             let db = try openDatabase(dbPath)
-            try UsageStore.deleteAccountRows(db, accountId: accountId)
-
-            // Reload to reflect the change
+            let removed = try UsageStore.deleteAccountRows(db, accountId: accountId, preservingPersonal: preservingPersonal)
             loadFromDatabase()
-
+            return removed
         } catch {
             DispatchQueue.main.async {
                 self.error = "Failed to remove account: \(error.localizedDescription)"
             }
+            return false
         }
     }
 
@@ -1879,9 +2227,19 @@ class UsageStore: ObservableObject {
     // Pure function of its arguments — touches no instance/class main-actor
     // state, matching `mergeAccountRow`, so the row-level work stays callable
     // from non-UI contexts.
-    private nonisolated static func deleteAccountRows(_ db: Connection, accountId: String) throws {
+    private nonisolated static func deleteAccountRows(
+        _ db: Connection, accountId: String, preservingPersonal: Bool
+    ) throws -> Bool {
         do {
-            try db.execute("BEGIN")
+            // A separate process can change scope after Paste selects its candidates.
+            // Hold the write lock from this check through the last delete.
+            try db.execute("BEGIN IMMEDIATE")
+            if preservingPersonal,
+               try db.scalar("SELECT 1 FROM accounts WHERE id = ? AND scope IS NOT ?",
+                             accountId, AccountScope.personal.rawValue) == nil {
+                try db.execute("ROLLBACK")
+                return false
+            }
             try db.run("DELETE FROM usage_history WHERE account_id = ?", accountId)
             try db.run("DELETE FROM probe_snapshots WHERE account_id = ?", accountId)
             try db.run("DELETE FROM named_limits WHERE account_id = ?", accountId)
@@ -1894,7 +2252,9 @@ class UsageStore: ObservableObject {
             try db.run("DELETE FROM settings WHERE key = ? AND value = ?",
                        primaryAccountSettingKey, accountId)
             try db.run("DELETE FROM accounts WHERE id = ?", accountId)
+            let removed = try db.scalar("SELECT changes()") as? Int64 == 1
             try db.execute("COMMIT")
+            return removed
         } catch {
             try? db.execute("ROLLBACK")
             throw error

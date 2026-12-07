@@ -92,6 +92,18 @@ struct PoolAccountInput {
 ///
 /// Portable core: no AppKit / SwiftUI / Combine / os.Logger — builds on Linux.
 enum ProviderPoolSummary {
+    static func totalHeadroom(
+        rows: [(account: Account, usage: UsageRecord?)], tokenStatuses: [String: TokenStatus],
+        pollInterval: TimeInterval, now: Date = Date()
+    ) -> Int? {
+        let scores = rows.compactMap { row in
+            let usage = AccountFreshness.displayUsage(for: row.account, usage: row.usage,
+                tokenStatus: tokenStatuses[row.account.id], pollInterval: pollInterval, now: now)
+            return headroomScore(usage).map { Int($0.rounded()) }
+        }
+        return scores.isEmpty ? nil : scores.reduce(0, +)
+    }
+
     /// Counts for one pool slice (all accounts, or one provider's).
     struct Tally: Equatable {
         var usable = 0
@@ -178,7 +190,11 @@ enum ProviderPoolSummary {
             // (absent) are presented as current by neither bucket; no reading
             // at all is unknown, not capacity.
             let eligible = !input.account.isAbsent && !stale && input.usage != nil
-            if eligible, input.status == "available" {
+            // A Codex row may retain only its observation time after both
+            // windows expire. It supplies attribution, but no usable capacity.
+            let hasUsage = input.account.provider != .openai
+                || input.usage?.sessionPercent != nil || input.usage?.weeklyAllPercent != nil
+            if eligible, hasUsage, input.status == "available" {
                 result.usable += 1
             } else {
                 if eligible, input.status == "exhausted" {

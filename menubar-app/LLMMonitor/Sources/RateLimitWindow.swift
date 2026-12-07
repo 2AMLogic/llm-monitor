@@ -18,6 +18,16 @@ import Foundation
 ///
 /// Portable core: no AppKit / SwiftUI / Combine / os.Logger — builds on Linux.
 
+/// Local sharing preference. Rows created before account scopes default to work.
+enum AccountScope: String {
+    case work
+    case personal
+
+    init(stored: String?) {
+        self = stored.flatMap(Self.init(rawValue:)) ?? .work
+    }
+}
+
 // MARK: - Provider identity
 
 /// Which upstream an account belongs to.
@@ -245,6 +255,14 @@ struct RateLimitSnapshot {
     /// True when the provider reported no session and no weekly window — i.e.
     /// there is nothing to score or display.
     var isEmpty: Bool { session == nil && weekly == nil }
+
+    /// Keep windows whose reset is still ahead, including those with no known reset.
+    func current(at now: Date) -> Self {
+        func active(_ window: RateLimitWindow) -> Bool { window.resetAt.map { $0 > now } ?? true }
+        return Self(session: session.flatMap { active($0) ? $0 : nil },
+                    weekly: weekly.flatMap { active($0) ? $0 : nil },
+                    named: named.filter { active($0.value) }, overallStatus: overallStatus)
+    }
 
     /// "Which account should I use" score, 0–100. 100 = nothing used, 0 =
     /// capped on whichever known window is most consumed.

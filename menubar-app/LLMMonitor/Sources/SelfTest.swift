@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// `llm-monitor selftest` — assertions over the portable core, runnable on
@@ -54,6 +55,8 @@ enum SelfTest {
         ("ProviderParsing", { testProviderParsing() }),
         ("OpenAIUsageResponseMapping", { testOpenAIUsageResponseMapping() }),
         ("OpenAIResetCredits", { testOpenAIResetCredits() }),
+        ("ClaudeResetCredits", { testClaudeResetCredits() }),
+        ("CodexAppServerResetCredits", { testCodexAppServerResetCredits() }),
         ("OpenAIRawFieldRedaction", { testOpenAIRawFieldRedaction() }),
         ("OpenAIFlattenTruncationIsDeterministic", { testOpenAIFlattenTruncationIsDeterministic() }),
         ("OpenAITokenExpiryParsing", { testOpenAITokenExpiryParsing() }),
@@ -63,10 +66,26 @@ enum SelfTest {
         ("DataDirectoryMigration", { testDataDirectoryMigration() }),
         ("CodexRolloutSnapshotParsing", { testCodexRolloutSnapshotParsing() }),
         ("CodexProfileSyncSnapshotMode", { testCodexProfileSyncSnapshotMode() }),
+        ("CodexProfileTickDiscovery", { testCodexProfileTickDiscovery() }),
         ("LoomLiveCheckDecoding", { testLoomLiveCheckDecoding() }),
         ("LoomDaemonBinaryAndWorkspaceResolution", { testLoomDaemonBinaryAndWorkspaceResolution() }),
         ("LoomLiveCheckSpawnAgainstStub", { testLoomLiveCheckSpawnAgainstStub() }),
         ("LoomLiveReadingPreferredOnlyWhenNewer", { testLoomLiveReadingPreferredOnlyWhenNewer() }),
+        ("CodexPeerHostResolution", { testCodexPeerHostResolution() }),
+        ("CodexPeerReadingsDocument", { testCodexPeerReadingsDocument() }),
+        ("CodexPeerFetchAgainstStub", { testCodexPeerFetchAgainstStub() }),
+        ("CodexPeerReadingPreferredOnlyWhenNewer", { testCodexPeerReadingPreferredOnlyWhenNewer() }),
+        ("CodexPeerExpiryPrecisionAndTiePrecedence", { testCodexPeerExpiryPrecisionAndTiePrecedence() }),
+        ("CodexPeerLongHistoryFallback", { testCodexPeerLongHistoryFallback() }),
+        ("CodexReadingsVerbDocument", { testCodexReadingsVerbDocument() }),
+        ("ExistingDatabasePathNeverMigrates", { testExistingDatabasePathNeverMigrates() }),
+        ("CodexQuotaContainerRules", { testCodexQuotaContainerRules() }),
+        ("CodexQuotaContainerFirstLogin", { testCodexQuotaContainerFirstLogin() }),
+        ("CodexQuotaContainerProbeAgainstStub", { testCodexQuotaContainerProbeAgainstStub() }),
+        ("CodexQuotaContainerImageBuildSchedule", { testCodexQuotaContainerImageBuildSchedule() }),
+        ("CodexQuotaContainerImageBuildRetryAgainstStub", { testCodexQuotaContainerImageBuildRetryAgainstStub() }),
+        ("CodexQuotaContainerReleaseDigest", { testCodexQuotaContainerReleaseDigest() }),
+        ("CodexListSnapshotSummary", { testCodexListSnapshotSummary() }),
         ("ClaudeTokenFileScanning", { testClaudeTokenFileScanning() }),
         ("ClaudeTokenTargetAndAccountsEnv", { testClaudeTokenTargetAndAccountsEnv() }),
         ("ClaudeAccountRekey", { testClaudeAccountRekey() }),
@@ -109,6 +128,8 @@ enum SelfTest {
         ("HistoryDecimationKeepsFirstLastAndBigJumps", { testHistoryDecimationKeepsFirstLastAndBigJumps() }),
         ("FullHistoryDecimationMatchesLoadHistory", { testFullHistoryDecimationMatchesLoadHistory() }),
         ("FullHistoryDecimationAlwaysKeepsNilWeeklyPercent", { testFullHistoryDecimationAlwaysKeepsNilWeeklyPercent() }),
+        ("ProviderTotals", { testProviderTotals() }),
+        ("HistoryOrdersMixedPrecision", { testHistoryOrdersMixedPrecision() }),
         ("HistoryCutoffExcludesOlderRows", { testHistoryCutoffExcludesOlderRows() }),
         ("TokenHistoryRoundTripAndCutoff", { testTokenHistoryRoundTripAndCutoff() }),
         ("UnattributedTokenDataFallsBackToHostTotal", { testUnattributedTokenDataFallsBackToHostTotal() }),
@@ -160,6 +181,10 @@ enum SelfTest {
         ("DeclaredIdentityRePropagates", { testDeclaredIdentityRePropagates() }),
         ("HeadlessEnvFileCanDeclareIdentities", { testHeadlessEnvFileCanDeclareIdentities() }),
         ("AbsentVocabularyIsDistinct", { testAbsentVocabularyIsDistinct() }),
+        ("AccountScopeTransfers", { testAccountScopeTransfers() }),
+        ("AccountScopePull", { testAccountScopePull() }),
+        ("AccountScopePasteKeepsPersonal", { testAccountScopePasteKeepsPersonal() }),
+        ("AccountScopePasteRechecksScope", { testAccountScopePasteRechecksScope() }),
         ("AccountSyncExcludesOpenAIAccounts", { testAccountSyncExcludesOpenAIAccounts() }),
         ("AccountSyncExportHasUniqueEmailsAndNoOpenAI", { testAccountSyncExportHasUniqueEmailsAndNoOpenAI() }),
         ("AccountImportCreatesMissingDatabase", { testAccountImportCreatesMissingDatabase() }),
@@ -174,6 +199,7 @@ enum SelfTest {
         ("AccountSyncPullImportsPeerBundle", { testAccountSyncPullImportsPeerBundle() }),
         ("AccountSyncPullRejectsUndecodableBodyWithoutEchoingIt", { testAccountSyncPullRejectsUndecodableBodyWithoutEchoingIt() }),
         ("PipeDrainDeliversEOFAfterChildWriteThenExit", { testPipeDrainDeliversEOFAfterChildWriteThenExit() }),
+        ("RunCapturingReturnsOutputHeldOpenByDescendant", { testRunCapturingReturnsOutputHeldOpenByDescendant() }),
         ("MergeDuplicateAccountsSharingEmail", { testMergeDuplicateAccountsSharingEmail() }),
         ("AccountDeletionRemovesCredentials", { testAccountDeletionRemovesCredentials() }),
         ("PurgeOrphanedCredentialsMigration", { testPurgeOrphanedCredentialsMigration() }),
@@ -479,6 +505,28 @@ enum SelfTest {
         try Data(body.utf8).write(to: URL(fileURLWithPath: path))
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
         return path
+    }
+
+    /// Runs `script` under `/bin/sh` with exactly `environment`, and returns
+    /// its exit status with stdout and stderr merged.
+    private static func runShell(
+        _ script: String, environment: [String: String]
+    ) -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", script]
+        process.environment = environment
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        do {
+            try process.run()
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(decoding: data, as: UTF8.self))
     }
 
     // MARK: - Account name ordering
@@ -1226,14 +1274,14 @@ enum SelfTest {
 
         // The Codex mapping (#298): applicable > 0 is usable; absence stays nil.
         let codex = ResetAdvisor.resets(from: OpenAIUsageResponse.ResetCredits(
-            availableCount: 2, applicableAvailableCount: 1))
+            availableCount: 2, applicableAvailableCount: 1), now: now)
         expectEqual(codex.usableNow, true, "applicable_available_count 1 maps to usable now")
         expectEqual(codex.count, 2, "available_count passes through")
-        expectEqual(codex.endsAt, nil as Date?, "Codex reports no expiry — nil, never guessed")
+        expectEqual(codex.endsAt, nil as Date?, "the wham shape reports no expiry — nil, never guessed")
         let quiet = ResetAdvisor.resets(from: OpenAIUsageResponse.ResetCredits(
-            availableCount: 1, applicableAvailableCount: 0))
+            availableCount: 1, applicableAvailableCount: 0), now: now)
         expectEqual(quiet.usableNow, false, "applicable_available_count 0 maps to not usable now")
-        expect(!ResetAdvisor.resets(from: nil).isKnown,
+        expect(!ResetAdvisor.resets(from: nil, now: now).isKnown,
                "a reading without the object maps to unknown — never usable, never 0")
 
         // The record-based wiring the popover and menubar share: one stored
@@ -1259,14 +1307,14 @@ enum SelfTest {
         expect(ResetAdvisor.displayLine(
             usage: ResetAdvisor.Usage(weeklyUsedPercent: 98, weeklyResetsAt: now.addingTimeInterval(30 * 3600), sessionUsedPercent: nil),
             resets: ResetAdvisor.resets(from: OpenAIUsageResponse.ResetCredits(
-                availableCount: 1, applicableAvailableCount: 1)),
+                availableCount: 1, applicableAvailableCount: 1), now: now),
             pool: ResetAdvisor.Pool(usableFraction: 0.5),
             now: now)?.contains("spend a stored reset") == true,
             "the flagged line states the reason")
         expectEqual(ResetAdvisor.displayLine(
             usage: ResetAdvisor.Usage(weeklyUsedPercent: 10, weeklyResetsAt: nil, sessionUsedPercent: nil),
             resets: ResetAdvisor.resets(from: OpenAIUsageResponse.ResetCredits(
-                availableCount: 1, applicableAvailableCount: 0)),
+                availableCount: 1, applicableAvailableCount: 0), now: now),
             pool: ResetAdvisor.Pool(usableFraction: 1.0),
             now: now), nil, "a quiet account prints no advice line")
     }
@@ -1348,14 +1396,14 @@ enum SelfTest {
         expectEqual(
             ResetAdvisor.advise(record: record, poolTally: tally, now: now),
             ResetAdvisor.advise(usage: longhandUsage,
-                                resets: ResetAdvisor.resets(from: record.resetCredits),
+                                resets: ResetAdvisor.resets(from: record.resetCredits, now: now),
                                 pool: ResetAdvisor.Pool(tally: tally),
                                 now: now),
             "advise(record:) is the longhand advise(usage:resets:pool:) call verbatim")
         expectEqual(
             ResetAdvisor.displayLine(record: record, poolTally: tally, now: now),
             ResetAdvisor.displayLine(usage: longhandUsage,
-                                     resets: ResetAdvisor.resets(from: record.resetCredits),
+                                     resets: ResetAdvisor.resets(from: record.resetCredits, now: now),
                                      pool: ResetAdvisor.Pool(tally: tally),
                                      now: now),
             "displayLine(record:) is the longhand displayLine(usage:resets:pool:) call verbatim")
@@ -2341,7 +2389,7 @@ enum SelfTest {
             let dbPath = dir.appendingPathComponent("usage.db").path
             UsageStore(dbPath: dbPath).ensureDatabase()
             let db = try! openDatabase(dbPath)
-            try! db.run("INSERT INTO accounts (id, account_name, email, provider, sort_order) VALUES ('org-wrong18', 'agent-18', 'agent-18@x.com', 'anthropic', 7)")
+            try! db.run("INSERT INTO accounts (id, account_name, email, provider, sort_order, scope) VALUES ('org-wrong18', 'agent-18', 'agent-18@x.com', 'anthropic', 7, 'personal')")
             try! db.run("INSERT INTO accounts (id, account_name, email, provider) VALUES ('org-other', 'other', 'other@x.com', 'anthropic')")
             try! db.run("INSERT INTO usage_history (account_id, timestamp, weekly_all_percent, is_synthetic) VALUES ('org-wrong18', '2026-09-20T00:00:00Z', 40, 0)")
             try! db.run("INSERT INTO probe_snapshots (account_id, timestamp, probe_model, http_status, headers) VALUES ('org-wrong18', '2026-09-20T00:00:00Z', 'haiku', 200, '{}')")
@@ -2353,9 +2401,23 @@ enum SelfTest {
 
             expect(!UsageStore.rekeyAccount(db, from: "org-wrong18", to: "org-other"),
                    "re-keying onto an existing account is refused (that would merge two real accounts)")
-            expect(UsageStore.rekeyAccount(db, from: "org-wrong18", to: "org-real18"), "a mis-keyed row is re-keyed")
-
             func count(_ sql: String) -> Int64 { (try? db.scalar(sql)) as? Int64 ?? -1 }
+            try! db.execute("""
+                CREATE TRIGGER reject_history_move BEFORE UPDATE ON usage_history
+                BEGIN SELECT RAISE(ABORT, 'injected history failure'); END
+                """)
+            expect(!UsageStore.rekeyAccount(db, from: "org-wrong18", to: "org-real18"), "a failed history move aborts the re-key")
+            expectEqual(count("SELECT COUNT(*) FROM accounts WHERE id = 'org-real18'"), 0, "the copied row rolls back with its history")
+            try! db.execute("DROP TRIGGER reject_history_move")
+
+            // Re-keying copies the scope with the account row. Only a duplicate merge reconciles two scopes.
+            try! db.execute("""
+                CREATE TRIGGER reject_scope_update BEFORE UPDATE OF scope ON accounts
+                BEGIN SELECT RAISE(ABORT, 'unexpected scope update'); END
+                """)
+            expect(UsageStore.rekeyAccount(db, from: "org-wrong18", to: "org-real18"), "a mis-keyed row is re-keyed")
+            expectEqual(try? db.scalar("SELECT scope FROM accounts WHERE id = 'org-real18'") as? String,
+                        "personal", "a re-key preserves the personal scope in the row copy")
             expectEqual(count("SELECT COUNT(*) FROM accounts WHERE id = 'org-wrong18'"), 0, "the old id is gone")
             expectEqual(count("SELECT COUNT(*) FROM accounts WHERE id = 'org-real18' AND email = 'agent-18@x.com' AND sort_order = 7"), 1,
                         "the row keeps its email and position under the new id")
@@ -2528,6 +2590,477 @@ enum SelfTest {
             expect(!OAuthPoller.isLoomCodexProfile(root + "-other/agent-1", root: root), "a sibling path is not")
             expectEqual(CodexProfiles.root(environment: ["LOOM_CODEX_PROFILE_ROOT": " "]), nil,
                         "an explicitly empty LOOM_CODEX_PROFILE_ROOT disables profiles, as in loom-daemon")
+        }
+    }
+
+    /// Per-tick Loom Codex profile discovery (#368): a profile directory that
+    /// appears under the root while the monitor runs joins the poll set on the
+    /// tick that finds it, an unchanged root costs nothing beyond the
+    /// directory listing, a native account id that already owns a different
+    /// home is never taken over, and a failed registration stays eligible for
+    /// retry. Real due ticks run against fixture directories and a disabled
+    /// shared registry, so every reading comes from the local rollouts.
+    private static func testCodexProfileTickDiscovery() {
+        withSelfTestTempDir("codex-profile-tick") { dir in
+            let fm = FileManager.default
+            let root = dir.appendingPathComponent("codex-profiles").path
+            let dbPath = dir.appendingPathComponent("usage.db").path
+            UsageStore(dbPath: dbPath).ensureDatabase()
+
+            func makeProfile(_ name: String, accountId: String?, email: String?, tokens fixtureTokens: [String: String] = [:]) {
+                let home = (root as NSString).appendingPathComponent(name)
+                try? fm.createDirectory(atPath: home + "/sessions/2026/09/23", withIntermediateDirectories: true)
+                if let accountId = accountId {
+                    var tokens = fixtureTokens
+                    tokens["account_id"] = accountId
+                    if let email = email {
+                        let claims = try! JSONSerialization.data(withJSONObject: ["email": email])
+                        let b64 = claims.base64EncodedString().replacingOccurrences(of: "=", with: "")
+                            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+                        tokens["id_token"] = "e30.\(b64).sig"
+                    }
+                    let auth = try! JSONSerialization.data(withJSONObject: ["tokens": tokens])
+                    fm.createFile(atPath: home + "/auth.json", contents: auth)
+                }
+            }
+            func writeSnapshot(_ name: String, weeklyPercent: Int) {
+                let observed = Date().addingTimeInterval(-7200)
+                let timestamp = ISO8601DateFormatter().string(from: observed)
+                let reset = Int(Date().timeIntervalSince1970) + 3 * 86400
+                let line = #"{"timestamp":"\#(timestamp)","payload":{"rate_limits":{"primary":{"used_percent":\#(weeklyPercent),"window_minutes":10080,"resets_at":\#(reset)},"secondary":null,"plan_type":"pro"}}}"#
+                let path = root + "/\(name)/sessions/2026/09/23/rollout-2026-09-23T16-55-50-x.jsonl"
+                try! Data((line + "\n").utf8).write(to: URL(fileURLWithPath: path))
+            }
+            // Assertion helpers open a fresh connection per call, so they
+            // always read what the poller's own short-lived connections wrote.
+            func text(_ sql: String, _ arg: String, at path: String = dbPath) -> String? {
+                guard let conn = try? openDatabase(path),
+                      let value = try? conn.scalar(sql, arg) else { return nil }
+                return value as? String
+            }
+            func count(_ sql: String, _ arg: String, at path: String = dbPath) -> Int {
+                guard let conn = try? openDatabase(path),
+                      let value = try? conn.scalar(sql, arg), let n = value as? Int64 else { return 0 }
+                return Int(n)
+            }
+
+            // "Launch": one profile on disk, plus a home-less OpenAI row whose
+            // identity the next profile will match — the pre-profile history
+            // the linking rule keeps attached.
+            makeProfile("alpha", accountId: "acct-alpha", email: nil,
+                        tokens: ["access_token": "fixture-access", "refresh_token": "fixture-refresh"])
+            let db = try! openDatabase(dbPath)
+            try! db.run("INSERT INTO accounts (id, account_name, email, provider) VALUES (?, ?, ?, 'openai')",
+                        "user-beta", "beta@example.com", "beta@example.com")
+
+            try! db.run("""
+                INSERT INTO oauth_credentials (account_id, label, provider, access_token, refresh_token, created_at, updated_at)
+                VALUES ('user-beta', 'beta', 'openai', 'old-access', 'old-refresh', 'now', 'now')
+                """)
+            let betaCredentialID = try! db.scalar("SELECT id FROM oauth_credentials WHERE account_id = 'user-beta'") as! Int64
+            let poller = OAuthPoller(dbPath: dbPath)
+            expectEqual(poller.syncCodexProfiles(root: root), 1,
+                        "the launch sync registers the profile that existed at launch")
+
+            expectEqual(count("SELECT COUNT(*) FROM oauth_credentials WHERE account_id = ? "
+                              + "AND access_token IS NULL AND refresh_token IS NULL", "acct-alpha"), 1,
+                        "a new snapshot credential stores neither token from auth.json")
+
+            // The directory appears a tick before login. Its name cannot identify
+            // the existing account. Only the eventual email claim links the two.
+            let slot = root + "/slot-7"
+            try! fm.createDirectory(atPath: slot, withIntermediateDirectories: false)
+            var directoryProbes: [String] = []
+            func probeKind(_ path: String) -> CodexProfiles.RootEntry.Kind {
+                directoryProbes.append(path)
+                return CodexProfiles.lookupKind(path)
+            }
+            try! db.run("INSERT INTO usage_history (account_id, timestamp, weekly_all_percent) VALUES (?, ?, 17)",
+                        "user-beta", ISO8601DateFormatter().string(from: Date().addingTimeInterval(-10800)))
+            let environment = [
+                "LOOM_CODEX_PROFILE_ROOT": root,
+                "LLM_MONITOR_CLAUDE_TOKEN_DIRS": dir.appendingPathComponent("empty-tokens").path,
+                "LOOM_SHARED_ACCOUNTS_ROOT": ""
+            ]
+            // The synchronous selftest owns the main thread. Pump its run loop
+            // while the real main-actor poll completes, without waiting a poll interval.
+            @MainActor func tick() -> Int {
+                let loop = CFRunLoopGetCurrent()
+                var polled: Int?
+                Task {
+                    polled = await poller.pollDue(environment: environment)
+                    CFRunLoopStop(loop)
+                }
+                let deadline = Date(timeIntervalSinceNow: 10)
+                while polled == nil && Date() < deadline {
+                    _ = RunLoop.current.run(mode: .default, before: deadline)
+                }
+                return polled ?? -1
+            }
+            expectEqual(tick(), 2,
+                        "the first tick polls alpha and the still home-less beta credential")
+            expectEqual(text("SELECT last_error FROM oauth_credentials WHERE account_id = ?", "user-beta"),
+                        OAuthPoller.exhaustedTiersMessage(home: .ambiguous),
+                        "the first poll records why the home-less credential cannot supply a reading")
+            expectEqual(count("SELECT COUNT(*) FROM accounts WHERE codex_home = ?", slot), 0,
+                        "the first tick leaves the home available for identity matching")
+
+            makeProfile("slot-7", accountId: "acct-beta", email: "beta@example.com")
+            writeSnapshot("slot-7", weeklyPercent: 43)
+
+            expectEqual(tick(), 1,
+                        "only the newly converted beta credential is due on the discovering tick")
+            expectEqual(text("SELECT codex_home FROM accounts WHERE id = ?", "user-beta"), slot,
+                        "the home-less row keeps its id and gains the new home")
+            expectEqual(count("SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND weekly_all_percent = 17",
+                              "user-beta"), 1, "the linked account keeps its earlier history")
+            expectEqual(text("SELECT codex_home_mode FROM accounts WHERE id = ?", "user-beta"),
+                        CodexProfiles.snapshotMode, "the linked row is in snapshot mode")
+            expectEqual(count("SELECT COUNT(*) FROM accounts WHERE codex_home = ?", slot), 1,
+                        "exactly one row owns the new home")
+            expectEqual(count("SELECT COUNT(*) FROM accounts WHERE id = ?", "acct-beta"), 0,
+                        "no second row is keyed on the native id when an existing row links")
+            expectEqual(count("SELECT COUNT(*) FROM oauth_credentials WHERE account_id = ? AND is_active = 1 "
+                              + "AND access_token IS NULL AND refresh_token IS NULL AND source = 'loom-codex-profile'", "user-beta"), 1,
+                        "the linked row has exactly one active, token-free profile credential")
+            expectEqual(try! db.scalar("SELECT id FROM oauth_credentials WHERE account_id = 'user-beta'") as? Int64,
+                        betaCredentialID, "conversion reuses the recently polled credential id")
+            expectEqual(count("SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 0 "
+                              + "AND weekly_all_percent = 43", "user-beta"), 1,
+                        "the discovering tick archives the profile snapshot under the existing id")
+            expect(text("SELECT last_error FROM oauth_credentials WHERE account_id = ?", "user-beta") == nil,
+                   "the same tick clears the old credential error")
+            expectEqual(tick(), 0, "the next tick respects the poll interval")
+
+            @MainActor func checkDiscoveryTick(_ profiles: [(id: String, name: String, email: String?, percent: Int)]) {
+                for profile in profiles {
+                    makeProfile(profile.name, accountId: profile.id, email: profile.email)
+                    writeSnapshot(profile.name, weeklyPercent: profile.percent)
+                }
+                expectEqual(tick(), profiles.count, "every new login is polled on the discovery tick")
+                for profile in profiles {
+                    expectEqual(text("SELECT codex_home FROM accounts WHERE id = ?", profile.id), root + "/" + profile.name,
+                                "the exact account \(profile.id) owns its login's directory")
+                    expectEqual(try! db.scalar("SELECT weekly_all_percent FROM usage_history WHERE account_id = ?",
+                                               profile.id) as? Double, Double(profile.percent),
+                                "the discovery tick records the login's own reading for \(profile.id)")
+                }
+            }
+
+            // B's directory sorts first, but A sorts first among rows with the
+            // shared email. The third login has only its native ID and a
+            // directory name matching an unrelated row's email local part.
+            try! db.execute("""
+                INSERT INTO accounts (id, email, provider, sort_order) VALUES
+                    ('native-a', 'team@example.com', 'openai', 1),
+                    ('native-b', 'team@example.com', 'openai', 2),
+                    ('legacy-name', 'name.match@example.com', 'openai', 3),
+                    ('native-no-email', NULL, 'openai', 4)
+                """)
+            checkDiscoveryTick([
+                ("native-b", "01-b", "team@example.com", 72),
+                ("native-a", "02-a", "team@example.com", 34),
+                ("native-no-email", "namematch", nil, 51)
+            ])
+            expect(text("SELECT codex_home FROM accounts WHERE id = ?", "legacy-name") == nil,
+                   "the directory-name match leaves the unrelated legacy row home-less")
+
+            // Only the later login in each pair has a row. The earlier login
+            // matches that row by email or directory name and needs its own row.
+            try! db.execute("""
+                INSERT INTO accounts (id, email, provider) VALUES
+                    ('existing-email', 'pool@example.com', 'openai'),
+                    ('existing-name', 'pool.name@example.com', 'openai')
+                """)
+            checkDiscoveryTick([
+                ("new-email", "03-new", "pool@example.com", 67),
+                ("existing-email", "04-existing", "pool@example.com", 27),
+                ("new-name", "poolname", nil, 71),
+                ("existing-name", "z-existing", "pool.name@example.com", 33)
+            ])
+
+            // The rightful owners can also arrive a tick later, outside the
+            // current batch. These fixture workspace IDs identify the two
+            // pre-existing rows across both ticks.
+            let shiftWorkspaceID = "aaaaaaaa-0000-4000-8000-000000000001"
+            let nextShiftWorkspaceID = "cccccccc-0000-4000-8000-000000000003"
+            try! db.run("INSERT INTO accounts (id, email, provider) VALUES (?, ?, 'openai'), (?, ?, 'openai')",
+                        shiftWorkspaceID, "shift@example.com", nextShiftWorkspaceID, "next.shift@example.com")
+            checkDiscoveryTick([
+                ("bbbbbbbb-0000-4000-8000-000000000002", "early-email", "shift@example.com", 64),
+                ("dddddddd-0000-4000-8000-000000000004", "nextshift", nil, 71)
+            ])
+            for id in [shiftWorkspaceID, nextShiftWorkspaceID] {
+                expect(text("SELECT codex_home FROM accounts WHERE id = ?", id) == nil,
+                       "the absent workspace keeps its home unassigned")
+                expectEqual(count("SELECT COUNT(*) FROM usage_history WHERE account_id = ?", id), 0,
+                            "the earlier login writes no usage under the absent workspace")
+            }
+            checkDiscoveryTick([
+                (shiftWorkspaceID, "later-email", "shift@example.com", 21),
+                (nextShiftWorkspaceID, "later-name", "next.shift@example.com", 33)
+            ])
+
+            // A UUID with a different spelling still identifies the existing owner.
+            makeProfile("duplicate-uppercase", accountId: shiftWorkspaceID.uppercased(), email: nil)
+            expectEqual(poller.discoverCodexProfiles(root: root), 0, "UUID casing cannot create a second owner")
+            try! fm.removeItem(atPath: root + "/duplicate-uppercase")
+
+            // A legacy user key and a current workspace UUID describe different
+            // kinds of identity. A login with no email can still use the name.
+            try! db.run("INSERT INTO accounts (id, email, provider) VALUES (?, ?, 'openai')",
+                        "user-oldshift", "old.shift@example.com")
+            checkDiscoveryTick([("user-othershift", "other-user", "old.shift@example.com", 19)])
+            makeProfile("oldshift", accountId: "eeeeeeee-0000-4000-8000-000000000005", email: nil)
+            writeSnapshot("oldshift", weeklyPercent: 18)
+            expectEqual(tick(), 1, "the legacy name match is polled on discovery")
+            expectEqual(text("SELECT codex_home FROM accounts WHERE id = ?", "user-oldshift"), root + "/oldshift",
+                        "the legacy user row gains the workspace home")
+            expectEqual(count("SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND weekly_all_percent = 18",
+                              "user-oldshift"), 1, "the reading belongs to the legacy account")
+
+            // Occupied paths can reappear before login completes. Exercise the
+            // regular codex-home credentials without launching a host Codex CLI.
+            let previousBinary = ProcessInfo.processInfo.environment[CodexBinary.overrideEnvKey]
+            setenv(CodexBinary.overrideEnvKey, dir.appendingPathComponent("no-codex").path, 1)
+            defer {
+                if let previousBinary { setenv(CodexBinary.overrideEnvKey, previousBinary, 1) }
+                else { unsetenv(CodexBinary.overrideEnvKey) }
+            }
+            let formerOwnerID = "f0f0f0f0-0000-4000-8000-000000000006"
+            let reusedLoginID = "a1a1a1a1-0000-4000-8000-000000000007"
+            for (id, name) in [(formerOwnerID, "reused-slot"), ("user-former", "legacy-slot"),
+                               ("user-returning", "returning-slot")] {
+                try! db.run("INSERT INTO accounts (id, email, provider, codex_home) VALUES (?, ?, 'openai', ?)",
+                            id, name + "@example.com", root + "/" + name)
+                try! db.run("""
+                    INSERT INTO oauth_credentials (account_id, label, provider, source, is_active, created_at, updated_at)
+                    VALUES (?, ?, 'openai', 'codex-home', 1, 'now', 'now')
+                    """, id, name)
+            }
+            // Older databases may have two stored owners for the same path.
+            for id in ["user-shared-first", "user-shared-second"] {
+                try! db.run("INSERT INTO accounts (id, email, provider, codex_home) VALUES (?, 'shared-slot@example.com', 'openai', ?)",
+                            id, root + "/shared-slot")
+            }
+            makeProfile("shared-slot", accountId: "dddddddd-0000-4000-8000-000000000010", email: "shared-slot@example.com")
+            try! fm.createDirectory(atPath: root + "/reused-slot", withIntermediateDirectories: false)
+            let returningWorkspace = "cccccccc-0000-4000-8000-000000000009"
+            makeProfile("returning-slot", accountId: returningWorkspace, email: nil)
+            makeProfile("legacy-slot", accountId: "bbbbbbbb-0000-4000-8000-000000000008", email: "other@example.com")
+            writeSnapshot("legacy-slot", weeklyPercent: 61)
+            expectEqual(tick(), 3, "the three occupied paths' credentials are polled")
+            func retainsOriginalMode(_ id: String) -> Bool {
+                count("SELECT COUNT(*) FROM accounts WHERE id = ? AND codex_home_mode IS NULL", id) == 1
+            }
+            expectEqual(count("SELECT COUNT(*) FROM accounts WHERE codex_home = ? AND codex_home_mode IS NULL", root + "/shared-slot"),
+                        2, "a shared path and email cannot identify a single owner")
+            expect(retainsOriginalMode(formerOwnerID), "an empty directory cannot convert its stored workspace owner")
+            expect(retainsOriginalMode("user-former"), "a conflicting login email cannot convert its legacy owner")
+            expect(retainsOriginalMode("user-returning"), "a workspace ID alone cannot confirm a legacy user ID")
+
+            makeProfile("reused-slot", accountId: reusedLoginID, email: nil)
+            writeSnapshot("reused-slot", weeklyPercent: 73)
+            makeProfile("returning-slot", accountId: returningWorkspace, email: "RETURNING-slot@example.com")
+            writeSnapshot("returning-slot", weeklyPercent: 26)
+            // Make the next tick due now, including for a mistakenly converted owner.
+            let previousInterval = poller.pollInterval
+            poller.pollInterval = 0
+            expect(tick() > 0, "the tick after login completes polls the due credentials")
+            poller.pollInterval = previousInterval
+            expect(retainsOriginalMode(formerOwnerID), "the new workspace cannot convert the former owner")
+            expect(retainsOriginalMode("user-former"), "the legacy owner's mode stays unchanged on later ticks")
+            let recordedAccountIDs = try! db.prepare("SELECT DISTINCT account_id FROM usage_history")
+                .map { $0[0] as! String }
+            expect(!recordedAccountIDs.contains(formerOwnerID), "the former workspace receives no usage")
+            expect(!recordedAccountIDs.contains(reusedLoginID), "the skipped login has no usage history")
+            expect(!recordedAccountIDs.contains("user-former"), "the legacy owner receives no usage")
+            expectEqual(text("SELECT codex_home_mode FROM accounts WHERE id = ?", "user-returning"),
+                        CodexProfiles.snapshotMode, "a matching email converts its legacy owner after login")
+            expectEqual(try! db.scalar("SELECT weekly_all_percent FROM usage_history WHERE account_id = 'user-returning'") as? Double,
+                        26, "the returning owner receives its own snapshot on that tick")
+            for name in ["reused-slot", "legacy-slot", "shared-slot"] { try! fm.removeItem(atPath: root + "/" + name) }
+
+            // An unchanged root: the listing is the whole cost. Deleting the
+            // row makes any per-home registration work visible — the
+            // unconditional full sync would resurrect it — and none may
+            // happen, so the settled set must be consulted before any
+            // per-home identity read or registration SQL.
+            try! db.run("DELETE FROM oauth_credentials WHERE account_id = ?", "user-beta")
+            try! db.run("DELETE FROM accounts WHERE id = ?", "user-beta")
+            // Exercise both legal listing formats regardless of the host filesystem.
+            let readme = root + "/pool-readme.txt"
+            try! Data("notes".utf8).write(to: URL(fileURLWithPath: readme))
+            typealias Entry = CodexProfiles.RootEntry
+            let listing = CodexProfiles.listRoot(root)!
+            let rest = listing.entries.filter { $0.home != readme }
+            @MainActor func discover(_ listing: CodexProfiles.RootListing) -> Int {
+                poller.syncCodexProfiles(listing, incremental: true, lookupKind: probeKind)
+            }
+            func fileListing(_ kind: Entry.Kind, modified: Int) -> CodexProfiles.RootListing {
+                // Keep the inode fixed even after replacement to exercise inode reuse.
+                let file = Entry(name: "pool-readme.txt", home: readme, inode: 2, kind: kind)
+                return CodexProfiles.RootListing(entries: rest + [file], modificationTime: timespec(tv_sec: modified, tv_nsec: 0))
+            }
+            expectEqual(discover(fileListing(.other, modified: 1)), 0, "a known regular file registers nothing")
+            expectEqual(directoryProbes, [], "known files and settled directories cost no probes")
+            let unchanged = fileListing(.needsLookup, modified: 1)
+            expectEqual(discover(unchanged), 0, "the new regular file registers nothing")
+            expectEqual(directoryProbes, [readme], "the new untyped file is probed once")
+            directoryProbes.removeAll()
+            for _ in 0..<2 {
+                expectEqual(discover(unchanged), 0, "an unchanged root registers nothing")
+                expectEqual(directoryProbes, [], "an unchanged untyped file costs no further lookups")
+            }
+            expectEqual(count("SELECT COUNT(*) FROM accounts WHERE codex_home = ?", slot), 0,
+                        "a settled home is skipped before any per-home identity read or registration SQL")
+
+            try! fm.removeItem(atPath: readme)
+            makeProfile("pool-readme.txt", accountId: "acct-was-file", email: nil)
+            expectEqual(discover(fileListing(.needsLookup, modified: 2)), 1,
+                        "a directory replacing a cached file registers immediately")
+            expectEqual(directoryProbes, [readme], "the changed root triggers one fresh lookup")
+            expectEqual(text("SELECT codex_home FROM accounts WHERE id = ?", "acct-was-file"), readme,
+                        "the replacement owns the former file path")
+
+            // A symlink target can become a directory without changing the root.
+            let link = root + "/linked-home"
+            let target = dir.appendingPathComponent("link-target").path
+            try! fm.createSymbolicLink(atPath: link, withDestinationPath: target)
+            expectEqual(poller.discoverCodexProfiles(root: root), 0, "a dangling link registers nothing")
+            try! Data().write(to: URL(fileURLWithPath: target))
+            expectEqual(poller.discoverCodexProfiles(root: root), 0, "a link to a regular file registers nothing")
+            try! fm.removeItem(atPath: target)
+            try! fm.createDirectory(atPath: target, withIntermediateDirectories: false)
+            makeProfile("linked-home", accountId: "acct-symlink", email: nil)
+            expectEqual(poller.discoverCodexProfiles(root: root), 1, "a link whose target becomes a profile stays eligible")
+            expectEqual(text("SELECT codex_home FROM accounts WHERE id = ?", "acct-symlink"), link,
+                        "the newly available directory is registered through its link")
+
+            // A second directory whose native id already owns a different
+            // home: neither the original row nor its credential may change.
+            makeProfile("owned", accountId: "acct-owned", email: "owned@example.com")
+            expectEqual(poller.discoverCodexProfiles(root: root), 1, "the owned profile registers normally")
+            makeProfile("zz-incoming", accountId: "acct-owned", email: nil)
+            expectEqual(poller.discoverCodexProfiles(root: root), 0,
+                        "a conflicting native id registers nothing")
+            expectEqual(text("SELECT codex_home FROM accounts WHERE id = ?", "acct-owned"), root + "/owned",
+                        "the row that already owns a home keeps it")
+            expectEqual(text("SELECT codex_home_mode FROM accounts WHERE id = ?", "acct-owned"),
+                        CodexProfiles.snapshotMode, "and keeps its snapshot mode")
+            expectEqual(count("SELECT COUNT(*) FROM accounts WHERE codex_home = ?", root + "/zz-incoming"), 0,
+                        "no row is created for the conflicting profile")
+            expectEqual(count("SELECT COUNT(*) FROM oauth_credentials WHERE account_id = ? AND is_active = 1",
+                              "acct-owned"), 1,
+                        "the original account's credential is preserved, not duplicated")
+            expectEqual(poller.discoverCodexProfiles(root: root), 0,
+                        "the conflict is settled, so later ticks do not retry it")
+
+            // Replacing a conflicting directory between listings must register
+            // the new login immediately, even on filesystems that recycle inodes.
+            let swap = root + "/swap"
+            makeProfile("swap", accountId: "acct-owned", email: nil)
+            // Model separate poll ticks even on a filesystem with a coarse clock.
+            try! fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: root)
+            expectEqual(poller.discoverCodexProfiles(root: root), 0, "the first login at swap conflicts")
+            try! fm.removeItem(atPath: swap)
+            makeProfile("swap", accountId: "acct-swap", email: nil)
+            expectEqual(poller.discoverCodexProfiles(root: root), 1, "a replacement between ticks registers immediately")
+            expectEqual(text("SELECT codex_home FROM accounts WHERE id = ?", "acct-swap"), swap,
+                        "the replacement login owns its new home")
+
+            // Show the poller a regular file, then return the very same directory
+            // with a new login. The file tick alone must have cleared the conflict.
+            let viaFile = root + "/via-file"
+            let parked = dir.appendingPathComponent("parked").path
+            makeProfile("via-file", accountId: "acct-owned", email: nil)
+            expectEqual(poller.discoverCodexProfiles(root: root), 0, "the first login at via-file conflicts")
+            try! fm.moveItem(atPath: viaFile, toPath: parked)
+            try! Data().write(to: URL(fileURLWithPath: viaFile))
+            expectEqual(poller.discoverCodexProfiles(root: root), 0, "the intervening regular file registers nothing")
+            try! fm.removeItem(atPath: viaFile)
+            try! fm.moveItem(atPath: parked, toPath: viaFile)
+            makeProfile("via-file", accountId: "acct-via-file", email: nil)
+            expectEqual(poller.discoverCodexProfiles(root: root), 1, "a directory returning after a file registers immediately")
+            expectEqual(text("SELECT codex_home FROM accounts WHERE id = ?", "acct-via-file"), viaFile,
+                        "the login after the file owns the reused path")
+
+            // A conflicting name that disappears for a tick is forgotten. A
+            // different login that later reuses the name registers, and the
+            // existing rows are left alone while the path is absent.
+            try! fm.removeItem(atPath: root + "/zz-incoming")
+            expectEqual(poller.discoverCodexProfiles(root: root), 0, "the removed conflicting directory registers nothing")
+            expectEqual(count("SELECT COUNT(*) FROM accounts WHERE id = ?", "acct-owned"), 1,
+                        "removing a directory never deletes an existing row")
+            makeProfile("zz-incoming", accountId: "acct-reused", email: nil)
+            expectEqual(poller.discoverCodexProfiles(root: root), 1,
+                        "a new login reusing a previously conflicting name registers")
+            expectEqual(text("SELECT codex_home FROM accounts WHERE id = ?", "acct-reused"), root + "/zz-incoming",
+                        "the reused name is owned by the new account")
+            expectEqual(text("SELECT codex_home FROM accounts WHERE id = ?", "acct-owned"), root + "/owned",
+                        "the original owner keeps its own home")
+
+            // Native identity and row ID can differ in either direction. One
+            // native login is already linked under a legacy ID. The other owns
+            // its native row, but a home-less legacy row also matches its email.
+            try! db.run("INSERT INTO accounts (id, email, provider) VALUES ('legacy-linked', 'shared@example.com', 'openai')")
+            makeProfile("linked", accountId: "native-linked", email: "shared@example.com")
+            writeSnapshot("linked", weeklyPercent: 21)
+            writeSnapshot("owned", weeklyPercent: 22)
+            expectEqual(poller.discoverCodexProfiles(root: root), 1, "the first home links to the legacy row")
+            try! db.run("INSERT INTO accounts (id, email, provider) VALUES ('legacy-free', 'owned@example.com', 'openai')")
+            makeProfile("duplicate-linked", accountId: "native-linked", email: "shared@example.com")
+            makeProfile("duplicate-owned", accountId: "acct-owned", email: "owned@example.com")
+            makeProfile("distinct", accountId: "native-distinct", email: "shared@example.com")
+            writeSnapshot("duplicate-linked", weeklyPercent: 61)
+            writeSnapshot("duplicate-owned", weeklyPercent: 62)
+            writeSnapshot("distinct", weeklyPercent: 63)
+
+            expectEqual(poller.discoverCodexProfiles(root: root), 1, "only the distinct native login registers")
+            for credential in poller.loadActiveCredentials() where credential.isCodexSnapshotOnly {
+                poller.pollCodexSnapshot(credential)
+            }
+            expectEqual(count("SELECT COUNT(*) FROM accounts WHERE id = ?", "native-linked"), 0,
+                        "the linked login gains no native-keyed sibling")
+            expect(text("SELECT codex_home FROM accounts WHERE id = ?", "legacy-free") == nil,
+                   "the duplicate leaves the email-matching legacy row home-less")
+            for id in ["native-linked", "legacy-free"] {
+                expectEqual(count("SELECT COUNT(*) FROM oauth_credentials WHERE account_id = ?", id), 0,
+                            "no credential is written for the duplicate under \(id)")
+                expectEqual(count("SELECT COUNT(*) FROM usage_history WHERE account_id = ?", id), 0,
+                            "no duplicate usage is recorded under \(id)")
+            }
+            expectEqual(try! db.scalar("SELECT COUNT(*) FROM usage_history WHERE weekly_all_percent IN (61, 62)") as? Int64, 0,
+                        "neither duplicate home's snapshot is attributed to any account")
+            for (id, percent) in [("legacy-linked", 21), ("acct-owned", 22), ("native-distinct", 63)] {
+                expectEqual(try! db.scalar("SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND weekly_all_percent = ?",
+                                           id, percent) as? Int64, 1, "the owning home supplies the reading for \(id)")
+            }
+
+            // Fail the credential insert after the account upsert. A partial
+            // account would make the next tick skip credential registration.
+            let retryRoot = dir.appendingPathComponent("codex-profiles-retry").path
+            let retryDb = dir.appendingPathComponent("retry.db").path
+            UsageStore(dbPath: retryDb).ensureDatabase()
+            let retryConnection = try! openDatabase(retryDb)
+            try! retryConnection.execute("""
+                CREATE TRIGGER fail_profile_credential BEFORE INSERT ON oauth_credentials
+                BEGIN SELECT RAISE(ABORT, 'private-fixture-diagnostic'); END
+                """)
+            let retryHome = (retryRoot as NSString).appendingPathComponent("gamma")
+            try? fm.createDirectory(atPath: retryHome + "/sessions/2026/09/23", withIntermediateDirectories: true)
+            let retryAuth = try! JSONSerialization.data(withJSONObject: ["tokens": ["account_id": "acct-gamma"]])
+            fm.createFile(atPath: retryHome + "/auth.json", contents: retryAuth)
+            let retryPoller = OAuthPoller(dbPath: retryDb)
+            expectEqual(retryPoller.discoverCodexProfiles(root: retryRoot), 0,
+                        "a registration that cannot write registers nothing")
+            expectEqual(count("SELECT COUNT(*) FROM accounts WHERE id = ?", "acct-gamma", at: retryDb), 0,
+                        "the credential failure rolls back the account upsert")
+            try! retryConnection.execute("DROP TRIGGER fail_profile_credential")
+            expectEqual(retryPoller.discoverCodexProfiles(root: retryRoot), 1,
+                        "the failed home is retried on the next tick and registers")
+            expectEqual(text("SELECT codex_home FROM accounts WHERE id = ?", "acct-gamma", at: retryDb),
+                        retryRoot + "/gamma", "the retried registration landed")
         }
     }
 
@@ -2820,17 +3353,33 @@ enum SelfTest {
                 )
             }
 
+            func quota(at observedAt: Date, weekly: Double, accountId: String = "acct-agent-1",
+                       email: String? = nil, reset: Date = Date().addingTimeInterval(3 * 86400),
+                       plan: String = "promax") -> CodexQuotaContainer.Reading {
+                CodexQuotaContainer.Reading(
+                    observedAt: observedAt, accountId: accountId, email: email,
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: weekly,
+                        resetAt: reset, status: "allowed")),
+                    plan: plan)
+            }
+            let profileHome = credential()?.codexHome ?? home
+            let expired = quota(at: Date(), weekly: 21, reset: Date().addingTimeInterval(-3600), plan: "expired")
+            poller.setCodexQuotaContainerReading(expired, home: profileHome)
+
             // 1. A live reading OLDER than the rollout snapshot must not win.
             poller.setLoomCodexLiveReadings(
                 ["agent-1": reading(at: snapshotAt.addingTimeInterval(-3600), weekly: 5)])
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(weeklyRows().last?.1, 43,
-                        "an older live reading never overwrites the newer rollout snapshot")
+                        "the valid rollout wins over the older live reading and the all-expired container result")
             expectEqual(weeklyRows().last?.0, snapshotISO, "…and the row keeps the snapshot's own timestamp")
 
             // 2. A newer live reading wins, and carries its own observation time.
-            let liveAt = snapshotAt.addingTimeInterval(3600)
-            let liveISO = ISO8601DateFormatter().string(from: liveAt)
+            // Distinct observations within one second must survive the timestamp dedup.
+            let observationSecond = ISO8601DateFormatter().string(from: snapshotAt.addingTimeInterval(3600))
+            let liveISO = observationSecond.replacingOccurrences(of: "Z", with: ".250Z")
+            let liveAt = UsageRecord.parseISO(liveISO)!
             poller.setLoomCodexLiveReadings(["agent-1": reading(at: liveAt, weekly: 61)])
             if let credential = credential() { poller.pollCodexSnapshot(credential) }
             expectEqual(weeklyRows().last?.1, 61, "a newer live reading is preferred over the snapshot")
@@ -2854,6 +3403,1101 @@ enum SelfTest {
             expectEqual(try! openDatabase(dbPath).scalar(
                 "SELECT COUNT(*) FROM oauth_credentials WHERE account_id = 'acct-agent-1' AND last_error IS NOT NULL") as? Int64,
                 0, "the fallback path is a normal successful poll, not an error state")
+
+            // 5. This app's own quota container is a third source under the
+            //    same rule: older never wins, newer does, with its own time.
+            let reset = Date().addingTimeInterval(60)
+            var mixed = quota(at: Date(), weekly: 21, reset: reset)
+            let session = RateLimitWindow(kind: .session, usedPercent: 5)
+            mixed.rateLimit.session = session
+            mixed.rateLimit.named = ["old": mixed.rateLimit.weekly!, "current": session]
+            poller.setCodexQuotaContainerReading(mixed, home: profileHome)
+            let atReset = poller.codexQuotaContainerReading(home: profileHome, now: reset)
+            expectEqual(atReset?.rateLimit.session, session, "a window without a reset remains usable")
+            expect(atReset?.rateLimit.weekly == nil && atReset?.rateLimit.named == ["current": session],
+                   "a cached reading drops each weekly and named window at its reset")
+            poller.setLoomCodexLiveReadings(["agent-1": reading(at: liveAt, weekly: 61)])
+            poller.setCodexQuotaContainerReading(quota(at: liveAt.addingTimeInterval(-60), weekly: 9), home: profileHome)
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(weeklyRows().last?.1, 61, "an older quota-container reading never displaces a newer one")
+            let quotaISO = observationSecond.replacingOccurrences(of: "Z", with: ".750Z")
+            let quotaAt = UsageRecord.parseISO(quotaISO)!
+            poller.setCodexQuotaContainerReading(quota(at: quotaAt, weekly: 88), home: profileHome)
+            poller.setCodexQuotaContainerReading(quota(at: quotaAt, weekly: 21), home: "/p/\u{e9}")
+            expect(poller.codexQuotaContainerReading(home: "/p/e\u{301}") == nil,
+                   "a byte-distinct home cannot inherit another home's cached reading")
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(weeklyRows().last?.1, 88, "the newest of the three sources is the quota container")
+            expectEqual(weeklyRows().last?.0, quotaISO,
+                        "…and the row carries the container probe's own timestamp")
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(weeklyRows().map { $0.0 }, [snapshotISO, liveISO, quotaISO],
+                        "each distinct observation is stored once after polling the same container reading again")
+            expectEqual(try! openDatabase(dbPath).scalar(
+                "SELECT plan FROM accounts WHERE id = 'acct-agent-1'") as? String,
+                "promax", "the container reading supplies the plan the live check cannot")
+
+            let rowsBeforeLogin = weeklyRows().count
+            let authURL = URL(fileURLWithPath: home).appendingPathComponent("auth.json")
+            try! Data(#"{"tokens":{"account_id":"acct-agent-2"}}"#.utf8).write(to: authURL)
+            poller.setCodexQuotaContainerReading(quota(at: quotaAt.addingTimeInterval(60), weekly: 79),
+                                                 home: profileHome)
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(weeklyRows().count, rowsBeforeLogin,
+                        "a re-login invalidates the previous login's cached observation")
+            let next = quota(at: Date(), weekly: 83, accountId: "acct-agent-2",
+                             email: "b@example.com", plan: "business")
+            poller.setCodexQuotaContainerReading(next, home: profileHome)
+            poller.setLoomCodexLiveReadings(["agent-1": reading(at: Date(), weekly: 74)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(weeklyRows().count, rowsBeforeLogin, "account B's quota never enters account A's history")
+            expectEqual(weeklyRows().last?.1, 88, "account A retains its own quota after re-login")
+            expectEqual(try! openDatabase(dbPath).scalar(
+                "SELECT plan FROM accounts WHERE id = 'acct-agent-1'") as? String,
+                "promax", "account B's plan never replaces account A's plan")
+            expectEqual(OAuthPoller.compareProfileIdentity(storedID: "acct-agent-2", storedEmail: "a@example.com",
+                                                          loginID: next.accountId, email: next.email),
+                        .conflict(reported: "b@example.com"), "a contradictory handshake email disqualifies a reading")
+            expect(OAuthPoller.compareProfileIdentity(storedID: "user-legacy", storedEmail: "B@example.com",
+                                                      loginID: next.accountId, email: next.email) == .match
+                   && OAuthPoller.compareProfileIdentity(storedID: "user-legacy", storedEmail: nil,
+                                                         loginID: next.accountId, email: next.email) == .indeterminate,
+                   "a legacy registration requires matching email when IDs are incomparable")
+        }
+    }
+
+    // MARK: - Codex quota containers
+
+    private static func testCodexQuotaContainerFirstLogin() {
+        do {
+            try withSelfTestTempDir("quota-first-login") { dir in
+                let root = dir.appendingPathComponent("profiles")
+                let home = root.appendingPathComponent("late")
+                try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                UsageStore(dbPath: dbPath).ensureDatabase()
+                let db = try openDatabase(dbPath)
+                let poller = OAuthPoller(dbPath: dbPath)
+                expectEqual(poller.syncCodexProfiles(root: root.path), 1, "the empty profile registers")
+                guard let placeholder = poller.loadActiveCredentials().first,
+                      let rowID = placeholder.accountId else {
+                    expect(false, "the empty profile has a credential")
+                    return
+                }
+                poller.pollCodexSnapshot(placeholder)
+
+                func login(_ id: String, email: String) throws {
+                    let claims = try JSONSerialization.data(withJSONObject: ["email": email]).base64EncodedString()
+                    let auth = try JSONSerialization.data(withJSONObject: [
+                        "tokens": ["account_id": id, "id_token": "e30.\(claims).sig"]
+                    ])
+                    try auth.write(to: home.appendingPathComponent("auth.json"), options: .atomic)
+                }
+                var observedAt = Date().addingTimeInterval(-3600)
+                @MainActor func poll(_ poller: OAuthPoller, id: String, email: String, weekly: Double, plan: String) {
+                    guard let credential = poller.loadActiveCredentials().first, let path = credential.codexHome else {
+                        expect(false, "the snapshot registration survives restart")
+                        return
+                    }
+                    observedAt.addTimeInterval(60)
+                    poller.setCodexQuotaContainerReading(.init(
+                        observedAt: observedAt, accountId: id, email: email,
+                        rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: weekly)),
+                        plan: plan), home: path)
+                    poller.pollCodexSnapshot(credential)
+                }
+                func history() throws -> [Double] {
+                    try db.prepare("""
+                        SELECT weekly_all_percent FROM usage_history
+                        WHERE account_id = ? AND is_synthetic = 0 ORDER BY rowid
+                        """).bind(rowID).compactMap { $0[0] as? Double }
+                }
+                try login("acct-unverified", email: "other@example.com")
+                poll(poller, id: "acct-unverified", email: "mismatch@example.com", weekly: 90, plan: "team")
+                expectEqual(try history(), [], "a conflicting handshake cannot establish the first login")
+
+                let email = "first@example.com"
+                try login("acct-first", email: email)
+                poll(poller, id: "acct-first", email: email, weekly: 78, plan: "pro")
+                expectEqual(try history(), [78], "the first verified login writes quota to the existing profile")
+                expectEqual(try db.scalar("SELECT email FROM accounts WHERE id = ?", rowID) as? String,
+                            email, "the verified email is saved on the profile")
+                expectEqual(try db.scalar("SELECT plan FROM accounts WHERE id = ?", rowID) as? String,
+                            "pro", "the first verified login writes the plan")
+
+                // A different workspace can use the same email. Only the native ID distinguishes it.
+                try login("acct-second", email: email)
+                let restarted = OAuthPoller(dbPath: dbPath)
+                expectEqual(restarted.syncCodexProfiles(root: root.path), 0, "rediscovery reuses the registration")
+                poll(restarted, id: "acct-second", email: email, weekly: 12, plan: "business")
+                expectEqual(try history(), [78], "a conflicting login cannot append to the first login's history")
+                expectEqual(try db.scalar("SELECT plan FROM accounts WHERE id = ?", rowID) as? String,
+                            "pro", "the first login's plan survives restart and re-login")
+                try login("acct-first", email: email)
+                poll(restarted, id: "acct-first", email: email, weekly: 79, plan: "pro")
+                expectEqual(try history(), [78, 79], "restoring the first login resumes its original history")
+            }
+        } catch {
+            expect(false, "first-login fixture failed: \(error)")
+        }
+    }
+
+    private static func testCodexListSnapshotSummary() {
+        do {
+            try withSelfTestTempDir("codex-list-summary") { dir in
+                let fm = FileManager.default
+                let root = dir.appendingPathComponent("profiles")
+                let home = root.appendingPathComponent("agent-1")
+                let sessionsDir = home.appendingPathComponent("sessions/2026/11/01")
+                try fm.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+                let claims = try JSONSerialization.data(withJSONObject: ["email": "agent-1@example.com"]).base64EncodedString()
+                let auth = try JSONSerialization.data(withJSONObject: [
+                    "tokens": ["account_id": "acct-agent-1", "id_token": "e30.\(claims).sig"]
+                ])
+                try auth.write(to: home.appendingPathComponent("auth.json"), options: .atomic)
+
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let poller = OAuthPoller(dbPath: dbPath)
+                expectEqual(poller.syncCodexProfiles(root: root.path), 1, "snapshot profile registers")
+                guard let credential = poller.loadActiveCredentials().first(where: { $0.isCodexSnapshotOnly }) else {
+                    expect(false, "snapshot profile has a credential")
+                    return
+                }
+
+                let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+                let iso = ISO8601DateFormatter()
+
+                let noData = CodexCLI.snapshotSummary(
+                    home: home.path, stored: store.latestStoredCodexReading(accountId: "acct-agent-1"), now: now
+                )
+                expect(noData.contains("no rate-limit reading yet"), "profile with neither rollout nor DB row reports no reading yet")
+
+                // Rolled-over rollout 43.7d ago with no stored reading yet.
+                let oldRolloutAt = now.addingTimeInterval(-43.7 * 86400)
+                let expiredReset = Int(now.timeIntervalSince1970) - 86400
+                let oldLine = #"{"timestamp":"\#(iso.string(from: oldRolloutAt))","payload":{"rate_limits":{"primary":{"used_percent":90.0,"window_minutes":10080,"resets_at":\#(expiredReset)}}}}"#
+                let rolloutFile = sessionsDir.appendingPathComponent("rollout-2026-10-01T00-00-00-a.jsonl")
+                try Data((oldLine + "\n").utf8).write(to: rolloutFile)
+                try fm.setAttributes([.modificationDate: oldRolloutAt], ofItemAtPath: rolloutFile.path)
+
+                let rolledOverOnly = CodexCLI.snapshotSummary(
+                    home: home.path, stored: store.latestStoredCodexReading(accountId: "acct-agent-1"), now: now
+                )
+                expect(rolledOverOnly.contains("43.7d ago") && rolledOverOnly.contains("via rollout snapshot")
+                       && rolledOverOnly.contains("has rolled over · inactive on this host"),
+                       "rolled-over rollout alone reports age, source, and inactivity")
+
+                // A fresh quota-container reading stored in usage.db supersedes the rolled-over rollout.
+                let containerAt = now.addingTimeInterval(-300)
+                let sessionReset = now.addingTimeInterval(3600)
+                let weeklyReset = now.addingTimeInterval(3 * 86400)
+                poller.setCodexQuotaContainerReading(.init(
+                    observedAt: containerAt, accountId: "acct-agent-1", email: "agent-1@example.com",
+                    rateLimit: RateLimitSnapshot(
+                        session: RateLimitWindow(kind: .session, usedPercent: 12, resetAt: sessionReset),
+                        weekly: RateLimitWindow(kind: .weekly, usedPercent: 43, resetAt: weeklyReset)
+                    ),
+                    plan: "pro"
+                ), home: home.path)
+                poller.pollCodexSnapshot(credential)
+
+                let storedContainer = store.latestStoredCodexReading(accountId: "acct-agent-1")
+                expectEqual(storedContainer?.source, "codex-quota-container", "latestStoredCodexReading preserves raw_data source")
+                let containerSummary = CodexCLI.snapshotSummary(home: home.path, stored: storedContainer, now: now)
+                expect(containerSummary.contains("5h 12% · weekly 43%") && containerSummary.contains("5m ago")
+                       && containerSummary.contains("via quota container") && !containerSummary.contains("usage unknown"),
+                       "codex list reports a fresh stored quota-container reading instead of a rolled-over rollout")
+
+                // A stored Loom live reading reports its own source.
+                let liveStored = StoredCodexReading(
+                    observedAt: now.addingTimeInterval(-600),
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 61, resetAt: weeklyReset)),
+                    source: "loom-accounts-check-live"
+                )
+                let liveSummary = CodexCLI.snapshotSummary(home: home.path, stored: liveStored, now: now)
+                expect(liveSummary.contains("5h — · weekly 61%") && liveSummary.contains("10m ago")
+                       && liveSummary.contains("via loom live check"),
+                       "codex list names the Loom live check source")
+
+                // A newer current rollout on disk beats an older stored container reading.
+                let freshRolloutAt = now.addingTimeInterval(-120)
+                let freshReset = Int(weeklyReset.timeIntervalSince1970)
+                let freshLine = #"{"timestamp":"\#(iso.string(from: freshRolloutAt))","payload":{"rate_limits":{"primary":{"used_percent":55.0,"window_minutes":10080,"resets_at":\#(freshReset)}}}}"#
+                try Data((freshLine + "\n").utf8).write(to: sessionsDir.appendingPathComponent("rollout-2026-12-01T00-00-00-b.jsonl"))
+                let olderStored = StoredCodexReading(
+                    observedAt: now.addingTimeInterval(-1800),
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 43, resetAt: weeklyReset)),
+                    source: "codex-quota-container"
+                )
+                let newerRolloutSummary = CodexCLI.snapshotSummary(home: home.path, stored: olderStored, now: now)
+                expect(newerRolloutSummary.contains("weekly 55%") && newerRolloutSummary.contains("2m ago")
+                       && newerRolloutSummary.contains("via rollout snapshot"),
+                       "a newer on-disk rollout beats an older stored reading")
+
+                // Partial expiry and full expiry on stored readings when no rollout exists.
+                let emptyHome = root.appendingPathComponent("empty").path
+                try fm.createDirectory(atPath: emptyHome, withIntermediateDirectories: true)
+                let partialStored = StoredCodexReading(
+                    observedAt: now.addingTimeInterval(-600),
+                    rateLimit: RateLimitSnapshot(
+                        session: RateLimitWindow(kind: .session, usedPercent: 80, resetAt: now.addingTimeInterval(-60)),
+                        weekly: RateLimitWindow(kind: .weekly, usedPercent: 30, resetAt: weeklyReset)
+                    ),
+                    source: nil
+                )
+                let partialSummary = CodexCLI.snapshotSummary(home: emptyHome, stored: partialStored, now: now)
+                expect(partialSummary.contains("5h — · weekly 30%") && partialSummary.contains("via stored reading"),
+                       "expired 5h window is dropped while active weekly window and untagged source label remain")
+
+                let expiredStored = StoredCodexReading(
+                    observedAt: now.addingTimeInterval(-2 * 86400),
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 30, resetAt: now.addingTimeInterval(-3600))),
+                    source: "codex-quota-container"
+                )
+                let expiredSummary = CodexCLI.snapshotSummary(home: emptyHome, stored: expiredStored, now: now)
+                expect(expiredSummary.contains("2.0d ago") && expiredSummary.contains("via quota container")
+                       && expiredSummary.contains("has rolled over · inactive on this host"),
+                       "fully rolled-over stored reading reports inactivity and its last source")
+
+                // A newer stored reading whose only window has expired must not hide an
+                // older stored reading whose weekly window is still running (DB-level).
+                let mixedId = "acct-mixed-sources"
+                let mixedDb = try openDatabase(dbPath)
+                func insertStored(_ ageSeconds: Double, session: String?, weekly: String?, source: String) throws {
+                    let at = iso.string(from: now.addingTimeInterval(-ageSeconds))
+                    let sess = session.map { "'\($0)'" } ?? "NULL"
+                    let wk = weekly.map { "'\($0)'" } ?? "NULL"
+                    try mixedDb.execute("""
+                        INSERT INTO usage_history (account_id, timestamp, session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data, is_synthetic)
+                        VALUES ('\(mixedId)', '\(at)', \(session == nil ? "NULL" : "20.0"), \(weekly == nil ? "NULL" : "43.0"), \(sess), \(wk), '{"source":"\(source)"}', 0)
+                    """)
+                }
+                try insertStored(7 * 3600, session: nil, weekly: iso.string(from: weeklyReset), source: "codex-quota-container")
+                try insertStored(6 * 3600, session: iso.string(from: now.addingTimeInterval(-3600)), weekly: nil, source: "loom-accounts-check-live")
+                let mixedStored = store.latestStoredCodexReading(accountId: mixedId, now: now)
+                expectEqual(mixedStored?.source, "codex-quota-container",
+                            "latestStoredCodexReading skips a newer fully-expired row for an older current one")
+                let mixedSummary = CodexCLI.snapshotSummary(home: emptyHome, stored: mixedStored, now: now)
+                expect(mixedSummary.contains("weekly 43%") && mixedSummary.contains("via quota container")
+                       && !mixedSummary.contains("usage unknown"),
+                       "codex list shows 43% via quota container when a newer live row has expired")
+
+                // When every stored row has expired, the newest one is kept for the diagnostic.
+                let allExpiredId = "acct-all-expired"
+                let expiredAt = iso.string(from: now.addingTimeInterval(-6 * 3600))
+                let pastReset = iso.string(from: now.addingTimeInterval(-3600))
+                try mixedDb.execute("""
+                    INSERT INTO usage_history (account_id, timestamp, session_percent, session_reset, raw_data, is_synthetic)
+                    VALUES ('\(allExpiredId)', '\(expiredAt)', 20.0, '\(pastReset)', '{"source":"loom-accounts-check-live"}', 0)
+                """)
+                let allExpired = store.latestStoredCodexReading(accountId: allExpiredId, now: now)
+                expectEqual(allExpired?.source, "loom-accounts-check-live", "all-expired account keeps its newest row")
+                expect(CodexCLI.snapshotSummary(home: emptyHome, stored: allExpired, now: now).contains("via loom live check"),
+                       "all-expired stored rows still report the newest source for the diagnostic")
+            }
+        } catch {
+            expect(false, "codex list snapshot summary fixture failed: \(error)")
+        }
+    }
+
+    /// The pure rules: which profiles are probed, what the container is
+    /// called, and exactly what it is given.
+    private static func testCodexQuotaContainerRules() {
+        expectEqual(CodexQuotaContainer.containerName(profile: "agent-1"), "llm-monitor-codex-quota-agent-1",
+                    "a profile names its own container")
+        expectEqual(CodexQuotaContainer.containerName(profile: "a b/c"), "llm-monitor-codex-quota-a-b-c",
+                    "characters a container name cannot carry are replaced")
+        expectEqual(CodexQuotaContainer.containerName(profile: "…"), nil,
+                    "a profile with nothing nameable is skipped rather than given an invalid name")
+
+        let installation = CodexQuotaContainer(ownerID: UUID())
+        let owner = installation.ownerID.uuidString
+        let homes = ["/p/agent-1", "/p/agent-2", "/p/agent-3"]
+
+        let name = "llm-monitor-codex-quota-agent-1"
+        let args = installation.createArguments(
+            name: name, home: "/p/agent-1", image: "img:1", uid: 501, gid: 20)
+        expectEqual(Array(args.suffix(3)), ["img:1", "sleep", "infinity"],
+                    "the persistent container idles on sleep and runs nothing else")
+        expect(args.contains("-d") && !args.contains("--rm")
+               && args.contains("unless-stopped"),
+               "the container is detached, kept, and restarted with the runtime")
+        expect(args.contains("--read-only") && args.contains("no-new-privileges"), "it is locked down")
+        expectEqual(args.filter { $0 == "-v" }.count, 1, "exactly one mount: the profile home")
+        expect(args.contains("/p/agent-1:/codex-home") && args.contains("CODEX_HOME=/codex-home"),
+               "the whole home directory is mounted (never auth.json alone) and named as CODEX_HOME")
+        expect(args.contains("llm-monitor.quota-owner=\(owner)"), "a new container identifies its installation")
+        expect(args.contains("501:20"), "it runs as the invoking user")
+        expectEqual(CodexQuotaContainer.execArguments(containerID: "abc123"), ["exec", "-i", "abc123"],
+                    "a reading is an exec in the existing container")
+
+        // Reconcile decisions from one `docker ps -a` read.
+        let listing = [
+            "abc123\t\(name)\trunning\timg:1\t/p/agent-1\t\(owner)",
+            "def456\tllm-monitor-codex-quota-agent-2\texited\timg:1\t/p/agent-2\t\(owner)",
+            "bad654\tllm-monitor-codex-quota-gone\trunning\timg:1\t/p/gone\t\(owner)",
+            "aaa111\tloom-codex-session-agent-2\trunning\tloom:1\t",
+        ].joined(separator: "\n")
+        let listed = CodexQuotaContainer.parseContainerList(listing) ?? [:]
+        expectEqual(listed.count, 4, "every row of the listing is read")
+        expectEqual(listed["loom-codex-session-agent-2"]?.home, "", "a container that is not ours has no home label")
+        expectEqual(installation.action(existing: listed[name], home: "/p/agent-1", image: "img:1"),
+                    .none, "a running container with the right image and mount is left alone")
+        expectEqual(installation.action(
+            existing: listed["llm-monitor-codex-quota-agent-2"], home: "/p/agent-2", image: "img:1"),
+            .start("def456"), "a stopped one is started, not recreated")
+        expectEqual(installation.action(existing: listed[name], home: "/p/agent-1", image: "img:2"),
+                    .replace("abc123"), "a new image (a Codex version bump) replaces the container")
+        expectEqual(installation.action(existing: listed[name], home: "/elsewhere/agent-1", image: "img:1"),
+                    .replace("abc123"), "a moved profile root replaces the container")
+        expectEqual(installation.action(existing: nil, home: "/p/agent-3", image: "img:1"),
+                    .create, "a profile with no container gets one")
+
+        // `docker ps` renders a digest-pinned image as a short digest unless
+        // `--no-trunc` is passed (measured on a worker: `6cbf5a8e1a8a`), so
+        // the listing's image is display only. `action` compares the
+        // reference the container was created from, which `docker container
+        // inspect` reports whatever the listing displays (#357).
+        let registry = "221082181346.dkr.ecr.us-east-1.amazonaws.com/2am/loom-worker-session"
+        let digest = registry + "@sha256:6cbf5a8e1a8a8a20c8cce0a6c502596eec7548bb49b13b04f30d0994e49923d8"
+        let otherDigest = registry + "@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        let pinned = CodexQuotaContainer.ContainerInfo(
+            id: "abc123", name: name, state: "running", image: "6cbf5a8e1a8a", home: "/p/agent-1", owner: owner)
+        expectEqual(CodexQuotaContainer.inspectArguments(id: "abc123"),
+                    ["container", "inspect", "--format", "{{.Config.Image}}", "abc123"],
+                    "the create-time reference is read from the container itself, by its listed ID")
+        expectEqual(CodexQuotaContainer.parseCreatedImage(digest + "\n"), digest,
+                    "the reference is taken verbatim, without the trailing newline")
+        expectEqual(CodexQuotaContainer.parseCreatedImage(" \n"), nil, "an empty reference is no answer")
+        let inspected = pinned.created(from: digest)
+        expectEqual(inspected.image, digest, "inspection supplies the image the listing shortened")
+        expectEqual(inspected.id, "abc123", "…and changes nothing else about the row")
+        expectEqual(installation.action(existing: inspected, home: "/p/agent-1", image: digest),
+                    .none, "a digest-pinned container is kept once its create-time reference is known")
+        expectEqual(installation.action(existing: inspected, home: "/p/agent-1", image: otherDigest),
+                    .replace("abc123"), "a different configured digest replaces it")
+        expectEqual(installation.action(
+            existing: pinned.created(from: digest), home: "/elsewhere/agent-1", image: digest),
+            .replace("abc123"), "a different profile home replaces it, digest or not")
+
+        var checkedHomes: [String] = []
+        let plan = installation.plan(homes: homes, containers: listed) { home in
+            checkedHomes.append(home)
+            return home != "/p/agent-3"
+        }
+        expectEqual(checkedHomes.sorted(), ["/p/agent-1", "/p/agent-3"], "a reserved profile needs no login check")
+        expectEqual(plan.eligibleHomes, ["/p/agent-1"], "only logged-in profiles without a Loom session qualify")
+        expectEqual(plan.orphanIDs, ["bad654"],
+                    "only quota containers for departed profiles are removed")
+
+        let collisions = installation.plan(
+            homes: ["/p/agent-1", "/p/agent 1", "/p/n-\u{e9}", "/p/n-e\u{301}", "/p/unique", "/p/unique"],
+            containers: listed
+        ) { _ in true }
+        expectEqual(collisions.eligibleHomes, ["/p/unique"],
+                    "homes that sanitize to the same name are skipped and a repeated home is probed once")
+        expect(!collisions.orphanIDs.contains("abc123"), "a shared container name is reserved from cleanup")
+
+        expectEqual(CodexQuotaContainer.image(environment: [:]).name, CodexQuotaContainer.builtInImage,
+                    "with no override the built-in image is used")
+        expect(CodexQuotaContainer.image(environment: [:]).isBuiltIn, "…and this app builds it")
+        let override = CodexQuotaContainer.image(environment: ["LLM_MONITOR_CODEX_QUOTA_IMAGE": "reg/x@sha256:ab"])
+        expect(override.name == "reg/x@sha256:ab" && !override.isBuiltIn, "an override image is run as given, never built")
+        expect(CodexQuotaContainer.dockerfile.contains("rust-v${CODEX_VERSION}"),
+               "the built-in image pins the Codex release by build argument")
+
+        for value in ["", "0", "true", "yes", "unexpected"] {
+            expect(!CodexQuotaContainer.isEnabled(environment: ["LLM_MONITOR_CODEX_QUOTA_CONTAINER": value]),
+                   "only the exact opt-in value enables quota containers")
+        }
+        expect(!CodexQuotaContainer.isEnabled(environment: ["CLAUDE_MONITOR_CODEX_QUOTA_CONTAINER": "1"]),
+               "the legacy prefix cannot enable quota containers without the explicit opt-in")
+        expectEqual(CodexQuotaContainer.resolveDocker(
+            environment: ["LLM_MONITOR_DOCKER_BIN": "/nonexistent/docker", "PATH": "/usr/bin"]), nil,
+            "a broken docker override fails rather than falling back to PATH")
+    }
+
+    private final class QuotaProbeBox<T>: @unchecked Sendable { var value: T? }
+
+    /// Bounded wait on a non-throwing async call (one writer before the
+    /// signal, one reader after the wait — as `AsyncOutcomeBox`).
+    private static func blockOnQuotaProbe<T: Sendable>(_ operation: @escaping @Sendable () async -> T) -> T? {
+        let box = QuotaProbeBox<T>()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached {
+            box.value = await operation()
+            semaphore.signal()
+        }
+        guard semaphore.wait(timeout: .now() + 60) == .success else { return nil }
+        return box.value
+    }
+
+    /// Drive the poller against a recording Docker stub, then exercise probe timeout cleanup.
+    private static func testCodexQuotaContainerProbeAgainstStub() {
+        withSelfTestTempDir("quota-container") { dir in
+            do {
+                guard let installation = CodexQuotaContainer.installation(in: dir) else {
+                    expect(false, "the fixture installation gets an owner ID")
+                    return
+                }
+                let owner = installation.ownerID.uuidString
+                let log = dir.appendingPathComponent("docker.log").path
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let profileRoot = dir.appendingPathComponent("profiles")
+                let home = profileRoot.appendingPathComponent("agent-1").path
+                let wedgedHome = dir.appendingPathComponent("agent-2").path
+                for profile in ["agent-1", "reserved-running", "reserved-stopped"] {
+                    let profileDir = profileRoot.appendingPathComponent(profile)
+                    try FileManager.default.createDirectory(at: profileDir, withIntermediateDirectories: true)
+                    try Data(#"{"tokens":{"account_id":"\#(profile)"}}"#.utf8)
+                        .write(to: profileDir.appendingPathComponent("auth.json"))
+                }
+                UsageStore(dbPath: dbPath).ensureDatabase()
+                let poller = OAuthPoller(dbPath: dbPath)
+                expectEqual(poller.syncCodexProfiles(root: profileRoot.path), 3, "all three test profiles register")
+                let listing = dir.appendingPathComponent("listing")
+                let afterCreate = dir.appendingPathComponent("after-create")
+                let afterExec = dir.appendingPathComponent("after-exec")
+                // What `docker container inspect` reports as each container's
+                // create-time reference, and a marker that makes it fail.
+                let createdImage = dir.appendingPathComponent("created-image")
+                let inspectFailure = dir.appendingPathComponent("inspect-fails")
+                let stoppedHome = profileRoot.appendingPathComponent("reserved-stopped").path
+                let reserved = [
+                    "aaa111\tloom-codex-session-reserved-running\trunning\tloom:1\t",
+                    "aaa222\tloom-codex-session-reserved-stopped\texited\tloom:1\t",
+                    "aaa333\tllm-monitor-codex-quota-reserved-stopped\texited\timg:1\t\(stoppedHome)\t\(owner)",
+                ]
+                let initial = reserved + ["aaa444\tllm-monitor-codex-quota-old\texited\timg:1\t/p/old\t\(owner)"]
+                let provisioned = reserved + ["abc123\tllm-monitor-codex-quota-agent-1\trunning\timg:1\t\(home)\t\(owner)"]
+                func writeListing(_ rows: [String], to file: URL) throws {
+                    try rows.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
+                }
+                func onlyListedContainers() throws -> Bool {
+                    let calls = try String(contentsOfFile: log, encoding: .utf8).split(whereSeparator: \.isNewline)
+                    return calls.count == 1 && calls[0].hasPrefix("ps -a ")
+                }
+                try writeListing(initial, to: listing)
+                try writeListing(provisioned, to: afterCreate)
+                try Data("img:1\n".utf8).write(to: createdImage)
+                let oneLine: (String) -> String = { $0.replacingOccurrences(of: "\n", with: "") }
+                let rateReply = dir.appendingPathComponent("rate-reply")
+                @MainActor func writeRateReply(reset: Date) throws {
+                    let payload = oneLine(codexRateLimitsFixture).replacingOccurrences(
+                        of: "1785967226", with: String(Int(reset.timeIntervalSince1970)))
+                    try Data((#"{"id":3,"result":\#(payload)}"# + "\n").utf8).write(to: rateReply)
+                }
+                try writeRateReply(reset: Date().addingTimeInterval(86400))
+                let stub = try writeStub(in: dir, name: "docker", body: """
+                #!/bin/sh
+                echo "$*" >> '\(log)'
+                case "$1" in
+                  ps)
+                    [ "$2" = "-a" ] || exit 1
+                    cat '\(listing.path)' ;;
+                  container)
+                    [ "$2" = "inspect" ] || exit 1
+                    [ -f '\(inspectFailure.path)' ] && exit 1
+                    cat '\(createdImage.path)' ;;
+                  rm|start) exit 0 ;;
+                  run) cp '\(afterCreate.path)' '\(listing.path)' && echo abc123 ;;
+                  exec)
+                    if [ -f '\(afterExec.path)' ]; then cp '\(afterExec.path)' '\(listing.path)'; fi
+                    case "$3" in def456) sleep 30; exit 0 ;; abc123) ;; *) exit 1 ;; esac
+                    echo '{"id":1,"result":{"userAgent":"stub"}}'
+                    echo '{"id":2,"result":\(oneLine(codexAccountFixture))}'
+                    cat '\(rateReply.path)'
+                    cat > /dev/null ;;
+                esac
+                """)
+
+                // The synchronous selftest runs on the main actor. Pump its run loop
+                // while the real poller awaits the Docker stub.
+                @MainActor func refresh(environment: [String: String]) -> Int? {
+                    var measured: Int?
+                    let task = Task {
+                        measured = await poller.refreshCodexQuotaContainerReadings(
+                            for: poller.loadActiveCredentials(), force: true, environment: environment)
+                    }
+                    let deadline = Date().addingTimeInterval(30)
+                    while measured == nil && Date() < deadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                    }
+                    if measured == nil { task.cancel() }
+                    return measured
+                }
+
+                var environment = ["LLM_MONITOR_DOCKER_BIN": stub, "LLM_MONITOR_CODEX_QUOTA_IMAGE": "img:1"]
+                expectEqual(refresh(environment: environment), 0, "an unset opt-in skips the quota poll")
+                expect(!FileManager.default.fileExists(atPath: log),
+                       "without opt-in the poller makes no Docker calls to create or probe containers")
+                environment["LLM_MONITOR_CODEX_QUOTA_CONTAINER"] = "1"
+                expectEqual(refresh(environment: environment), 1, "opt-in measures the profile without a Loom session")
+                let logged = try String(contentsOfFile: log, encoding: .utf8)
+                expect(!logged.contains("reserved-running") && !logged.contains("reserved-stopped") && !logged.contains("aaa333"),
+                       "existing Loom sessions reserve their profiles and their idle quota containers in either state")
+                expect(logged.contains("run -d --init --restart unless-stopped --name llm-monitor-codex-quota-agent-1")
+                       && logged.contains("-v \(home):/codex-home img:1 sleep infinity"),
+                       "the persistent container is created idle over the mounted home")
+                expect(logged.contains("rm -f aaa444"),
+                       "a labeled orphan is removed by its listed ID")
+
+                expectEqual(poller.codexQuotaContainerReading(home: home)?.rateLimit.weekly?.usedPercent, 37,
+                            "a containerized handshake maps exactly like a host one")
+                expect(logged.contains("exec -i abc123 codex -s read-only -a never app-server"),
+                       "a reading is codex app-server exec'd in the profile's own container")
+                expect(!logged.contains("rm -f abc123"),
+                       "a successful probe leaves the persistent container in place")
+
+                let captured = poller.codexQuotaContainerReading(home: home)
+                expectEqual(captured?.accountId, "agent-1", "a probe records the login that supplied its numbers")
+                expectEqual(captured?.email, "fixture@example.com", "a probe retains the handshake identity")
+                try writeRateReply(reset: Date().addingTimeInterval(-3600))
+                expectEqual(refresh(environment: environment), 0, "an all-expired handshake supplies no measurement")
+                try writeRateReply(reset: Date().addingTimeInterval(86400))
+
+                let foreignOrphan = "ddd111\tllm-monitor-codex-quota-diagnostics\trunning\timg:1\t"
+                let foreignOccupant = "ddd222\tllm-monitor-codex-quota-agent-1\trunning\timg:1\t"
+                try writeListing(reserved + [foreignOrphan, foreignOccupant], to: listing)
+                try Data().write(to: URL(fileURLWithPath: log))
+                expectEqual(refresh(environment: environment), 0, "an unlabeled occupant keeps its name")
+                expect(try onlyListedContainers(),
+                       "an unlabeled orphan and occupant cause no removals, starts, creates or execs")
+
+                let peerDir = dir.appendingPathComponent("second-monitor")
+                try FileManager.default.createDirectory(at: peerDir, withIntermediateDirectories: true)
+                guard let peer = CodexQuotaContainer.installation(in: peerDir) else {
+                    expect(false, "a second installation gets an owner ID")
+                    return
+                }
+                expect(peer.ownerID != installation.ownerID, "independent data directories have distinct owners")
+                expectEqual(CodexQuotaContainer.installation(in: dir)?.ownerID, installation.ownerID,
+                            "an installation recognizes its own containers after restart")
+                let peerOwner = peer.ownerID.uuidString
+                let peerOrphan = "eee111\tllm-monitor-codex-quota-peer\trunning\timg:1\t/peer/data\t\(peerOwner)"
+                let legacy = "eee333\tllm-monitor-codex-quota-legacy\trunning\timg:1\t/legacy"
+                try writeListing(provisioned + [peerOrphan, legacy], to: listing)
+                try Data().write(to: URL(fileURLWithPath: log))
+                expectEqual(refresh(environment: environment), 1, "both installations can keep distinct profiles")
+                let separate = try String(contentsOfFile: log, encoding: .utf8)
+                expect(!separate.contains("rm -f"), "foreign and pre-owner containers survive orphan cleanup")
+                let peerOccupant = "eee222\tllm-monitor-codex-quota-agent-1\texited\timg:old\t/peer/agent-1\t\(peerOwner)"
+                try writeListing(reserved + [peerOccupant], to: listing)
+                try Data().write(to: URL(fileURLWithPath: log))
+                expectEqual(refresh(environment: environment), 0, "another installation keeps its colliding name")
+                expect(try onlyListedContainers(), "the collision triggers no removal, start, creation or exec")
+                try writeListing(["eee222\tllm-monitor-codex-quota-agent-1\trunning\timg:1\t\(home)\t\(peerOwner)"], to: listing)
+                try Data().write(to: URL(fileURLWithPath: log))
+                _ = blockOnQuotaProbe { await installation.probe(docker: stub, home: home) }
+                expect(try onlyListedContainers(), "a foreign replacement with the same mount is never probed")
+
+                let outdated = "ddd333\tllm-monitor-codex-quota-agent-1\trunning\timg:old\t\(home)\t\(owner)"
+                // Whether a container is outdated is decided by the reference it
+                // was created from, not by what the listing displays.
+                try Data("img:old\n".utf8).write(to: createdImage)
+                try writeListing(reserved + [outdated, foreignOrphan], to: listing)
+                try Data().write(to: URL(fileURLWithPath: log))
+                expectEqual(refresh(environment: environment), 1, "a labeled, outdated quota container is replaced")
+                let removals = try String(contentsOfFile: log, encoding: .utf8)
+                    .split(whereSeparator: \.isNewline).filter { $0.hasPrefix("rm ") }
+                expectEqual(removals, ["rm -f ddd333"], "only the verified ID is removed during replacement")
+                expect(try String(contentsOfFile: log, encoding: .utf8)
+                        .contains("container inspect --format {{.Config.Image}} ddd333"),
+                        "the existing container's own reference is what was compared")
+
+                // #357: the reference a container was created from is read
+                // from the container itself, so a listing that shows only a
+                // short digest (how `docker ps` renders one without
+                // `--no-trunc`) is still matched; comparing the listing alone
+                // would replace it on every cycle.
+                let registry = "221082181346.dkr.ecr.us-east-1.amazonaws.com/2am/loom-worker-session"
+                let digest = registry + "@sha256:6cbf5a8e1a8a8a20c8cce0a6c502596eec7548bb49b13b04f30d0994e49923d8"
+                let otherDigest = registry + "@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                let quotaName = "llm-monitor-codex-quota-agent-1"
+                let runningHome = profileRoot.appendingPathComponent("reserved-running").path
+                let inspectCommand = "container inspect --format {{.Config.Image}} abc123"
+                func quotaRow(_ state: String, image: String, home mountedHome: String) -> String {
+                    "abc123\t\(quotaName)\t\(state)\t\(image)\t\(mountedHome)\t\(owner)"
+                }
+                func logLines() throws -> [String] {
+                    try String(contentsOfFile: log, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+                }
+                func truncateLog() throws { try Data().write(to: URL(fileURLWithPath: log)) }
+                // One `reconcile` pass over a listing, planned as the poller
+                // plans it: every registered profile names its container.
+                @MainActor func reconcilePass(
+                    _ rows: [String], image: String
+                ) -> (ready: [String], failures: [String: String])? {
+                    blockOnQuotaProbe {
+                        let containers = CodexQuotaContainer.parseContainerList(rows.joined(separator: "\n")) ?? [:]
+                        let plan = installation.plan(
+                            homes: [home, runningHome, stoppedHome], containers: containers)
+                        return await installation.reconcile(
+                            docker: stub, image: image, plan: plan, containers: containers)
+                    }
+                }
+
+                // Pass one: nothing exists yet, so the configured reference is used as given.
+                try Data((digest + "\n").utf8).write(to: createdImage)
+                try truncateLog()
+                let firstPass = reconcilePass(reserved, image: digest)
+                expectEqual(firstPass?.ready, [home], "the first pass creates the digest-pinned container")
+                expectEqual(firstPass?.failures, [:], "…without recording a failure")
+                // Pass two: the listing shows only the short digest.
+                let pinnedRow = quotaRow("running", image: "6cbf5a8e1a8a", home: home)
+                let secondPass = reconcilePass(reserved + [pinnedRow], image: digest)
+                expectEqual(secondPass?.ready, [home], "the second pass accepts the running container as ready")
+                expectEqual(secondPass?.failures, [:], "…without recording a failure")
+                let twoPasses = try logLines()
+                expectEqual(twoPasses.filter { $0.hasPrefix("run -d") }.count, 1,
+                            "one container is created across both passes")
+                expectEqual(twoPasses.filter { $0.hasPrefix("rm ") }.count, 0, "and none is removed")
+                expectEqual(twoPasses.filter { $0 == inspectCommand }.count, 1,
+                            "only the existing container is inspected; an absent one is created directly")
+
+                // A stopped container with the matching reference and home starts in place.
+                try truncateLog()
+                let stoppedPass = reconcilePass(
+                    reserved + [quotaRow("exited", image: "6cbf5a8e1a8a", home: home)], image: digest)
+                expectEqual(stoppedPass?.ready, [home],
+                            "a stopped container with the matching reference and home is started")
+                expectEqual(try logLines(), [inspectCommand, "start abc123"],
+                            "it is started in place, neither removed nor recreated")
+
+                // A different configured digest, or a different profile home, replaces it.
+                let replacedCases: [(rows: [String], image: String, label: String)] = [
+                    (reserved + [pinnedRow], otherDigest, "a different configured digest"),
+                    (reserved + [quotaRow("running", image: "6cbf5a8e1a8a", home: "/elsewhere/agent-1")],
+                     digest, "a different profile home"),
+                ]
+                for replacedCase in replacedCases {
+                    try truncateLog()
+                    let replacedPass = reconcilePass(replacedCase.rows, image: replacedCase.image)
+                    expectEqual(replacedPass?.ready, [home], "\(replacedCase.label) still brings the profile up")
+                    let replaced = try logLines()
+                    expectEqual(Array(replaced.prefix(2)), [inspectCommand, "rm -f abc123"],
+                                "\(replacedCase.label): the existing container is inspected, then removed by its listed ID")
+                    expect(replaced.count == 3
+                           && replaced[2].hasPrefix("run -d --init --restart unless-stopped --name \(quotaName)")
+                           && replaced[2].hasSuffix(" \(replacedCase.image) sleep infinity"),
+                           "\(replacedCase.label): it is recreated from the configured reference, nothing else")
+                }
+
+                // Matching tags go on reusing their container, built-in or override.
+                for tag in ["img:1", CodexQuotaContainer.builtInImage] {
+                    try Data((tag + "\n").utf8).write(to: createdImage)
+                    try truncateLog()
+                    let taggedPass = reconcilePass(
+                        reserved + [quotaRow("running", image: tag, home: home)], image: tag)
+                    expectEqual(taggedPass?.ready, [home], "a matching \(tag) container stays ready")
+                    expectEqual(taggedPass?.failures, [:], "…without recording a failure")
+                    expectEqual(try logLines(), [inspectCommand],
+                                "a matching \(tag) costs one inspection and no lifecycle command")
+                }
+
+                // An inspection that fails leaves the container in place and
+                // records a failure for the profile instead of guessing.
+                try Data((digest + "\n").utf8).write(to: createdImage)
+                try Data().write(to: inspectFailure)
+                try truncateLog()
+                let unreadablePass = reconcilePass(reserved + [pinnedRow], image: digest)
+                expectEqual(unreadablePass?.ready, [], "a container whose reference cannot be read is not probed")
+                expectEqual(unreadablePass?.failures.keys.sorted(), [home], "the profile records a failure")
+                expectEqual(try logLines(), [inspectCommand],
+                            "it is left in place: nothing is started, created or removed")
+                if let reason = unreadablePass?.failures[home] {
+                    expect(!reason.contains(home), "the failure never carries the home path")
+                }
+                try FileManager.default.removeItem(at: inspectFailure)
+                try Data("img:1\n".utf8).write(to: createdImage)
+
+                let marker = URL(fileURLWithPath: home).appendingPathComponent(".session-managed.json")
+                try Data("{}".utf8).write(to: marker)
+                try writeListing(reserved, to: listing)
+                try Data().write(to: URL(fileURLWithPath: log))
+                expectEqual(refresh(environment: environment), 0, "a marker without an owner skips the profile")
+                expect(try onlyListedContainers(), "unknown ownership prevents mutations")
+                try Data(#"{"schema_version":1,"container_name":"loom-codex-session-work","adopted_at_unix":1}"#.utf8)
+                    .write(to: marker)
+                for state in ["running", "exited"] {
+                    let owner = "bbb111\tloom-codex-session-work\t\(state)\tloom:1\t"
+                    try writeListing(reserved + [owner], to: listing)
+                    try Data().write(to: URL(fileURLWithPath: log))
+                    expectEqual(refresh(environment: environment), 0, "a registry alias reserves its profile when \(state)")
+                    expect(try onlyListedContainers(),
+                           "an aliased owner prevents both quota creation and exec when \(state)")
+                }
+
+                // A stopped Loom session appears during docker run, after the initial plan.
+                try writeListing(initial, to: listing)
+                try writeListing(provisioned + ["bbb111\tloom-codex-session-agent-1\texited\tloom:1\t"], to: afterCreate)
+                try Data().write(to: URL(fileURLWithPath: log))
+                expectEqual(refresh(environment: environment), 0, "a Loom reservation during provisioning skips the probe")
+                let raced = try String(contentsOfFile: log, encoding: .utf8)
+                expect(raced.contains("run -d") && !raced.contains("exec -i"),
+                       "the quota container was created but no exec followed the new reservation")
+
+                let secondRoot = dir.appendingPathComponent("other-profiles")
+                let secondHome = secondRoot.appendingPathComponent("agent-1")
+                try FileManager.default.createDirectory(at: secondHome, withIntermediateDirectories: true)
+                try Data(#"{"tokens":{"account_id":"another-account"}}"#.utf8)
+                    .write(to: secondHome.appendingPathComponent("auth.json"))
+                expectEqual(poller.syncCodexProfiles(root: secondRoot.path), 1, "a distinct account registers the same basename")
+                try writeListing(provisioned, to: listing)
+                try Data().write(to: URL(fileURLWithPath: log))
+                expectEqual(refresh(environment: environment), 0, "neither active home can use the shared container name")
+                expect(try onlyListedContainers(),
+                       "ambiguous homes cause no Docker mutations or execs")
+
+                // Reserve the next batch's profile during the first batch's exec.
+                try FileManager.default.createDirectory(atPath: wedgedHome, withIntermediateDirectories: true)
+                try Data(#"{"tokens":{"account_id":"wedged"}}"#.utf8)
+                    .write(to: URL(fileURLWithPath: wedgedHome).appendingPathComponent("auth.json"))
+                let bothReady = provisioned + ["def456\tllm-monitor-codex-quota-agent-2\trunning\timg:1\t\(wedgedHome)\t\(owner)"]
+                try writeListing(bothReady, to: listing)
+                let batchMarker = URL(fileURLWithPath: wedgedHome).appendingPathComponent(".session-managed.json")
+                try Data(#"{"container_name":"loom-codex-session-other"}"#.utf8).write(to: batchMarker)
+                try writeListing(bothReady + ["bbb222\tloom-codex-session-other\texited\tloom:1\t"], to: afterExec)
+                let batches = blockOnQuotaProbe {
+                    await installation.probeAll(docker: stub, homes: [home, wedgedHome], concurrency: 1)
+                }
+                expectEqual(batches?.count, 2, "both probe batches finish")
+                let batched = try String(contentsOfFile: log, encoding: .utf8)
+                expect(batched.contains("exec -i abc123") && !batched.contains("exec -i def456"),
+                       "the later batch rechecks ownership before exec")
+
+                // A replaced mount and a failed ownership check both prevent exec.
+                try Data().write(to: URL(fileURLWithPath: log))
+                try writeListing(["abc999\tllm-monitor-codex-quota-agent-1\trunning\timg:1\t\(secondHome.path)\t\(owner)"], to: listing)
+                _ = blockOnQuotaProbe { await installation.probe(docker: stub, home: home) }
+                try FileManager.default.removeItem(at: listing)
+                _ = blockOnQuotaProbe { await installation.probe(docker: stub, home: home) }
+                let skipped = try String(contentsOfFile: log, encoding: .utf8).split(whereSeparator: \.isNewline)
+                expect(skipped.count == 2 && skipped.allSatisfy { $0.hasPrefix("ps -a ") },
+                       "a wrong mount or an unavailable listing skips exec")
+
+                // A probe that hangs removes the container so the next cycle
+                // starts from a clean one.
+                try FileManager.default.removeItem(at: afterExec)
+                try writeListing(bothReady, to: listing)
+                var budget = CodexAppServerClient.Timeouts()
+                budget.initialize = 2
+                budget.method = 2
+                budget.overall = 4
+                let timeouts = budget
+                let bad = blockOnQuotaProbe {
+                    await installation.probe(docker: stub, home: wedgedHome, timeouts: timeouts)
+                }
+                if case .failed(let reason)? = bad {
+                    expect(!reason.contains(dir.path), "a probe failure never carries the home path")
+                } else {
+                    checks += 1
+                    failures.append("a wedged probe must fail, got \(String(describing: bad))")
+                }
+                let after = (try? String(contentsOfFile: log, encoding: .utf8)) ?? ""
+                expect(after.contains("rm -f def456"),
+                       "a timed-out probe removes its container; reconcile recreates it")
+            } catch {
+                checks += 1
+                failures.append("quota-container stub test threw: \(error)")
+            }
+        }
+    }
+
+    /// The retry schedule of a failed built-in-image build, driven with fixed
+    /// times (#358): 30 minutes after the first failure, doubling per
+    /// consecutive failure to a six-hour cap, one build at a time, and a
+    /// clean slate once the image is built or found.
+    private static func testCodexQuotaContainerImageBuildSchedule() {
+        typealias Schedule = CodexQuotaContainer.ImageBuildState
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let minute: TimeInterval = 60
+        let hour: TimeInterval = 3600
+        expectEqual((1...6).map { Schedule.retryDelay(afterFailures: $0) },
+                    [30 * minute, hour, 2 * hour, 4 * hour, 6 * hour, 6 * hour],
+                    "a failed build is retried after 30 min, doubling per consecutive failure to a six-hour cap")
+        expectEqual(Schedule.retryDelay(afterFailures: 500), 6 * hour, "the cap holds however many failures pile up")
+
+        var state = Schedule()
+        expectEqual(state.inspect(imageExists: false, at: start), .build(attempt: 1),
+                    "a missing image is built on the first look")
+        expectEqual(state.inspect(imageExists: false, at: start.addingTimeInterval(hour)), .wait,
+                    "a second build never starts beside one in flight")
+        state.recordBuild(failed: true, at: start)
+        expectEqual(state.failures, 1, "the first failure is counted")
+        expectEqual(state.retryAt, start.addingTimeInterval(30 * minute), "…and schedules the first retry 30 minutes out")
+        expectEqual(state.inspect(imageExists: false, at: start.addingTimeInterval(30 * minute - 1)), .wait,
+                    "the instant before a backoff expires still waits")
+        expectEqual(state.inspect(imageExists: false, at: start.addingTimeInterval(30 * minute)), .build(attempt: 2),
+                    "the first poll at the deadline retries")
+
+        var now = start.addingTimeInterval(30 * minute)
+        for (index, wait) in [hour, 2 * hour, 4 * hour, 6 * hour, 6 * hour].enumerated() {
+            let attempt = index + 2
+            state.recordBuild(failed: true, at: now)
+            expectEqual(state.failures, attempt, "failure \(attempt) is counted")
+            expectEqual(state.retryAt, now.addingTimeInterval(wait), "failure \(attempt) delays the next retry as scheduled")
+            expectEqual(state.inspect(imageExists: false, at: now.addingTimeInterval(wait - 1)), .wait,
+                        "failure \(attempt): one second before the deadline waits")
+            expectEqual(state.inspect(imageExists: false, at: now.addingTimeInterval(wait)), .build(attempt: attempt + 1),
+                        "failure \(attempt): the first poll at the deadline retries")
+            now = now.addingTimeInterval(wait)
+        }
+
+        var found = Schedule()
+        _ = found.inspect(imageExists: true, at: now)
+        expectEqual(state.inspect(imageExists: true, at: now), .useImage,
+                    "an image found while a retry is pending is used by that poll")
+        expectEqual(state, found, "…and clears the failures and the pending retry")
+        expectEqual(state.inspect(imageExists: false, at: now), .useImage, "a ready image is not looked for again")
+
+        var recovering = Schedule()
+        _ = recovering.inspect(imageExists: false, at: start)
+        recovering.recordBuild(failed: true, at: start)
+        _ = recovering.inspect(imageExists: false, at: start.addingTimeInterval(30 * minute))
+        recovering.recordBuild(failed: false, at: start.addingTimeInterval(30 * minute + 60))
+        expectEqual(recovering, found, "a retried build that succeeds clears the schedule")
+        expectEqual(recovering.inspect(imageExists: false, at: start), .useImage, "…so the next poll uses the image")
+    }
+
+    /// Drives the poller against a Docker stub whose first build fails: a
+    /// failed build of the built-in image is retried on the first poll after
+    /// its backoff and never beside a build already running, and a built or
+    /// found image is used by the next poll (#358).
+    private static func testCodexQuotaContainerImageBuildRetryAgainstStub() {
+        withSelfTestTempDir("image-build") { dir in
+            do {
+                let log = dir.appendingPathComponent("docker.log").path
+                let listing = dir.appendingPathComponent("listing").path
+                let built = dir.appendingPathComponent("image-built").path
+                let buildFails = dir.appendingPathComponent("build-fails").path
+                let holdBuild = dir.appendingPathComponent("hold-build").path
+                let profileRoot = dir.appendingPathComponent("profiles").path
+                let home = dir.appendingPathComponent("profiles/agent-1").path
+                try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+                try Data(#"{"tokens":{"account_id":"agent-1"}}"#.utf8)
+                    .write(to: URL(fileURLWithPath: home).appendingPathComponent("auth.json"))
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                UsageStore(dbPath: dbPath).ensureDatabase()
+                let poller = OAuthPoller(dbPath: dbPath)
+                expectEqual(poller.syncCodexProfiles(root: profileRoot), 1, "the test profile registers")
+                let owner = CodexQuotaContainer.installation(in: dir)?.ownerID.uuidString ?? ""
+                let oneLine: (String) -> String = { $0.replacingOccurrences(of: "\n", with: "") }
+                let rateLimits = oneLine(codexRateLimitsFixture).replacingOccurrences(
+                    of: "1785967226", with: String(Int(Date().addingTimeInterval(86400).timeIntervalSince1970)))
+                let provisioned = "abc123\tllm-monitor-codex-quota-agent-1\trunning\t"
+                    + "\(CodexQuotaContainer.builtInImage)\t\(home)\t\(owner)"
+                let docker = try writeStub(in: dir, name: "docker", body: """
+                    #!/bin/sh
+                    echo "$*" >> '\(log)'
+                    case "$1" in
+                      ps) [ "$2" = "-a" ] || exit 1; cat '\(listing)' ;;
+                      image) [ -f '\(built)' ] ;;
+                      build) cat > /dev/null
+                             while [ -f '\(holdBuild)' ]; do sleep 0.05; done
+                             [ ! -f '\(buildFails)' ] && touch '\(built)' ;;
+                      container) [ "$2" = inspect ] && [ "$5" = abc123 ] || exit 1
+                                 echo '\(CodexQuotaContainer.builtInImage)' ;;
+                      run) echo '\(provisioned)' > '\(listing)'; echo abc123 ;;
+                      exec) [ "$3" = abc123 ] || exit 1
+                            echo '{"id":1,"result":{"userAgent":"stub"}}'
+                            echo '{"id":2,"result":\(oneLine(codexAccountFixture))}'
+                            echo '{"id":3,"result":\(rateLimits)}'
+                            cat > /dev/null ;;
+                      *) exit 1 ;;
+                    esac
+                    """)
+                let environment = ["LLM_MONITOR_DOCKER_BIN": docker, "LLM_MONITOR_CODEX_QUOTA_CONTAINER": "1"]
+
+                @MainActor func refresh(_ poller: OAuthPoller, force: Bool = true, now: Date = Date()) -> Int {
+                    var measured: Int?
+                    let task = Task {
+                        measured = await poller.refreshCodexQuotaContainerReadings(
+                            for: poller.loadActiveCredentials(), force: force, environment: environment, now: now)
+                    }
+                    let deadline = Date().addingTimeInterval(30)
+                    while measured == nil && Date() < deadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                    }
+                    if measured == nil { task.cancel() }
+                    return measured ?? -1
+                }
+                func calls(_ command: String) throws -> Int {
+                    try String(contentsOfFile: log, encoding: .utf8).split(whereSeparator: \.isNewline)
+                        .filter { $0.hasPrefix(command) }.count
+                }
+                func waitForBuildCalls(_ minimum: Int) throws -> Int {
+                    let deadline = Date().addingTimeInterval(30)
+                    var count = try calls("build ")
+                    while count < minimum && Date() < deadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                        count = try calls("build ")
+                    }
+                    return count
+                }
+                @MainActor func settleBuild() {
+                    let deadline = Date().addingTimeInterval(30)
+                    while poller.codexQuotaImageBuild.isBuilding, Date() < deadline {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                    }
+                }
+
+                // No containers yet; `docker ps` must still answer successfully.
+                try Data().write(to: URL(fileURLWithPath: listing))
+                let start = Date()
+                try Data().write(to: URL(fileURLWithPath: buildFails))
+                try Data().write(to: URL(fileURLWithPath: holdBuild))
+                expectEqual(refresh(poller), 0, "a missing built-in image starts a background build and measures nothing yet")
+                expectEqual(try waitForBuildCalls(1), 1, "the image is built in the background")
+                expectEqual(refresh(poller), 0, "a poll while the build runs measures nothing")
+                expectEqual(try calls("build "), 1, "only one build runs at a time")
+                try FileManager.default.removeItem(atPath: holdBuild)
+                settleBuild()
+                expectEqual(poller.codexQuotaImageBuild.failures, 1, "the failed build is recorded")
+                let retryAt = poller.codexQuotaImageBuild.retryAt ?? start
+                expect(retryAt >= start.addingTimeInterval(CodexQuotaContainer.ImageBuildState.firstRetryDelay),
+                       "the retry is scheduled 30 minutes after the failure")
+                expectEqual(refresh(poller, now: retryAt.addingTimeInterval(-1)), 0,
+                            "a poll one second before the backoff expires measures nothing")
+                expectEqual(try calls("build "), 1, "…and starts no second build")
+                try FileManager.default.removeItem(atPath: buildFails)
+                expectEqual(refresh(poller, now: retryAt), 0, "the first poll at the backoff retries the build")
+                expectEqual(try waitForBuildCalls(2), 2, "…exactly once more")
+                settleBuild()
+                expect(poller.codexQuotaImageBuild.isReady, "the retried build succeeded")
+                expectEqual(refresh(poller, force: false), 1, "a successful build lets the very next poll, unforced, measure")
+                expectEqual(try calls("build "), 2, "…without building again")
+                expectEqual(try calls("image "), 4, "a ready image is not looked for again")
+
+                let late = OAuthPoller(dbPath: dbPath)
+                expectEqual(refresh(late), 1, "an image found by a poll's inspection is used by that same poll")
+                expectEqual(try calls("build "), 2, "…with no build of its own")
+            } catch {
+                checks += 1
+                failures.append("image-build retry test threw: \(error)")
+            }
+        }
+    }
+
+    /// The built-in image's install step (#358): it checks the Codex release
+    /// archive against the digest pinned for the build's architecture before
+    /// extracting anything, and a missing or mismatching digest fails the
+    /// build. The script runs under the host's `/bin/sh` with every command
+    /// that touches the system stubbed; only the hashing is real.
+    private static func testCodexQuotaContainerReleaseDigest() {
+        // The `codex-<arch>-unknown-linux-musl.tar.gz` assets of the release
+        // `codexVersion` names, from GitHub's release metadata.
+        let releaseDigests = [
+            "x86_64": "01baa2e47809f8597be5b2f8abd4e4dfe3fb5bcb6e504c2fbaaad97056c15e8d",
+            "aarch64": "bcf50b836385e51bd2976ab2bbe92b1b08a1cbe37712eb8dbe378aa78d24871c",
+        ]
+        expectEqual(CodexQuotaContainer.codexReleaseSHA256.x86_64, releaseDigests["x86_64"],
+                    "the x86_64 release digest is pinned beside the version")
+        expectEqual(CodexQuotaContainer.codexReleaseSHA256.aarch64, releaseDigests["aarch64"],
+                    "the aarch64 release digest is pinned beside the version")
+        for (arch, digest) in releaseDigests {
+            expect(CodexQuotaContainer.buildArguments.contains("CODEX_SHA256_\(arch.uppercased())=\(digest)"),
+                   "the build passes the \(arch) digest as an argument")
+        }
+        expect(CodexQuotaContainer.dockerfile.contains("RUN \(CodexQuotaContainer.installScript)"),
+               "the image runs exactly the script under test")
+
+        withSelfTestTempDir("release-digest") { dir in
+            do {
+                let fm = FileManager.default
+                // The image's `sha256sum` is BusyBox's. The host has coreutils',
+                // or on macOS only `shasum`.
+                let hasher: String
+                if fm.isExecutableFile(atPath: "/usr/bin/sha256sum") {
+                    hasher = "/usr/bin/sha256sum"
+                } else if fm.isExecutableFile(atPath: "/usr/bin/shasum") {
+                    hasher = "/usr/bin/shasum -a 256"
+                } else {
+                    expect(false, "the host has no tool to hash with, so the install step cannot be exercised")
+                    return
+                }
+                let calls = dir.appendingPathComponent("calls").path
+                let bin = dir.appendingPathComponent("bin")
+                try fm.createDirectory(at: bin, withIntermediateDirectories: true)
+                _ = try writeStub(in: bin, name: "uname", body: """
+                    #!/bin/sh
+                    echo "$ARCH"
+                    """)
+                _ = try writeStub(in: bin, name: "apk", body: "#!/bin/sh\nexit 0\n")
+                _ = try writeStub(in: bin, name: "wget", body: """
+                    #!/bin/sh
+                    echo "wget $3" >> '\(calls)'
+                    printf 'llm-monitor release archive fixture\\n' > "$2"
+                    """)
+                _ = try writeStub(in: bin, name: "sha256sum", body: """
+                    #!/bin/sh
+                    [ "$1" = "-c" ] || exit 2
+                    echo "sha256sum" >> '\(calls)'
+                    cat "$2" >> '\(calls)'
+                    actual=$(\(hasher) "$(cut -d' ' -f3- "$2")")
+                    [ "$(cut -d' ' -f1 "$2")" = "${actual%% *}" ]
+                    """)
+                for command in ["tar", "mv", "chmod"] {
+                    _ = try writeStub(in: bin, name: command, body: """
+                        #!/bin/sh
+                        echo "\(command) $*" >> '\(calls)'
+                        """)
+                }
+
+                // SHA-256 of what the `wget` stub writes.
+                let fixtureDigest = "a8c83edcb5530608cdbc29e47744805445fed28cc367546f85faf942c465b4fa"
+                @MainActor func install(
+                    arch: String, x86_64: String?, aarch64: String?
+                ) -> (status: Int32, calls: [String]) {
+                    try? fm.removeItem(atPath: calls)
+                    var environment = [
+                        "PATH": "\(bin.path):/usr/bin:/bin",
+                        "ARCH": arch,
+                        "CODEX_VERSION": CodexQuotaContainer.codexVersion,
+                    ]
+                    environment["CODEX_SHA256_X86_64"] = x86_64
+                    environment["CODEX_SHA256_AARCH64"] = aarch64
+                    let result = runShell(CodexQuotaContainer.installScript, environment: environment)
+                    let lines = ((try? String(contentsOfFile: calls, encoding: .utf8)) ?? "")
+                        .split(separator: "\n").map(String.init)
+                    return (result.status, lines)
+                }
+
+                let version = CodexQuotaContainer.codexVersion
+                for (arch, digest) in releaseDigests {
+                    let mismatch = install(arch: arch, x86_64: releaseDigests["x86_64"], aarch64: releaseDigests["aarch64"])
+                    expect(mismatch.calls.contains(
+                        "wget https://github.com/openai/codex/releases/download/rust-v\(version)/codex-\(arch)-unknown-linux-musl.tar.gz"),
+                        "\(arch): the archive for the build's architecture is the one downloaded")
+                    expect(mismatch.calls.contains("sha256sum") && mismatch.calls.contains { $0.hasPrefix("\(digest)  ") },
+                           "\(arch): the digest selected for that architecture is the one the archive is checked against")
+                    expect(mismatch.status != 0 && !mismatch.calls.contains { $0.hasPrefix("tar ") },
+                           "\(arch): bytes that do not match the digest fail the build before anything is extracted")
+                }
+
+                let matching = install(arch: "x86_64", x86_64: fixtureDigest, aarch64: releaseDigests["aarch64"])
+                expect(matching.status == 0, "bytes that match the digest pass verification (exit \(matching.status))")
+                expect(matching.calls.contains { $0.hasPrefix("tar -xzf ") && $0.hasSuffix(" -C /usr/local/bin") },
+                       "…and only then is the archive extracted")
+                expect(matching.calls.contains("mv /usr/local/bin/codex-x86_64-unknown-linux-musl /usr/local/bin/codex")
+                        && matching.calls.contains("chmod 0755 /usr/local/bin/codex"),
+                       "the extracted binary is installed as codex")
+
+                let missing = install(arch: "x86_64", x86_64: nil, aarch64: releaseDigests["aarch64"])
+                expect(missing.status != 0 && !missing.calls.contains { $0.hasPrefix("wget ") },
+                       "an architecture without a pinned digest fails before anything is downloaded")
+                let empty = install(arch: "aarch64", x86_64: releaseDigests["x86_64"], aarch64: "")
+                expect(empty.status != 0 && !empty.calls.contains { $0.hasPrefix("tar ") },
+                       "an empty digest fails the build")
+                let unsupported = install(arch: "armv7l", x86_64: releaseDigests["x86_64"], aarch64: releaseDigests["aarch64"])
+                expect(unsupported.status != 0 && !unsupported.calls.contains { $0.hasPrefix("wget ") },
+                       "an architecture without a release fails before anything is downloaded")
+            } catch {
+                checks += 1
+                failures.append("release digest test threw: \(error)")
+            }
         }
     }
 
@@ -2878,6 +4522,1025 @@ enum SelfTest {
     private final class ReportBox: @unchecked Sendable {
         var report: LoomAccountsCheck.Report?
     }
+
+    /// `runBlockingReport`'s counterpart for the peer fetch, whose result type
+    /// is a `CodexPeerReadings.Document?`.
+    private static func runBlockingDocument(
+        _ operation: @escaping @Sendable () async -> CodexPeerReadings.Document?
+    ) -> CodexPeerReadings.Document? {
+        let box = DocumentBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached {
+            box.document = await operation()
+            semaphore.signal()
+        }
+        guard semaphore.wait(timeout: .now() + 60) == .success else { return nil }
+        return box.document
+    }
+
+    /// `@unchecked Sendable` on the same basis as `ReportBox`.
+    private final class DocumentBox: @unchecked Sendable {
+        var document: CodexPeerReadings.Document?
+    }
+
+    // MARK: Codex peer readings (#320)
+
+    /// Peer-list resolution: empty by default (nothing changes for a host that
+    /// never configured peers), `$LLM_MONITOR_CODEX_PEERS` replacing the file,
+    /// and the file's comment/blank-line/indentation/dedupe rules.
+    private static func testCodexPeerHostResolution() {
+        expectEqual(CodexPeerReadings.resolveHosts(environment: [:], dbDirectory: nil), [],
+                    "no configuration at all is an empty peer list, not an error")
+        expectEqual(CodexPeerReadings.resolveHosts(environment: [:], dbDirectory: "/nonexistent-dir-xyz"), [],
+                    "a missing peers file is an empty list, never an error")
+        expectEqual(
+            CodexPeerReadings.resolveHosts(
+                environment: [CodexPeerReadings.peersEnvKey: "worker-1, worker-2 worker-1\nworker-3"],
+                dbDirectory: nil),
+            ["worker-1", "worker-2", "worker-3"],
+            "the env list splits on commas and whitespace and keeps the first occurrence of a duplicate")
+        expectEqual(
+            CodexPeerReadings.resolveHosts(environment: [CodexPeerReadings.peersEnvKey: "   "], dbDirectory: nil),
+            [], "a whitespace-only env value is not a peer list")
+        expectEqual(
+            CodexPeerReadings.resolveHosts(environment: [CodexPeerReadings.peersEnvKey: "worker-9"], dbDirectory: "/tmp"),
+            ["worker-9"], "the env override replaces the file entirely rather than merging with it")
+
+        withSelfTestTempDir("peers") { dir in
+            let path = dir.appendingPathComponent(CodexPeerReadings.peersFileBaseName).path
+            _ = FileManager.default.createFile(atPath: path, contents: Data("""
+                # Loom worker pool — one ssh host per line
+                worker-1
+                  worker-2   # inline comment
+                #worker-disabled
+                worker-1
+
+                """.utf8))
+            expectEqual(
+                CodexPeerReadings.resolveHosts(environment: [:], dbDirectory: dir.path),
+                ["worker-1", "worker-2"],
+                "the file: full-line and inline comments, blank lines, indentation, dedupe")
+        }
+    }
+
+    /// The peer wire document: decode tolerance (nameless rows skipped,
+    /// duration drives the kind, rolled-over windows dropped), the failure
+    /// shapes (undecodable, empty-but-valid), the encode → decode round trip,
+    /// and the poller's choice among peers as their windows expire.
+    private static func testCodexPeerReadingsDocument() {
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        let ahead = iso.string(from: now.addingTimeInterval(3600))
+        let behind = iso.string(from: now.addingTimeInterval(-3600))
+        let document = """
+            {"schema":\(CodexPeerReadings.schemaVersion),"generated_at":"\(iso.string(from: now.addingTimeInterval(-30)))",
+             "readings":[
+               {"profile":"agent-1","observed_at":"\(iso.string(from: now.addingTimeInterval(-60)))","plan":"pro",
+                "windows":[{"kind":"5h","used_percent":12.0,"duration_seconds":18000,"reset_at":"\(ahead)"},
+                           {"kind":"7d","used_percent":43.0,"reset_at":"\(ahead)"}]},
+               {"profile":"agent-2","observed_at":"\(iso.string(from: now.addingTimeInterval(-60)))",
+                "windows":[{"kind":"7d","used_percent":90.0,"reset_at":"\(behind)"}]},
+               {"profile":"","observed_at":"\(ahead)","windows":[]}
+             ]}
+            """
+        guard let decoded = CodexPeerReadings.decode(Data(document.utf8), host: "worker-3", now: now) else {
+            expect(false, "a well-formed peer document decodes"); return
+        }
+        expectEqual(decoded.readings.count, 2, "a nameless row is skipped; a windowless-but-named one is kept")
+        let agent1 = decoded.readings.first { $0.profile == "agent-1" }
+        expect(agent1?.host == "worker-3", "the fetcher tags each reading with the peer it came from")
+        expectEqual(agent1?.rateLimit.session?.usedPercent, 12,
+                    "duration_seconds drives the kind: 18000s files as the session bucket")
+        expectEqual(agent1?.rateLimit.weekly?.usedPercent, 43,
+                    "the kind key falls back to the bucket when no duration is carried")
+        expect(agent1?.rateLimit.weekly?.resetAt != nil, "reset instants survive the decode")
+        expectEqual(agent1?.plan, "pro", "the plan name rides the wire")
+        expect(agent1?.hasMeasurement == true, "a row with live windows is a measurement")
+        let agent2 = decoded.readings.first { $0.profile == "agent-2" }
+        expect(agent2?.hasMeasurement == false,
+               "a row whose only window has rolled over measured nothing — never treated as a reading")
+
+        let undated = #"{"schema":1,"generated_at":"\#(iso.string(from: now))","readings":[{"profile":"a","windows":[{"kind":"7d","used_percent":95.0}]},{"profile":"b","observed_at":"garbage","windows":[{"kind":"7d","used_percent":95.0}]}]}"#
+        expectEqual(CodexPeerReadings.decode(Data(undated.utf8), host: "h", now: now)?.readings.count, 0,
+                    "a row with a missing or malformed observed_at is skipped, never stamped with the clock")
+        expect(CodexPeerReadings.decode(Data("not json".utf8), host: "h", now: now) == nil,
+               "undecodable output is not a document")
+        expect(CodexPeerReadings.decode(Data(#"{"schema":1,"readings":[]}"#.utf8), host: "h", now: now) != nil,
+               "an empty readings array is a valid, empty document — a peer with no Codex pool")
+
+        let reading = CodexPeerReadings.Reading(
+            profile: "agent-1", observedAt: now.addingTimeInterval(-60), plan: "pro",
+            rateLimit: RateLimitSnapshot(
+                session: RateLimitWindow(kind: .session, usedPercent: 12, resetAt: now.addingTimeInterval(3600)),
+                weekly: RateLimitWindow(kind: .weekly, usedPercent: 43, resetAt: now.addingTimeInterval(3 * 86400))))
+        let roundTripped = CodexPeerReadings.decode(
+            CodexPeerReadings.encodeDocument(readings: [reading], generatedAt: now),
+            host: "worker-1", now: now)
+        expectEqual(roundTripped?.readings.count, 1, "encode → decode round trips the row")
+        expectEqual(roundTripped?.readings.first?.rateLimit.session?.usedPercent, 12, "…with the session figure")
+        expectEqual(roundTripped?.readings.first?.rateLimit.weekly?.usedPercent, 43, "…and the weekly figure")
+        expect(roundTripped?.readings.first?.rateLimit.weekly?.resetAt != nil, "…and the reset instant")
+
+        let poller = OAuthPoller(dbPath: ":memory:")
+        poller.setCodexPeerReadings([
+            reading,
+            CodexPeerReadings.Reading(
+                profile: "agent-1", observedAt: now.addingTimeInterval(-120), plan: nil,
+                rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 5))),
+            CodexPeerReadings.Reading(
+                profile: "agent-2", observedAt: now, plan: nil,
+                rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(kind: .weekly, usedPercent: 7))),
+            CodexPeerReadings.Reading(profile: "agent-3", observedAt: now, plan: nil,
+                                      rateLimit: RateLimitSnapshot()),
+        ])
+        expectEqual(poller.codexPeerReading(home: "agent-1", now: now)?.rateLimit.weekly?.usedPercent, 43,
+                    "the newest usable peer wins")
+        expectEqual(poller.codexPeerReading(home: "agent-2", now: now)?.rateLimit.weekly?.usedPercent, 7,
+                    "another profile keeps its own reading")
+        expect(poller.codexPeerReading(home: "agent-3", now: now) == nil, "an unmeasured row does not compete")
+        let afterReset = now.addingTimeInterval(4 * 86400)
+        expectEqual(poller.codexPeerReading(home: "agent-1", now: afterReset)?.rateLimit.weekly?.usedPercent, 5,
+                    "after the newer peer's windows reset the older usable peer wins")
+    }
+
+    /// The fetch, against a stub `ssh` (never a real connection): argv shape,
+    /// stderr noise ignored, the host tagged onto each reading, and the
+    /// failure shapes — garbage output, spawn failure — falling back to nil.
+    /// The request carries only the read-only verb: no home path, no bundle,
+    /// nothing credential-shaped ever leaves this host.
+    private static func testCodexPeerFetchAgainstStub() {
+        withSelfTestTempDir("peer-fetch") { dir in
+            do {
+                let now = Date()
+                let iso = ISO8601DateFormatter()
+                let payload = """
+                    {"schema":\(CodexPeerReadings.schemaVersion),
+                     "generated_at":"\(iso.string(from: now.addingTimeInterval(-30)))",
+                     "readings":[{"profile":"agent-1","observed_at":"\(iso.string(from: now.addingTimeInterval(-60)))",
+                       "windows":[{"kind":"7d","used_percent":61.0,"reset_at":"\(iso.string(from: now.addingTimeInterval(3 * 86400)))"}]}]}
+                    """
+                let oneLine = payload.replacingOccurrences(of: "\n", with: " ")
+                let argvFile = dir.appendingPathComponent("ssh-argv").path
+                let homePath = "/home/someone/.loom/codex-profiles/agent-1"
+                let ssh = try writeStub(in: dir, name: "ssh", body: """
+                    #!/bin/sh
+                    printf '%s\\n' "$*" > \(argvFile)
+                    echo 'banner noise on stderr' >&2
+                    echo '\(oneLine)'
+                    """)
+
+                // Resolved through the same environment seam `accounts push`
+                // uses (`remoteSyncTestEnvironment`), so the override key the
+                // poller's refresh hands to the resolver is the one proven here.
+                guard let resolved = AccountSyncRemote.resolveSSHBinary(
+                    environment: remoteSyncTestEnvironment(ssh: ssh)) else {
+                    expect(false, "the ssh override resolves the stub"); return
+                }
+                guard let document = runBlockingDocument({
+                    await CodexPeerReadings.run(
+                        host: "worker-3", sshBinary: resolved, timeout: 20, now: now)
+                }) else {
+                    expect(false, "a stub printing the document on stdout is read (stderr noise ignored)"); return
+                }
+                expectEqual(document.readings.count, 1, "the peer's reading decodes")
+                expectEqual(document.readings.first?.host, "worker-3", "…tagged with the peer it came from")
+                expectEqual(document.readings.first?.rateLimit.weekly?.usedPercent, 61, "…with its weekly figure")
+
+                let argv = (try? String(contentsOfFile: argvFile, encoding: .utf8)) ?? ""
+                expect(argv.contains("BatchMode=yes"), "the fetch runs ssh in batch mode; argv was: \(argv)")
+                expect(argv.contains("worker-3"), "the peer host is passed to ssh; argv was: \(argv)")
+                expect(argv.contains("'llm-monitor' codex readings"),
+                       "the remote command is exactly the read-only verb; argv was: \(argv)")
+                expect(!argv.contains("accounts export"),
+                       "never the credential-carrying export verb; argv was: \(argv)")
+                expect(!argv.contains(homePath) && !argv.contains("~"),
+                       "no home path crosses the request; argv was: \(argv)")
+
+                let late = try writeStub(in: dir, name: "slow-ssh", body: """
+                    #!/bin/sh
+                    echo '\(oneLine)'
+                    exec sleep 5
+                    """)
+                expect(runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-3", sshBinary: late, timeout: 0.2, now: now)
+                }) == nil, "a timed-out SSH command discards even a complete document")
+
+                let nonzero = try writeStub(in: dir, name: "nonzero-ssh", body: """
+                    #!/bin/sh
+                    echo '\(oneLine)'
+                    exit 255
+                    """)
+                expect(runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-3", sshBinary: nonzero, timeout: 20, now: now)
+                }) == nil, "a failing SSH command discards even a complete document")
+
+                let silent = try writeStub(in: dir, name: "silent-ssh", body: "#!/bin/sh\necho oops >&2\nexit 255\n")
+                expect(runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-3",
+                                                sshBinary: silent, timeout: 20, now: now)
+                }) == nil, "a peer that prints no JSON yields no document, and no error state")
+
+                expect(runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-3",
+                                                sshBinary: dir.appendingPathComponent("gone").path,
+                                                timeout: 20, now: now)
+                }) == nil, "a spawn failure is a silent fallback to local sources")
+            } catch {
+                checks += 1
+                failures.append("codex peer fetch test threw: \(error)")
+            }
+        }
+    }
+
+    /// `pollCodexSnapshot`'s source choice with the peer added: a peer reading
+    /// wins only when it is strictly newer than both local sources, never when
+    /// it measured nothing, and the live check still outranks an older peer.
+    /// Drives the poller offline through its injection seam, exactly as the
+    /// live-check test does.
+    private static func testCodexPeerReadingPreferredOnlyWhenNewer() {
+        withSelfTestTempDir("codex-peer-poll") { dir in
+            let fm = FileManager.default
+            let root = dir.appendingPathComponent("codex-profiles").path
+            let dbPath = dir.appendingPathComponent("usage.db").path
+            UsageStore(dbPath: dbPath).ensureDatabase()
+
+            let home = (root as NSString).appendingPathComponent("agent-1")
+            try? fm.createDirectory(atPath: home + "/sessions/2026/09/23", withIntermediateDirectories: true)
+            let auth = try! JSONSerialization.data(withJSONObject: ["tokens": ["account_id": "acct-agent-1"]])
+            _ = fm.createFile(atPath: home + "/auth.json", contents: auth)
+
+            // The local rollout snapshot: recorded two hours ago, 43% weekly.
+            let snapshotAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 7200)
+            let snapshotISO = ISO8601DateFormatter().string(from: snapshotAt)
+            let line = #"{"timestamp":"\#(snapshotISO)","payload":{"rate_limits":{"primary":{"used_percent":43.0,"window_minutes":10080,"resets_at":\#(Int(Date().timeIntervalSince1970) + 3 * 86400)},"secondary":null,"plan_type":"pro"}}}"#
+            _ = fm.createFile(atPath: home + "/sessions/2026/09/23/rollout-a.jsonl",
+                              contents: Data((line + "\n").utf8))
+
+            let poller = OAuthPoller(dbPath: dbPath)
+            expectEqual(poller.syncCodexProfiles(root: root), 1, "the fixture profile registers")
+            @MainActor func credential() -> OAuthCredential? {
+                poller.loadActiveCredentials().first { $0.isCodexSnapshotOnly }
+            }
+            func latestRow() -> (timestamp: String?, weekly: Double?, source: String?) {
+                let db = try! openDatabase(dbPath)
+                for r in try! db.prepare("""
+                    SELECT timestamp, weekly_all_percent, raw_data FROM usage_history
+                    WHERE account_id = 'acct-agent-1' AND is_synthetic = 0
+                    ORDER BY timestamp DESC, rowid DESC LIMIT 1
+                """) {
+                    return (r[0] as? String, r[1] as? Double,
+                            OpenAIUsageResponse.storedReadingSource(r[2] as? String))
+                }
+                return (nil, nil, nil)
+            }
+            func rowCount() -> Int {
+                let db = try! openDatabase(dbPath)
+                return (try! db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-agent-1' AND is_synthetic = 0"
+                ) as? Int64).map({ Int($0) }) ?? 0
+            }
+            func peerReading(at observedAt: Date, weekly: Double?) -> CodexPeerReadings.Reading {
+                let window = weekly.map {
+                    RateLimitWindow(kind: .weekly, usedPercent: $0,
+                                    resetAt: Date().addingTimeInterval(3 * 86400), status: "allowed")
+                }
+                return CodexPeerReadings.Reading(
+                    profile: "agent-1", host: "worker-3", observedAt: observedAt, plan: nil,
+                    rateLimit: RateLimitSnapshot(weekly: window))
+            }
+            func liveReading(at observedAt: Date, weekly: Double) -> LoomAccountsCheck.Reading {
+                LoomAccountsCheck.Reading(
+                    name: "agent-1", status: "available", detail: nil, observedAt: observedAt,
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: weekly,
+                        resetAt: Date().addingTimeInterval(3 * 86400), status: "allowed")))
+            }
+
+            // 1. A peer reading OLDER than the local snapshot must not win.
+            poller.setCodexPeerReadings(
+                [peerReading(at: snapshotAt.addingTimeInterval(-3600), weekly: 5)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(latestRow().weekly, 43, "an older peer reading never overwrites the newer local snapshot")
+            expectEqual(latestRow().source, "codex-rollout-snapshot", "…and the row keeps the local snapshot's source")
+
+            let cachedAt = snapshotAt.addingTimeInterval(60)
+            var cached = peerReading(at: cachedAt, weekly: 75)
+            let expired = RateLimitWindow(kind: .session, usedPercent: 95, resetAt: cachedAt.addingTimeInterval(30))
+            cached.rateLimit.session = expired
+            poller.setCodexPeerReadings([cached])
+            expectEqual(poller.codexPeerReading(home: home, now: cachedAt)?.rateLimit.session?.usedPercent, 95,
+                        "the cached session was current when the peer supplied it")
+            let current = poller.codexPeerReading(home: home)
+            expect(current?.rateLimit.session == nil && current?.rateLimit.weekly?.usedPercent == 75,
+                   "a cached peer reading loses only the window that reset after fetching")
+            cached.rateLimit.weekly = nil
+            poller.setCodexPeerReadings([cached])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(latestRow().source, "codex-rollout-snapshot",
+                        "a fully expired cached peer cannot displace the local weekly reading")
+
+            // 2. A newer peer reading wins, and the row carries the peer's own
+            //    timestamp and source host — so staleness and origin both read
+            //    back from the store.
+            let peerAt = snapshotAt.addingTimeInterval(3600.9)
+            let peerISO = UsageRecord.preciseISO(peerAt)
+            poller.setCodexPeerReadings([peerReading(at: peerAt, weekly: 61)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(latestRow().weekly, 61, "a newer peer reading is preferred over the local snapshot")
+            expectEqual(latestRow().timestamp, peerISO, "the row carries the peer observation's own timestamp")
+            expectEqual(latestRow().source, "peer:worker-3", "the row records which peer it came from")
+
+            // 3. A newer peer row that measured NOTHING is not a reading at all.
+            poller.setCodexPeerReadings(
+                [peerReading(at: peerAt.addingTimeInterval(3600), weekly: nil)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(latestRow().weekly, 61,
+                        "a measurement-less peer row never displaces real numbers")
+
+            // 4. The live check still outranks an older peer reading.
+            poller.setLoomCodexLiveReadings(
+                ["agent-1": liveReading(at: peerAt.addingTimeInterval(3600), weekly: 77)])
+            poller.setCodexPeerReadings([peerReading(at: peerAt, weekly: 61)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(latestRow().weekly, 77, "the live check outranks an older peer reading")
+            expectEqual(latestRow().source, "loom-accounts-check-live", "…as the live row's own source records")
+
+            // 4b. An exact tie between the live check and the rollout keeps the
+            //     rollout (the pre-peer rule), with peers disabled.
+            poller.setCodexPeerReadings([])
+            poller.setLoomCodexLiveReadings(["agent-1": liveReading(at: UsageRecord.parseISO(snapshotISO) ?? snapshotAt, weekly: 88)])
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expect(latestRow().weekly != 88, "an exact live/rollout tie never stores the live figure")
+
+            // 4c. `codex list` compares usable windows: an expired stored
+            //     window loses to a usable rollout, and a usable peer reading
+            //     names its host.
+            let nowRef = Date()
+            let expiredStored = StoredCodexReading(
+                observedAt: nowRef.addingTimeInterval(-3600),
+                rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                    kind: .weekly, usedPercent: 61, resetAt: nowRef.addingTimeInterval(-60))),
+                source: "peer:middle")
+            let rolloutLine = CodexCLI.snapshotSummary(home: home, stored: expiredStored, now: nowRef)
+            expect(!rolloutLine.contains("via middle") && rolloutLine.contains("43%"),
+                   "a stored reading whose weekly window has reset never beats the usable rollout")
+            let peerStored = StoredCodexReading(
+                observedAt: (UsageRecord.parseISO(snapshotISO) ?? snapshotAt).addingTimeInterval(3600),
+                rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                    kind: .weekly, usedPercent: 61, resetAt: nowRef.addingTimeInterval(86400))),
+                source: "peer:worker-3")
+            let peerLine = CodexCLI.snapshotSummary(home: home, stored: peerStored, now: nowRef)
+            expect(peerLine.contains("61%") && peerLine.contains("via worker-3"),
+                   "a newer usable peer-fed reading is reported with its origin host")
+
+            let tie = StoredCodexReading(observedAt: snapshotAt, rateLimit: peerStored.rateLimit,
+                                         source: peerStored.source)
+            let tiedLine = CodexCLI.snapshotSummary(home: home, stored: tie, now: nowRef)
+            expect(tiedLine.contains("43%") && tiedLine.contains("via rollout snapshot"),
+                   "a tied peer loses to the usable local rollout")
+            let staleTie = CodexCLI.snapshotSummary(home: home, stored: tie, now: nowRef.addingTimeInterval(4 * 86400))
+            expect(staleTie.contains("via rollout snapshot") && staleTie.contains("inactive on this host"),
+                   "a tied peer also loses when both readings have rolled over")
+
+            // 5. No peer readings at all: the rollout snapshot still polls,
+            //    unchanged, and a re-read writes no duplicate row.
+            poller.setCodexPeerReadings([])
+            poller.setLoomCodexLiveReadings([:])
+            let before = rowCount()
+            if let credential = credential() { poller.pollCodexSnapshot(credential) }
+            expectEqual(rowCount(), before, "no peer readings: the unchanged snapshot writes no duplicate row")
+            expectEqual(try! openDatabase(dbPath).scalar(
+                "SELECT COUNT(*) FROM oauth_credentials WHERE account_id = 'acct-agent-1' AND last_error IS NOT NULL"
+            ) as? Int64, 0, "the local fallback is a normal successful poll, not an error state")
+
+            // 6. The no-current-reading diagnostic says the account is
+            //    inactive on this host and points at the peer list — never
+            //    "usage unknown", which implied the numbers were unknowable
+            //    rather than just not local (#320).
+            let rolledOver = OAuthPoller.rolledOverCodexSnapshotMessage
+            expect(rolledOver.contains("inactive"), "the rolled-over diagnostic reads as inactive-on-this-host")
+            expect(rolledOver.contains("peer"), "…and names the peer list as the fix when the account is active elsewhere")
+            expect(!rolledOver.lowercased().contains("usage unknown"), "…and never says 'usage unknown'")
+        }
+    }
+
+    /// End-to-end checks for Codex peer/local interaction across display,
+    /// ranking, and export:
+    /// 1. When a newer peer's capped session window expires, the next poll's
+    ///    fallback to a still-valid local weekly rollout clears `rate_limited`
+    ///    and 100% across `UsageStore.loadFromDatabase`, `RankingExporter`,
+    ///    `ranking.json`, and `codex list`.
+    /// 2. Local and peer observation times persist at the same millisecond
+    ///    precision so a newer sub-second local rollout beats an earlier
+    ///    same-second peer and exports with full precision.
+    /// 3. A local rollout wins an exact whole-second tie with an already-stored
+    ///    peer row (without emitting spurious reset synthetics), while repeated
+    ///    polls of the same winner remain idempotent.
+    private static func testCodexPeerExpiryPrecisionAndTiePrecedence() {
+        withSelfTestTempDir("codex-peer-consistency") { dir in
+            do {
+                let fm = FileManager.default
+                let root = dir.appendingPathComponent("codex-profiles").path
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let rankingPath = dir.appendingPathComponent("ranking.json").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let poller = OAuthPoller(dbPath: dbPath)
+                let db = try openDatabase(dbPath)
+
+                @MainActor func makeProfile(_ name: String, accountId: String, email: String) throws -> String {
+                    let home = (root as NSString).appendingPathComponent(name)
+                    try fm.createDirectory(atPath: home + "/sessions/2026/12/06", withIntermediateDirectories: true)
+                    let auth = try JSONSerialization.data(withJSONObject: ["tokens": ["account_id": accountId]])
+                    _ = fm.createFile(atPath: home + "/auth.json", contents: auth)
+                    _ = poller.syncCodexProfiles(root: root)
+                    try db.run("UPDATE accounts SET email = ?, account_name = ? WHERE id = ?", email, email, accountId)
+                    return home
+                }
+                func writeRollout(home: String, filename: String, timestamp: String, weekly: Double, resetAt: Int) {
+                    let line = #"{"timestamp":"\#(timestamp)","payload":{"rate_limits":{"primary":{"used_percent":\#(weekly),"window_minutes":10080,"resets_at":\#(resetAt)},"secondary":null,"plan_type":"pro"}}}"#
+                    _ = fm.createFile(atPath: home + "/sessions/2026/12/06/" + filename,
+                                      contents: Data((line + "\n").utf8))
+                }
+                @MainActor func credential(for accountId: String) -> OAuthCredential? {
+                    poller.loadActiveCredentials().first { $0.accountId == accountId }
+                }
+
+                // 1. Expired peer window falls back cleanly across summary and ranking.
+                let expHome = try makeProfile("exp-seat", accountId: "acct-exp", email: "exp@example.com")
+                let futureWeeklyReset = Int(Date().timeIntervalSince1970) + 3 * 86400
+                let rolloutAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 3600)
+                writeRollout(home: expHome, filename: "rollout-1.jsonl",
+                             timestamp: UsageRecord.preciseISO(rolloutAt), weekly: 19.0,
+                             resetAt: Int(rolloutAt.timeIntervalSince1970) + 60)
+
+                let peerObservedAt = Date().addingTimeInterval(-2)
+                let shortSessionReset = Date().addingTimeInterval(1.5)
+                let cappedPeer = CodexPeerReadings.Reading(
+                    profile: "exp-seat", host: "worker-3", observedAt: peerObservedAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(session: RateLimitWindow(
+                        kind: .session, usedPercent: 100, resetAt: shortSessionReset, status: "rejected")))
+                poller.setCodexPeerReadings([cappedPeer])
+                guard let expCred = credential(for: "acct-exp") else {
+                    expect(false, "exp-seat credential registered"); return
+                }
+                poller.pollCodexSnapshot(expCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent, 100,
+                            "poll 1 displays the newer peer's 100% session")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-exp").status, "rate_limited",
+                            "poll 1 marks the capped session rate_limited before reset")
+
+                Thread.sleep(forTimeInterval: 1.7)
+                // Both sources have rolled over. The last peer is still identifiable,
+                // but neither its rejection nor its figures represent current usage.
+                poller.setCodexPeerReadings([])
+                poller.pollCodexSnapshot(expCred)
+                store.loadFromDatabase()
+                let idle = store.latestUsage["acct-exp"]
+                expectEqual(idle?.readingSource, "peer:worker-3", "inactive account retains peer attribution")
+                expectEqual(idle?.timestamp, UsageRecord.parseISO(UsageRecord.preciseISO(peerObservedAt)),
+                            "inactive account retains the peer observation time")
+                expect(idle?.rateLimit.isEmpty == true && idle?.primaryPercent == nil,
+                       "the headless summary has no current percentage after the peer reset")
+                expect(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent == nil,
+                       "the account list clears the expired percentage")
+                let pool = ProviderPoolSummary.poolInputs(
+                    accounts: store.accounts, latestUsage: store.latestUsage, blockedIds: [])
+                expectEqual(ProviderPoolSummary.tally(pool).usable, 0,
+                            "the expired peer observation contributes no usable seat")
+                let idleSummary = CodexCLI.snapshotSummary(
+                    home: expHome, stored: store.latestStoredCodexReading(accountId: "acct-exp"))
+                expect(idleSummary.contains("via worker-3") && idleSummary.contains("inactive on this host"),
+                       "codex list names the expired peer in the inactive message")
+                let idleRanking = RankingExporter.statusReading(db: db, accountId: "acct-exp")
+                expectEqual(idleRanking.status, "available", "the expired session no longer rate-limits ranking")
+                expect(idleRanking.sessionPercent == nil && idleRanking.weeklyPercent == nil
+                       && idleRanking.sessionReset == nil && idleRanking.weeklyReset == nil,
+                       "ranking has no utilization or reset to publish for an expired reading")
+
+                // A subsequently discovered local rollout has an older observation
+                // time, but its weekly window is still current.
+                writeRollout(home: expHome, filename: "rollout-1.jsonl",
+                             timestamp: UsageRecord.preciseISO(rolloutAt), weekly: 19.0, resetAt: futureWeeklyReset)
+                poller.pollCodexSnapshot(expCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent, 19,
+                            "fallback poll summary percent recovers to the usable 19% local rollout")
+                let expUsage = store.latestUsage["acct-exp"]
+                expectEqual(expUsage?.weeklyAllPercent, 19, "fallback poll latestUsage carries the 19% weekly window")
+                expect(expUsage?.sessionPercent == nil, "fallback poll latestUsage drops the expired 100% session")
+                expectEqual(expUsage?.readingSource, "codex-rollout-snapshot",
+                            "fallback poll latestUsage attributes the fallback to the local rollout")
+
+                RankingExporter.exportNow(dbPath: dbPath, outputPath: rankingPath)
+                let rankingData = try Data(contentsOf: URL(fileURLWithPath: rankingPath))
+                let rankingRoot = try JSONSerialization.jsonObject(with: rankingData) as? [String: Any]
+                let rankedAccounts = rankingRoot?["accounts"] as? [[String: Any]] ?? []
+                let expRanked = rankedAccounts.first { ($0["email"] as? String) == "exp@example.com" }
+                expectEqual(expRanked?["status"] as? String, "available",
+                            "fallback poll ranking.json clears rate_limited once the peer session has reset")
+                let expUtil = expRanked?["utilization"] as? [String: Any]
+                expectEqual(expUtil?["7d"] as? Double, 0.19, "fallback poll ranking.json publishes the 19% weekly reading")
+                expect(expUtil?["5h"] == nil, "fallback poll ranking.json omits the expired 5h window")
+                let expResets = expRanked?["resets"] as? [String: Any]
+                expect(expResets?["5h"] == nil && expResets?["7d"] != nil,
+                       "fallback poll ranking.json drops the past 5h reset and keeps the active 7d reset")
+                let expSummary = CodexCLI.snapshotSummary(
+                    home: expHome, stored: store.latestStoredCodexReading(accountId: "acct-exp"))
+                expect(expSummary.contains("19%") && expSummary.contains("via rollout snapshot"),
+                       "codex list agrees with summary and ranking after peer session expiry")
+
+                // Mixed row: one expired 100% session + one active 30% weekly on the same row.
+                let mixedAt = UsageRecord.preciseISO(Date().addingTimeInterval(-1))
+                let pastReset = UsageRecord.preciseISO(Date().addingTimeInterval(-60))
+                let futureResetISO = UsageRecord.preciseISO(Date().addingTimeInterval(2 * 86400))
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent,
+                                               weekly_all_percent, session_reset, weekly_reset, raw_data, is_synthetic)
+                    VALUES ('acct-exp', ?, 100, 100, 30, ?, ?, '{"session_status":"rejected","weekly_status":"allowed"}', 0)
+                """, mixedAt, pastReset, futureResetISO)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-exp" })?.latestPercent, 30,
+                            "mixed row drops its expired 100% session for account percentage")
+                expect(store.latestUsage["acct-exp"]?.sessionPercent == nil
+                       && store.latestUsage["acct-exp"]?.weeklyAllPercent == 30,
+                       "mixed row keeps only the unexpired weekly window in latestUsage")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-exp").status, "available",
+                            "mixed row clears an expired session rejection in ranking status")
+
+                // 2. Local and peer observation times persist at the same precision.
+                let precHome = try makeProfile("prec-seat", accountId: "acct-prec", email: "prec@example.com")
+                guard let precCred = credential(for: "acct-prec") else {
+                    expect(false, "prec-seat credential registered"); return
+                }
+                let baseSec = floor(Date().timeIntervalSince1970) - 30
+                let peerSubsecAt = Date(timeIntervalSince1970: baseSec + 0.5)
+                let localSubsecAt = Date(timeIntervalSince1970: baseSec + 0.9)
+                let localSubsecISO = UsageRecord.preciseISO(localSubsecAt)
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "prec-seat", host: "worker-3", observedAt: peerSubsecAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: 88, resetAt: Date().addingTimeInterval(3 * 86400))))])
+                poller.pollCodexSnapshot(precCred)
+                writeRollout(home: precHome, filename: "rollout-subsec.jsonl",
+                             timestamp: localSubsecISO, weekly: 43.0, resetAt: futureWeeklyReset)
+                poller.pollCodexSnapshot(precCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-prec" })?.latestPercent, 43,
+                            "newer sub-second local rollout beats earlier same-second peer in summary")
+                expectEqual(store.latestUsage["acct-prec"]?.readingSource, "codex-rollout-snapshot",
+                            "sub-second local winner keeps its rollout source")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-prec").weeklyPercent, 43,
+                            "sub-second local winner appears in ranking")
+                let exportedPrec = CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: dbPath), host: "self")?
+                    .readings.first { $0.profile == "prec-seat" }
+                expectEqual(exportedPrec?.rateLimit.weekly?.usedPercent, 43,
+                            "codex readings exports the newer sub-second local rollout")
+                expectEqual(exportedPrec?.observedAt, localSubsecAt,
+                            "codex readings preserves the local rollout's millisecond precision")
+
+                // 3. Exact whole-second tie with an already-stored peer persists the local winner.
+                let tieHome = try makeProfile("tie-seat", accountId: "acct-tie-peer", email: "tie@example.com")
+                guard let tieCred = credential(for: "acct-tie-peer") else {
+                    expect(false, "tie-seat credential registered"); return
+                }
+                let tieAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 20)
+                let tieISO = UsageRecord.preciseISO(tieAt)
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "tie-seat", host: "worker-3", observedAt: tieAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: 88, resetAt: Date().addingTimeInterval(3 * 86400))))])
+                poller.pollCodexSnapshot(tieCred)
+                store.loadFromDatabase()
+                expectEqual(store.latestUsage["acct-tie-peer"]?.weeklyAllPercent, 88,
+                            "peer reading is stored first when no local rollout exists")
+
+                writeRollout(home: tieHome, filename: "rollout-tie.jsonl",
+                             timestamp: tieISO, weekly: 43.0, resetAt: futureWeeklyReset)
+                poller.pollCodexSnapshot(tieCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-tie-peer" })?.latestPercent, 43,
+                            "local rollout supersedes a same-second stored peer in summary")
+                expectEqual(store.latestUsage["acct-tie-peer"]?.weeklyAllPercent, 43,
+                            "local rollout wins latestUsage on an exact whole-second tie")
+                expectEqual(store.latestUsage["acct-tie-peer"]?.readingSource, "codex-rollout-snapshot",
+                            "local rollout replaces peer attribution on an exact tie")
+                expectEqual(RankingExporter.statusReading(db: db, accountId: "acct-tie-peer").weeklyPercent, 43,
+                            "ranking reports the local winner on an exact tie")
+                let exportedTie = CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: dbPath), host: "self")?
+                    .readings.first { $0.profile == "tie-seat" }
+                expectEqual(exportedTie?.rateLimit.weekly?.usedPercent, 43,
+                            "codex readings exports the local winner after it supersedes the tied peer")
+                let tieSynthetics = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-tie-peer' AND is_synthetic = 1"
+                ) as? Int64 ?? -1
+                expectEqual(tieSynthetics, 0,
+                            "superseding a same-second peer emits no synthetic reset rows")
+                let tieRealBefore = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-tie-peer' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                poller.pollCodexSnapshot(tieCred)
+                let tieRealAfter = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-tie-peer' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                expectEqual(tieRealAfter, tieRealBefore,
+                            "repeated polls of the winning local observation remain idempotent")
+
+                // 4. Cached Loom live windows are rechecked at selection time so
+                //    a short live window that resets during a slower peer fetch
+                //    cannot displace a still-valid peer reading.
+                let partialNow = Date()
+                let mixedLive = LoomAccountsCheck.Reading(
+                    name: "live-exp-seat", status: "rate_limited", detail: nil, observedAt: partialNow,
+                    rateLimit: RateLimitSnapshot(
+                        session: RateLimitWindow(kind: .session, usedPercent: 100,
+                                                 resetAt: partialNow.addingTimeInterval(-1), status: "rejected"),
+                        weekly: RateLimitWindow(kind: .weekly, usedPercent: 25,
+                                                resetAt: partialNow.addingTimeInterval(86400), status: "allowed"),
+                        overallStatus: "rate_limited"))
+                let filteredLive = mixedLive.current(at: partialNow)
+                expect(filteredLive?.rateLimit.session == nil && filteredLive?.rateLimit.weekly?.usedPercent == 25,
+                       "LoomAccountsCheck.Reading.current(at:) drops an expired session and keeps an active weekly window")
+
+                let liveExpHome = try makeProfile("live-exp-seat", accountId: "acct-live-exp", email: "live-exp@example.com")
+                guard let liveExpCred = credential(for: "acct-live-exp") else {
+                    expect(false, "live-exp-seat credential registered"); return
+                }
+                let liveStart = Date()
+                let liveSessionReset = Date(timeIntervalSince1970: floor(liveStart.timeIntervalSince1970) + 2)
+                let liveStub = try writeStub(in: dir, name: "loom-live-expiring", body: """
+                    #!/bin/sh
+                    cat <<'EOF'
+                    {"workspace":"/tmp","report":{"ranked_at":"\(UsageRecord.preciseISO(liveStart))","accounts":[
+                      {"name":"live-exp-seat","status":"rate_limited","5h_utilization":1.0,
+                       "5h_reset":"\(UsageRecord.preciseISO(liveSessionReset))","7d_utilization":null,"7d_reset":null}
+                    ]}}
+                    EOF
+                    """)
+                guard let liveReport = runBlockingReport({
+                    await LoomAccountsCheck.run(binary: liveStub, workspace: dir.path, timeout: 10)
+                }) else {
+                    expect(false, "live-check stub returned a readable report"); return
+                }
+                poller.setLoomCodexLiveReadings(liveReport.readings)
+                expect(poller.loomCodexLiveReading(home: liveExpHome, now: liveStart)?.rateLimit.session?.usedPercent == 100,
+                       "cached live reading is active before the slower peer fetch begins")
+
+                // 5. Set up both same-timestamp expiry fixtures before a single
+                //    wait so all short sessions roll over together.
+                let sameAt = Date(timeIntervalSince1970: floor(liveStart.timeIntervalSince1970) - 30)
+                let sameISO = UsageRecord.preciseISO(sameAt)
+                let sameLocalHome = try makeProfile("same-local-seat", accountId: "acct-same-local", email: "same-local@example.com")
+                let samePeerHome = try makeProfile("same-peer-seat", accountId: "acct-same-peer", email: "same-peer@example.com")
+                guard let sameLocalCred = credential(for: "acct-same-local"),
+                      let samePeerCred = credential(for: "acct-same-peer") else {
+                    expect(false, "same-timestamp expiry credentials registered"); return
+                }
+                let sessionLine = #"{"timestamp":"\#(sameISO)","payload":{"rate_limits":{"primary":{"used_percent":91.0,"window_minutes":300,"resets_at":\#(Int(liveSessionReset.timeIntervalSince1970))},"secondary":null,"plan_type":"pro"}}}"#
+                _ = fm.createFile(atPath: sameLocalHome + "/sessions/2026/12/06/rollout-session.jsonl",
+                                  contents: Data((sessionLine + "\n").utf8))
+                poller.setCodexPeerReadings([])
+                poller.pollCodexSnapshot(sameLocalCred)
+
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "same-peer-seat", host: "worker-one", observedAt: sameAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(session: RateLimitWindow(
+                        kind: .session, usedPercent: 91, resetAt: liveSessionReset, status: "allowed")))])
+                poller.pollCodexSnapshot(samePeerCred)
+
+                // Slow peer fetch outlasts the cached live session (and the two
+                // 91% sessions above) before returning a current 37% weekly row.
+                let peerObserved = liveStart.addingTimeInterval(-600)
+                let peerWeeklyReset = liveStart.addingTimeInterval(86400)
+                let slowPeerPayload = String(decoding: CodexPeerReadings.encodeDocument(readings: [
+                    CodexPeerReadings.Reading(
+                        profile: "live-exp-seat", observedAt: peerObserved, plan: "pro",
+                        rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                            kind: .weekly, usedPercent: 37, resetAt: peerWeeklyReset))),
+                ], generatedAt: liveStart), as: UTF8.self)
+                let sleepSeconds = max(2, Int(ceil(liveSessionReset.timeIntervalSinceNow)) + 1)
+                let slowPeerSSH = try writeStub(in: dir, name: "ssh-slow-peer", body: """
+                    #!/bin/sh
+                    sleep \(sleepSeconds)
+                    printf '%s\\n' '\(slowPeerPayload)'
+                    """)
+                guard let slowPeerDoc = runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-fixture", sshBinary: slowPeerSSH, timeout: 15)
+                }) else {
+                    expect(false, "slow peer SSH stub returned a readable document"); return
+                }
+                let remainingWait = liveSessionReset.timeIntervalSinceNow + 0.25
+                if remainingWait > 0 { Thread.sleep(forTimeInterval: remainingWait) }
+
+                poller.setCodexPeerReadings(slowPeerDoc.readings)
+                poller.pollCodexSnapshot(liveExpCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-live-exp" })?.latestPercent, 37,
+                            "expired cached live session falls back to older current peer in summary")
+                expectEqual(store.latestUsage["acct-live-exp"]?.weeklyAllPercent, 37,
+                            "fallback stores the peer's 37% weekly reading")
+                expect(store.latestUsage["acct-live-exp"]?.sessionPercent == nil,
+                       "expired cached live session is not stored")
+                expectEqual(store.latestUsage["acct-live-exp"]?.readingSource, "peer:worker-fixture",
+                            "fallback attributes the row to worker-fixture")
+                let liveExpRanking = RankingExporter.statusReading(db: db, accountId: "acct-live-exp")
+                expectEqual(liveExpRanking.status, "available", "ranking stays available after cached live session expires")
+                expectEqual(liveExpRanking.weeklyPercent, 37, "ranking publishes the peer's 37% weekly figure")
+                let liveExpSummary = CodexCLI.snapshotSummary(
+                    home: liveExpHome, stored: store.latestStoredCodexReading(accountId: "acct-live-exp"))
+                expect(liveExpSummary.contains("37%") && liveExpSummary.contains("via worker-fixture")
+                       && !liveExpSummary.contains("inactive on this host"),
+                       "codex list shows the peer reading instead of inactive after cached live expiry; got: \(liveExpSummary)")
+                let liveExpRows = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-live-exp' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                expectEqual(liveExpRows, 1, "only the winning peer reading was persisted for live-exp-seat")
+
+                // 5a & 5b. A usable peer reading at the exact same timestamp
+                //          replaces an expired rollout row and an expired peer row.
+                poller.setCodexPeerReadings([
+                    CodexPeerReadings.Reading(
+                        profile: "same-local-seat", host: "worker-two", observedAt: sameAt, plan: "pro",
+                        rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                            kind: .weekly, usedPercent: 37, resetAt: peerWeeklyReset))),
+                    CodexPeerReadings.Reading(
+                        profile: "same-peer-seat", host: "worker-two", observedAt: sameAt, plan: "pro",
+                        rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                            kind: .weekly, usedPercent: 37, resetAt: peerWeeklyReset))),
+                ])
+                poller.pollCodexSnapshot(sameLocalCred)
+                poller.pollCodexSnapshot(samePeerCred)
+                store.loadFromDatabase()
+
+                for (label, accountId, home, cred) in [
+                    ("expired local rollout", "acct-same-local", sameLocalHome, sameLocalCred),
+                    ("expired earlier peer", "acct-same-peer", samePeerHome, samePeerCred),
+                ] {
+                    expectEqual(store.accounts.first(where: { $0.id == accountId })?.latestPercent, 37,
+                                "usable peer replaces \(label) at the same timestamp in summary")
+                    expectEqual(store.latestUsage[accountId]?.weeklyAllPercent, 37,
+                                "usable peer replaces \(label) in latestUsage")
+                    expect(store.latestUsage[accountId]?.sessionPercent == nil,
+                           "expired session is cleared once peer replaces \(label)")
+                    expectEqual(store.latestUsage[accountId]?.readingSource, "peer:worker-two",
+                                "peer attribution updates to worker-two after replacing \(label)")
+                    let ranked = RankingExporter.statusReading(db: db, accountId: accountId)
+                    expectEqual(ranked.status, "available", "ranking is available after peer replaces \(label)")
+                    expectEqual(ranked.weeklyPercent, 37, "ranking reports 37% after peer replaces \(label)")
+                    let summary = CodexCLI.snapshotSummary(
+                        home: home, stored: store.latestStoredCodexReading(accountId: accountId))
+                    expect(summary.contains("37%") && summary.contains("via worker-two")
+                           && !summary.contains("inactive on this host"),
+                           "codex list shows 37% via worker-two after replacing \(label); got: \(summary)")
+                    let synthetics = try db.scalar(
+                        "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 1", accountId
+                    ) as? Int64 ?? -1
+                    expectEqual(synthetics, 0, "replacing \(label) at the same instant emits no synthetic rows")
+                    let countBefore = try db.scalar(
+                        "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 0", accountId
+                    ) as? Int64 ?? 0
+                    poller.pollCodexSnapshot(cred)
+                    let countAfter = try db.scalar(
+                        "SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 0", accountId
+                    ) as? Int64 ?? 0
+                    expectEqual(countAfter, countBefore,
+                                "repeated poll after peer replaces \(label) stays idempotent")
+                }
+
+                // 5c. Local precedence still holds when both local and peer are usable at the same instant.
+                let sameUsableHome = try makeProfile("same-usable-seat", accountId: "acct-same-usable", email: "same-usable@example.com")
+                guard let sameUsableCred = credential(for: "acct-same-usable") else {
+                    expect(false, "same-usable-seat credential registered"); return
+                }
+                writeRollout(home: sameUsableHome, filename: "rollout-usable.jsonl",
+                             timestamp: sameISO, weekly: 43.0, resetAt: futureWeeklyReset)
+                poller.setCodexPeerReadings([])
+                poller.pollCodexSnapshot(sameUsableCred)
+                try fm.removeItem(atPath: sameUsableHome + "/sessions/2026/12/06/rollout-usable.jsonl")
+                poller.setCodexPeerReadings([CodexPeerReadings.Reading(
+                    profile: "same-usable-seat", host: "worker-two", observedAt: sameAt, plan: "pro",
+                    rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                        kind: .weekly, usedPercent: 88, resetAt: peerWeeklyReset)))])
+                poller.pollCodexSnapshot(sameUsableCred)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first(where: { $0.id == "acct-same-usable" })?.latestPercent, 43,
+                            "peer does not displace a still-usable local reading at the same timestamp")
+                expectEqual(store.latestUsage["acct-same-usable"]?.readingSource, "codex-rollout-snapshot",
+                            "still-usable local reading keeps its rollout attribution against a tied peer")
+                let usableCount = try db.scalar(
+                    "SELECT COUNT(*) FROM usage_history WHERE account_id = 'acct-same-usable' AND is_synthetic = 0"
+                ) as? Int64 ?? 0
+                expectEqual(usableCount, 1, "tied peer writes no duplicate row over a usable local reading")
+            } catch {
+                checks += 1
+                failures.append("codex peer expiry/precision/tie test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testCodexPeerLongHistoryFallback() {
+        do {
+            try withSelfTestTempDir("peer-long-history") { dir in
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let db = try openDatabase(dbPath)
+                try db.run("INSERT INTO accounts (id, provider) VALUES ('seat', 'openai')")
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, weekly_all_percent, weekly_reset, raw_data)
+                    VALUES ('seat', strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days'), 19,
+                            strftime('%Y-%m-%dT%H:%M:%SZ','now','+1 day'), '{"source":"codex-rollout-snapshot"}')
+                """)
+                try db.run("""
+                    WITH RECURSIVE minutes(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM minutes WHERE n < 1000)
+                    INSERT INTO usage_history (account_id, timestamp, session_percent, session_reset, raw_data)
+                    SELECT 'seat', strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 day','+' || n || ' minutes'), 100,
+                           strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 minute'),
+                           '{"source":"peer:worker-3","session_status":"rejected","overall_status":"rejected"}'
+                    FROM minutes
+                """)
+                store.loadFromDatabase()
+                expectEqual(store.accounts.first?.latestPercent, 19, "1,000 expired peer rows cannot hide usable headroom")
+                let ranking = RankingExporter.statusReading(db: db, accountId: "seat")
+                expectEqual(ranking.weeklyPercent, 19, "ranking selects the usable weekly reading across all history")
+                expectEqual(ranking.status, "available", "the newer expired caps do not rate-limit the account")
+                let reading = store.latestStoredCodexReading(accountId: "seat")
+                expectEqual(reading?.rateLimit.weekly?.usedPercent, 19, "codex list finds the same weekly reading")
+                expectEqual(reading?.source, "codex-rollout-snapshot", "codex list retains its local source")
+
+                let afterWeeklyReset = Date().addingTimeInterval(2 * 86400)
+                let expired = RankingExporter.statusReading(db: db, accountId: "seat", now: afterWeeklyReset)
+                expectEqual(expired.status, "available", "archived rejections clear once every window has expired")
+                expect(expired.sessionPercent == nil && expired.weeklyPercent == nil,
+                       "an entirely expired archive has no current figures")
+            }
+        } catch {
+            expect(false, "long Codex peer history fixture failed: \(error)")
+        }
+    }
+
+    /// Export a WAL-backed profile, mirror it through stub SSH, and check the
+    /// recipient's stored reading. The standalone home has the same basename
+    /// and a newer observation, so a join on all registrations fails visibly.
+    private static func testCodexReadingsVerbDocument() {
+        do {
+            try withSelfTestTempDir("peer-verb") { dir in
+                let fm = FileManager.default
+                let sourceDir = dir.appendingPathComponent("source")
+                try fm.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+                let path = sourceDir.appendingPathComponent("usage.db").path
+                @MainActor func export(_ targetPath: String = path) -> CodexPeerReadings.Document? {
+                    CodexPeerReadings.decode(CodexCLI.readingsDocument(dbPath: targetPath), host: "worker-3")
+                }
+                expectEqual(export()?.readings.count, 0, "a missing database serves an empty document")
+                expect(!fm.fileExists(atPath: path), "querying a missing database creates nothing")
+                let iso = ISO8601DateFormatter()
+                let second = iso.string(from: Date().addingTimeInterval(-120))
+                let observed = second.replacingOccurrences(of: "Z", with: ".900Z")
+                let later = iso.string(from: Date().addingTimeInterval(-60))
+
+                // 1. Open-writer case: uncheckpointed rows live in -wal while the writer holds the DB open.
+                UsageStore(dbPath: path).ensureDatabase()
+                do {
+                    let writer = try openDatabase(path)
+                    defer { withExtendedLifetime(writer) {} }
+                    try writer.run("""
+                        INSERT INTO accounts (id, provider, codex_home, codex_home_mode) VALUES
+                            ('loom', 'openai', '/pool/agent-1', 'snapshot'),
+                            ('standalone', 'openai', '/unrelated/agent-1', NULL),
+                            ('other', 'anthropic', '/home/other', NULL),
+                            ('absent', 'openai', NULL, NULL)
+                        """)
+                    try writer.run("""
+                        INSERT INTO usage_history (account_id, timestamp, session_percent, weekly_all_percent,
+                                                   session_reset, is_synthetic, raw_data) VALUES
+                            ('loom', ?, 12, 43, NULL, 0, NULL),
+                            ('loom', ?, NULL, 10, NULL, 0, NULL),
+                            ('loom', ?, 99, NULL, ?, 0, NULL),
+                            ('loom', ?, NULL, 98, NULL, 0, '{"source":"peer:origin"}'),
+                            ('loom', ?, NULL, 97, NULL, 1, NULL),
+                            ('standalone', ?, NULL, 13, NULL, 0, NULL)
+                        """, observed, second, later, second, later, later, later)
+                    expect(fm.fileExists(atPath: path + "-wal"), "the open writer holds an active WAL")
+                    let data = CodexCLI.readingsDocument(dbPath: path)
+                    let text = String(decoding: data, as: UTF8.self)
+                    expect(!text.lowercased().contains("token") && !text.contains("/pool"),
+                           "the wire carries neither token keys nor home paths")
+                    let rows = CodexPeerReadings.decode(data, host: "worker-3")?.readings
+                    expectEqual(rows?.count, 1, "only the Loom registration may export agent-1")
+                    expectEqual(rows?.first?.profile, "agent-1", "the join key is the profile name")
+                    expectEqual(rows?.first?.rateLimit.session?.usedPercent, 12, "session usage survives export")
+                    expectEqual(rows?.first?.rateLimit.weekly?.usedPercent, 43,
+                                "skip synthetic, mirrored and expired rows and compare timestamps chronologically")
+                    expectEqual(rows?.first?.observedAt, UsageRecord.parseISO(observed),
+                                "the wire retains the selected observation's fractional seconds")
+
+                    if let cli = resolveCLIBinary() {
+                        let stub = try writeStub(in: dir, name: "ssh", body: """
+                            #!/bin/sh
+                            export \(reentryGuardEnvKey)=1
+                            exec \(AccountSyncRemote.shellQuote(cli)) codex readings --db \(AccountSyncRemote.shellQuote(path))
+                            """)
+                        guard let document = runBlockingDocument({
+                            await CodexPeerReadings.run(host: "worker-3", sshBinary: stub)
+                        }) else { expect(false, "SSH reads the writer's committed WAL"); return }
+
+                        let receiverPath = dir.appendingPathComponent("receiver.db").path
+                        let receiver = UsageStore(dbPath: receiverPath)
+                        receiver.ensureDatabase()
+                        let poller = OAuthPoller(dbPath: receiverPath)
+                        let root = dir.appendingPathComponent("profiles")
+                        let home = root.appendingPathComponent("agent-1")
+                        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+                        try Data(#"{"tokens":{"account_id":"recipient"}}"#.utf8).write(to: home.appendingPathComponent("auth.json"))
+                        _ = poller.syncCodexProfiles(root: root.path)
+                        guard let credential = poller.loadActiveCredentials().first(where: { $0.isCodexSnapshotOnly }) else {
+                            expect(false, "the recipient registers its own Loom profile"); return
+                        }
+                        let receiverDB = try openDatabase(receiverPath)
+                        try receiverDB.run("""
+                            INSERT INTO usage_history (account_id, timestamp, weekly_all_percent, is_synthetic)
+                            VALUES ('recipient', ?, 10, 0)
+                            """, second)
+                        poller.setCodexPeerReadings(document.readings)
+                        poller.pollCodexSnapshot(credential)
+                        let stored = receiver.latestStoredCodexReading(accountId: "recipient")
+                        expectEqual(stored?.observedAt, UsageRecord.parseISO(observed), "the recipient preserves observation time")
+                        receiver.loadFromDatabase()
+                        expectEqual(receiver.latestUsage["recipient"]?.weeklyAllPercent, 43,
+                                    "the popover selects the newer peer within the same second")
+                        expectEqual(RankingExporter.statusReading(db: receiverDB, accountId: "recipient").weeklyPercent, 43,
+                                    "the ranking export selects the same observation")
+                        let line = CodexCLI.snapshotSummary(home: home.path, stored: stored)
+                        expect(line.contains("weekly 43%") && line.contains("via worker-3"),
+                               "the recipient displays the Loom reading despite the newer standalone namesake")
+                    }
+
+                    // Flush the WAL into usage.db before closing so the sidecar-free copy below holds every row.
+                    try writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                }
+
+                // 2. Closed in-place database (Apple's libsqlite3 keeps persistent -wal/-shm on close;
+                //    Linux unlinks them — either way, exporting must serve 43% and leave the dir untouched).
+                let closedBefore = try fm.contentsOfDirectory(atPath: sourceDir.path).sorted()
+                expectEqual(export()?.readings.first?.rateLimit.weekly?.usedPercent, 43,
+                            "a closed WAL database still serves its latest usable reading")
+                let closedAfter = try fm.contentsOfDirectory(atPath: sourceDir.path).sorted()
+                expectEqual(closedAfter, closedBefore,
+                            "exporting the closed in-place database leaves its directory unchanged")
+
+                // 3. Checkpointed, sidecar-free WAL database (exercises the no-sidecar path on macOS too).
+                let checkpointedPath = try copyDatabase(from: path, into: dir, named: "checkpointed", withWAL: false)
+                let checkpointedDir = (checkpointedPath as NSString).deletingLastPathComponent
+                let filesBefore = try fm.contentsOfDirectory(atPath: checkpointedDir).sorted()
+                expectEqual(filesBefore, ["usage.db"], "the checkpointed WAL fixture has no sidecar files")
+                expectEqual(export(checkpointedPath)?.readings.first?.rateLimit.weekly?.usedPercent, 43,
+                            "a checkpointed sidecar-free WAL database serves its latest usable reading")
+                if let cli = resolveCLIBinary() {
+                    let coldStub = try writeStub(in: dir, name: "ssh-cold", body: """
+                        #!/bin/sh
+                        export \(reentryGuardEnvKey)=1
+                        exec \(AccountSyncRemote.shellQuote(cli)) codex readings --db \(AccountSyncRemote.shellQuote(checkpointedPath))
+                        """)
+                    let coldDoc = runBlockingDocument({
+                        await CodexPeerReadings.run(host: "worker-3", sshBinary: coldStub)
+                    })
+                    expectEqual(coldDoc?.readings.first?.rateLimit.weekly?.usedPercent, 43,
+                                "SSH export reads the checkpointed sidecar-free WAL database")
+                }
+                let filesAfter = try fm.contentsOfDirectory(atPath: checkpointedDir).sorted()
+                expectEqual(filesAfter, filesBefore,
+                            "exporting the checkpointed database creates no WAL or SHM file")
+            }
+        } catch {
+            expect(false, "peer export fixture failed: \(error)")
+        }
+    }
+
+    /// The default `codex readings` lookup is read-only: it must never run the
+    /// legacy-directory migration or create `.llm-monitor`.
+    private static func testExistingDatabasePathNeverMigrates() {
+        withSelfTestTempDir("peer-verb-home") { dir in
+            let fm = FileManager.default
+            let home = dir.path
+            expect(AppPaths.existingDatabasePath(home: home) == nil, "an empty home has no database")
+            expect(!fm.fileExists(atPath: home + "/.llm-monitor"), "…and the lookup created nothing")
+            try? fm.createDirectory(atPath: home + "/.claude-monitor", withIntermediateDirectories: true)
+            _ = fm.createFile(atPath: home + "/.claude-monitor/sentinel", contents: Data())
+            expect(AppPaths.existingDatabasePath(home: home) == nil, "a legacy dir with no database yields nil")
+            expect(fm.fileExists(atPath: home + "/.claude-monitor/sentinel") && !fm.fileExists(atPath: home + "/.llm-monitor"),
+                   "…and the legacy directory is not renamed")
+            _ = fm.createFile(atPath: home + "/.claude-monitor/usage.db", contents: Data())
+            expectEqual(AppPaths.existingDatabasePath(home: home), home + "/.claude-monitor/usage.db",
+                        "an un-migrated legacy database is read in place")
+            try? fm.createDirectory(atPath: home + "/.llm-monitor", withIntermediateDirectories: true)
+            _ = fm.createFile(atPath: home + "/.llm-monitor/usage.db", contents: Data())
+            expectEqual(AppPaths.existingDatabasePath(home: home), home + "/.llm-monitor/usage.db",
+                        "the current directory wins over the legacy one")
+        }
+    }
+
 
     // MARK: Data directory rename (2.0)
 
@@ -3171,6 +5834,250 @@ enum SelfTest {
     /// the reply carries it, and a reply without the object — or with `null` —
     /// decodes exactly as before. Also pins the one stored-reading parse rule
     /// every display surface shares, and the `codex list` line it feeds.
+    /// #285: the Claude `cedar_ember` parser, storage, advisor mapping and
+    /// import path. The fixture is RECONSTRUCTED from the field list in the
+    /// 2026-11-17 operator test (two grants, both `resets_left = 0`), not a raw
+    /// capture; the identity-looking values are deliberately fake. The
+    /// `resets_left > 0` variant is hand-edited (synthetic).
+    private static func testClaudeResetCredits() {
+        let zeroBody = """
+        {"organization_id": "org-SECRET-123", "email": "leak@example.com",
+         "cedar_ember": {"eligible": true, "at_limit": false, "weekly_resets_at": "2026-11-24T00:00:00Z",
+          "grants": [
+           {"id": "weekly-2611", "label": "Weekly reset", "type": "weekly", "resets_total": 1, "resets_left": 0,
+            "starts_at": "2026-11-01T00:00:00Z", "ends_at": "2026-12-01T00:00:00Z",
+            "clears": ["seven_day"], "usable_now": false, "account_uuid": "acct-SECRET-456"},
+           {"id": "full-reset-2611", "label": "Full reset", "type": "full", "resets_total": 1, "resets_left": 0,
+            "ends_at": "2026-12-10T00:00:00Z", "clears": ["five_hour", "seven_day"], "usable_now": false}
+          ]}}
+        """
+        // Synthetic variant: one grant now holds a usable reset.
+        let heldBody = """
+        {"cedar_ember": {"grants": [
+          {"id": "weekly-2611", "type": "weekly", "resets_total": 1, "resets_left": 1,
+           "ends_at": "2026-12-01T00:00:00Z", "usable_now": true},
+          {"id": "full-reset-2611", "type": "full", "resets_total": 1, "resets_left": 0,
+           "ends_at": "2026-12-10T00:00:00Z", "usable_now": false}]}}
+        """
+        let now = ISO8601DateFormatter().date(from: "2026-11-19T00:00:00Z")!
+        do {
+            guard case .grants(let zero) = try ClaudeResetCredits.parse(Data(zeroBody.utf8)) else {
+                expect(false, "zero-grant fixture parses to grants"); return
+            }
+            expectEqual(zero.count, 2, "two grants parse")
+            expectEqual(zero.first?.type, "weekly", "type parses")
+            expectEqual(zero.first?.clears ?? [], ["seven_day"], "clears parses")
+            let zeroResets = ClaudeResetCredits.resets(from: .init(grants: zero, observedAt: now))
+            expectEqual(zeroResets.count, 0, "both grants spent: count 0")
+            expectEqual(zeroResets.usableNow, false, "both grants spent: not usable")
+            expect(zeroResets.endsAt == nil, "no expiry when nothing is held")
+
+            guard case .grants(let held) = try ClaudeResetCredits.parse(Data(heldBody.utf8)) else {
+                expect(false, "held fixture parses"); return
+            }
+            let heldResets = ClaudeResetCredits.resets(from: .init(grants: held, observedAt: now))
+            expectEqual(heldResets.count, 1, "synthetic held reset counts")
+            expectEqual(heldResets.usableNow, true, "resets_left > 0 && usable_now")
+            expectEqual(heldResets.endsAt, ISO8601DateFormatter().date(from: "2026-12-01T00:00:00Z"),
+                        "endsAt is the held grant's expiry")
+
+            // resets_left > 0 but usable_now false: held, not usable.
+            let unusable = ClaudeResetCredits.resets(from: .init(
+                grants: [.init(resetsLeft: 2, usableNow: false)], observedAt: now))
+            expectEqual(unusable.count, 2, "held count")
+            expectEqual(unusable.usableNow, false, "held but not usable now")
+
+            // A grant with no ends_at: held, no expiry, never a guessed one.
+            let noEnds = ClaudeResetCredits.resets(from: .init(
+                grants: [.init(resetsLeft: 1, usableNow: true)], observedAt: now))
+            expect(noEnds.endsAt == nil, "missing ends_at stays unknown")
+
+            // A grant reporting nothing is unknown, not zero.
+            let blank = ClaudeResetCredits.resets(from: .init(grants: [.init()], observedAt: now))
+            expect(!blank.isKnown, "a grant with no fields reads as unknown")
+            expect(!ClaudeResetCredits.resets(from: nil).isKnown, "no reading is unknown")
+
+            // An expired ends_at advises nothing (existing advisor rule).
+            let pastEnd = ResetAdvisor.Resets(usableNow: true, count: 1,
+                                              endsAt: now.addingTimeInterval(-60))
+            expectEqual(ResetAdvisor.advise(usage: .init(weeklyUsedPercent: 99, weeklyResetsAt: nil,
+                                                         sessionUsedPercent: nil),
+                                            resets: pastEnd, pool: .init(usableFraction: 0.1), now: now).state,
+                        .none, "a reset past its expiry advises nothing")
+
+            // Shared seam ResetAdvisor.resets(for:now:) delegates to Claude when
+            // present and threads `now` to the Codex app-server rule otherwise.
+            var claudeRecord = UsageRecord(
+                id: 1, accountId: "org-a", timestamp: now, primaryPercent: nil,
+                sessionPercent: nil, weeklyAllPercent: 99, weeklySONnetPercent: nil,
+                sessionReset: nil, weeklyReset: nil)
+            claudeRecord.claudeResets = .init(grants: held, observedAt: now)
+            expectEqual(ResetAdvisor.resets(for: claudeRecord, now: now), heldResets,
+                        "resets(for:now:) delegates to Claude reading when present")
+            var codexRecord = UsageRecord(
+                id: 2, accountId: "codex-a", timestamp: now, primaryPercent: nil,
+                sessionPercent: nil, weeklyAllPercent: 99, weeklySONnetPercent: nil,
+                sessionReset: nil, weeklyReset: nil)
+            let creditExpiry = now.addingTimeInterval(3600)
+            codexRecord.resetCredits = OpenAIUsageResponse.ResetCredits(
+                availableCount: 1, applicableAvailableCount: nil,
+                availableExpiresAt: [creditExpiry])
+            let beforeExpiry = ResetAdvisor.resets(for: codexRecord, now: now)
+            expectEqual(beforeExpiry.usableNow, true,
+                        "resets(for:now:) threads now to Codex app-server rule (before expiry)")
+            expectEqual(beforeExpiry.endsAt, creditExpiry,
+                        "resets(for:now:) carries Codex app-server expiry")
+            let afterExpiry = ResetAdvisor.resets(for: codexRecord, now: creditExpiry.addingTimeInterval(60))
+            expectEqual(afterExpiry.usableNow, false,
+                        "resets(for:now:) filters expired Codex app-server credit against now")
+
+            // cedar_ember null / absent: no reset data, never zero.
+            expectEqual(try ClaudeResetCredits.parse(Data("{\"cedar_ember\": null}".utf8)), .noResetData,
+                        "null cedar_ember is no reset data")
+            expectEqual(try ClaudeResetCredits.parse(Data("{\"five_hour\": {}}".utf8)), .noResetData,
+                        "absent cedar_ember is no reset data")
+            expectEqual(try ClaudeResetCredits.parse(Data(
+                "{\"grants\": [{\"resets_left\": 1}]}".utf8)),
+                        .grants([.init(resetsLeft: 1)]), "a bare cedar_ember object parses")
+            var threw = false
+            do { _ = try ClaudeResetCredits.parse(Data("not json".utf8)) } catch { threw = true }
+            expect(threw, "non-JSON input throws")
+
+            // Staleness is labelled, never silent.
+            let stale = ClaudeResetCredits.Reading(grants: held, observedAt: now.addingTimeInterval(-86400))
+            expect(ClaudeResetCredits.isStale(stale, now: now), "a day-old paste is stale")
+            expect(ClaudeResetCredits.summaryLine(stale, now: now).contains("stale"), "summary labels stale")
+            expectEqual(ClaudeResetCredits.summaryLine(nil, now: now), "resets: unknown", "nil reading is unknown")
+
+            // Store round trip + identity never reaches the DB + mixed-grant export + CLI migration.
+            try withSelfTestTempDir("claude-resets") { dir in
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let db = try openDatabase(dbPath)
+                let stamp = ISO8601DateFormatter().string(from: Date())
+                try db.run("""
+                    INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider)
+                    VALUES ('org-a', 'a@example.com', 'a@example.com', 'max', ?, 0, 'anthropic')
+                """, stamp)
+                try db.run("""
+                    INSERT INTO oauth_credentials
+                        (account_id, label, source, provider, access_token, is_active, created_at, updated_at)
+                    VALUES ('org-a', 'a@example.com', 'token', 'anthropic', 'tok-test', 1, ?, ?)
+                """, stamp, stamp)
+                expect(store.claudeAccountId(matching: "A@example.com") == "org-a", "email resolves case-insensitively")
+                expect(store.claudeAccountId(matching: "nobody@example.com") == nil, "unknown account resolves to nil")
+                expect(!store.saveClaudeResets(accountId: "ghost", grants: held, observedAt: now),
+                       "an unknown account is refused")
+                expect((try db.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64) == 0,
+                       "a refused import writes nothing")
+
+                // Store `zero` first (whose fixture carries top-level and per-grant identity fields).
+                expect(store.saveClaudeResets(accountId: "org-a", grants: zero, observedAt: now), "import stores zero")
+                expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-a")?.grants, zero,
+                            "stored zero grants round-trip")
+                let json = (try db.scalar("SELECT grants_json FROM claude_reset_readings") as? String) ?? ""
+                for secret in ["SECRET", "acct-SECRET-456", "leak@example.com", "org-SECRET-123"] {
+                    expect(!json.contains(secret), "no identity field reaches the DB (\(secret))")
+                }
+
+                // Replacing with `held` updates the single row in place.
+                expect(store.saveClaudeResets(accountId: "org-a", grants: held, observedAt: now), "import replaces")
+                expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-a")?.grants, held,
+                            "replaced grants round-trip")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64, 1,
+                            "one row per account")
+
+                // Mixed grant set: applicable_available_count sums only usable grants, not total held.
+                let mixedGrants: [ClaudeResetCredits.Grant] = [
+                    .init(type: "weekly", resetsLeft: 1, usableNow: false),
+                    .init(type: "full", resetsLeft: 1, usableNow: true),
+                ]
+                expect(store.saveClaudeResets(accountId: "org-a", grants: mixedGrants, observedAt: Date()),
+                       "mixed grants store")
+                let rankingPath = dir.appendingPathComponent("ranking.json").path
+                RankingExporter.exportNow(dbPath: dbPath, outputPath: rankingPath)
+                let rankingRoot = try JSONSerialization.jsonObject(
+                    with: Data(contentsOf: URL(fileURLWithPath: rankingPath))) as? [String: Any]
+                let exportedAcct = (rankingRoot?["accounts"] as? [[String: Any]])?.first
+                let exportedCredits = exportedAcct?["reset_credits"] as? [String: Any]
+                expectEqual(exportedCredits?["available_count"] as? Int, 2,
+                            "ranking.json available_count sums all held grants")
+                expectEqual(exportedCredits?["applicable_available_count"] as? Int, 1,
+                            "ranking.json applicable_available_count sums only usable grants")
+
+                // End-to-end CLI import against a missing DB and a pre-#285 DB (no claude_reset_readings).
+                if let cli = resolveCLIBinary() {
+                    let missingDB = dir.appendingPathComponent("missing/usage.db").path
+                    let missingRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "a@example.com", "--db", missingDB, "-"],
+                        input: Data(zeroBody.utf8),
+                        timeout: 60
+                    )
+                    expect(missingRun.status != 0, "resets import refuses a missing database")
+                    expect(String(decoding: missingRun.stderr, as: UTF8.self).contains("No database at"),
+                           "missing database error names the cause")
+                    expect(!FileManager.default.fileExists(atPath: missingDB),
+                           "refusing a missing database does not create one")
+
+                    let legacyDir = dir.appendingPathComponent("legacy")
+                    try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+                    let legacyDBPath = legacyDir.appendingPathComponent("usage.db").path
+                    let legacyDB = try openDatabase(legacyDBPath)
+                    try legacyDB.execute("""
+                        CREATE TABLE accounts (
+                            id TEXT PRIMARY KEY,
+                            account_name TEXT,
+                            email TEXT,
+                            plan TEXT,
+                            last_updated TEXT,
+                            sort_order INTEGER DEFAULT 0
+                        );
+                    """)
+                    try legacyDB.run("""
+                        INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order)
+                        VALUES ('org-legacy', 'a@example.com', 'a@example.com', 'max', ?, 0)
+                    """, stamp)
+                    expect(tableColumns(legacyDB, "claude_reset_readings").isEmpty,
+                           "pre-#285 fixture starts without claude_reset_readings")
+
+                    let unmatchedRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "ghost@example.com", "--db", legacyDBPath, "-"],
+                        input: Data(zeroBody.utf8),
+                        timeout: 60
+                    )
+                    expect(unmatchedRun.status != 0, "unmatched account exits non-zero")
+                    expect(String(decoding: unmatchedRun.stderr, as: UTF8.self).contains("No Claude account matches"),
+                           "unmatched account error names the cause")
+                    expectEqual(try legacyDB.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64, 0,
+                                "unmatched import writes no reading")
+
+                    let okRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "A@example.com", "--db", legacyDBPath, "-"],
+                        input: Data(zeroBody.utf8),
+                        timeout: 60
+                    )
+                    expectEqual(okRun.status, 0,
+                                "resets import succeeds on pre-#285 DB (stderr: \(String(decoding: okRun.stderr, as: UTF8.self)))")
+                    expectEqual(UsageStore.loadClaudeResets(db: legacyDB, accountId: "org-legacy")?.grants, zero,
+                                "CLI import self-heals schema and stores grants")
+                    let legacyJSON = (try legacyDB.scalar("SELECT grants_json FROM claude_reset_readings") as? String) ?? ""
+                    for secret in ["SECRET", "acct-SECRET-456", "leak@example.com", "org-SECRET-123"] {
+                        expect(!legacyJSON.contains(secret), "CLI import stores no identity field (\(secret))")
+                    }
+                    let legacyRanking = legacyDir.appendingPathComponent("ranking.json")
+                    expect(FileManager.default.fileExists(atPath: legacyRanking.path),
+                           "CLI import refreshes ranking.json beside --db")
+                }
+            }
+        } catch {
+            expect(false, "ClaudeResetCredits threw: \(error)")
+        }
+    }
+
     private static func testOpenAIResetCredits() {
         do {
             // With the object: both counts decode, and flatten archives them
@@ -3270,6 +6177,417 @@ enum SelfTest {
         } catch {
             checks += 1
             failures.append("OpenAI reset-credits test threw: \(error)")
+        }
+    }
+
+    /// #392: `codex app-server`'s `account/rateLimits/read` carries
+    /// `rateLimitResetCredits` on codex-cli 0.171 — one object per credit
+    /// with its own `status` and `expiresAt` — and `snapshot` already
+    /// archives it under `rate_limits.`; only the reader was missing. This
+    /// drives the recorded (redacted) one-credit reply through the real
+    /// flatten → stored row → ranking path, and the shared advisor at fixed
+    /// instants, so the per-credit expiry the `wham/usage` shape never had
+    /// reaches the "expiring" / "expires soon" rules deterministically.
+    /// Nothing here spends a reset, and the credit id never reaches the
+    /// archive.
+    private static func testCodexAppServerResetCredits() {
+        // A `rateLimits` result shaped like `testCodexAppServerMapping`'s
+        // capture, with its `rateLimitResetCredits` object replaced (or
+        // removed entirely when `object` is nil — a pre-0.171 reply).
+        func rateLimitsFixture(resetCredits object: String?) -> String {
+            let marker = "\"rateLimitResetCredits\":{\"availableCount\":0,\"credits\":[]}"
+            guard let range = codexRateLimitsFixture.range(of: marker) else {
+                preconditionFailure("codexRateLimitsFixture's reset-credit marker moved")
+            }
+            guard let object else {
+                // Drop the object and the "," that precedes it.
+                let head: Substring = codexRateLimitsFixture[..<range.lowerBound]
+                let tail: Substring = codexRateLimitsFixture[range.upperBound...]
+                guard let separator = head.lastIndex(of: ",") else {
+                    preconditionFailure("codexRateLimitsFixture lost the comma before its reset-credit object")
+                }
+                return String(head[..<separator]) + String(tail)
+            }
+            return codexRateLimitsFixture.replacingCharacters(
+                in: range, with: "\"rateLimitResetCredits\":\(object)")
+        }
+
+        /// One archived credit, shaped like the recorded reply. `id` is a
+        /// fixture value standing in for the real one the archiver redacts.
+        func credit(_ status: String?, expiresAt: Int?, grantedAt: Int = 1795672504) -> String {
+            var fields = ["\"id\":\"RateLimitResetCredit_fixture\"",
+                          "\"resetType\":\"codexRateLimits\""]
+            if let status { fields.append("\"status\":\"\(status)\"") }
+            fields.append("\"grantedAt\":\(grantedAt)")
+            if let expiresAt { fields.append("\"expiresAt\":\(expiresAt)") }
+            fields.append("\"title\":\"Full reset\"")
+            return "{" + fields.joined(separator: ",") + "}"
+        }
+
+        /// The archive shape `writeUsageToDB` writes: a sorted-key JSON map.
+        func blob(_ fields: [String: String]) -> String {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return String(decoding: try! encoder.encode(fields), as: UTF8.self)
+        }
+
+        func storedCredits(_ reply: String) throws -> OpenAIUsageResponse.ResetCredits? {
+            let snapshot = try CodexAppServerClient.snapshot(
+                accountResult: nil, rateLimitsResult: Data(reply.utf8)
+            )
+            return OpenAIUsageResponse.parseStoredReading(blob(snapshot.rawFields)).credits
+        }
+
+        do {
+            // The recorded 0.171 reply, redacted: one available credit, epochs
+            // as reported. Through the real snapshot and stored-reading parser
+            // it yields count 1 and the credit's expiry — and the id is
+            // redacted at archive time, never stored.
+            let recordedExpiresAt: TimeInterval = 1798264504
+            let recorded = rateLimitsFixture(resetCredits:
+                "{\"availableCount\":1,\"credits\":["
+                + credit("available", expiresAt: Int(recordedExpiresAt)) + "]}")
+            let snapshot = try CodexAppServerClient.snapshot(
+                accountResult: Data(codexAccountFixture.utf8),
+                rateLimitsResult: Data(recorded.utf8)
+            )
+            expectEqual(snapshot.rawFields["rate_limits.rateLimitResetCredits.availableCount"], "1",
+                        "flatten archives the app-server availableCount under the rate_limits prefix")
+            expectEqual(snapshot.rawFields["rate_limits.rateLimitResetCredits.credits.0.status"], "available",
+                        "each credit's status is archived by array index")
+            expectEqual(snapshot.rawFields["rate_limits.rateLimitResetCredits.credits.0.expiresAt"], "1798264504",
+                        "each credit's expiresAt is archived as epoch seconds")
+            expectEqual(snapshot.rawFields["rate_limits.rateLimitResetCredits.credits.0.id"], "[redacted]",
+                        "the credit id is redacted at archive time")
+            let archived = blob(snapshot.rawFields)
+            expect(!archived.contains("RateLimitResetCredit_fixture"),
+                   "the credit id never reaches the stored blob")
+
+            let reading = OpenAIUsageResponse.parseStoredReading(archived)
+            expectEqual(reading.credits?.availableCount, 1, "the stored reader finds the app-server count")
+            expectEqual(reading.credits?.applicableAvailableCount, nil,
+                        "the app-server shape has no applicable count — unknown, never 0")
+            expectEqual(reading.credits?.availableExpiresAt, [Date(timeIntervalSince1970: recordedExpiresAt)],
+                        "the available credit's expiry is read back, paired by index")
+            expectEqual(reading.limitReached, false, "limitReached still rides the compact status keys")
+
+            // A known zero (the capture's `availableCount: 0, credits: []`)
+            // is distinct from a reply with no object at all (unknown).
+            let zero = try storedCredits(codexRateLimitsFixture)
+            expectEqual(zero?.availableCount, 0, "an empty credits list is a known 0")
+            expectEqual(zero?.availableExpiresAt, [],
+                        "a known 0 carries an empty expiry list, not nil — the shape is still app-server")
+            let none = try storedCredits(rateLimitsFixture(resetCredits: nil))
+            expect(none == nil, "a pre-0.171 reply with no object parses as unknown — omitted, never 0")
+
+            // The advisor at fixed instants. Ten days before the recorded
+            // expiry: the credit is usable, and with the weekly window spent
+            // the expiring rule fires carrying the credit's own expiry.
+            guard let credits = reading.credits else {
+                throw CheckFailed(message: "the recorded one-credit reply must parse to known credits before the advisor checks can run")
+            }
+            let expiringNow = Date(timeIntervalSince1970: recordedExpiresAt - 10 * 86400)
+            let resets = ResetAdvisor.resets(from: credits, now: expiringNow)
+            expectEqual(resets.usableNow, true, "an available credit with a future expiry is usable now")
+            expectEqual(resets.count, 1, "the reported count passes through")
+            expectEqual(resets.endsAt, Date(timeIntervalSince1970: recordedExpiresAt),
+                        "endsAt is the available credit's expiry")
+            let spentUsage = ResetAdvisor.Usage(
+                weeklyUsedPercent: 98, weeklyResetsAt: expiringNow.addingTimeInterval(30 * 3600),
+                sessionUsedPercent: nil)
+            let healthy = ResetAdvisor.Pool(usableFraction: 1.0)
+            let expiring = ResetAdvisor.advise(usage: spentUsage, resets: resets, pool: healthy, now: expiringNow)
+            expectEqual(expiring.state, .expiring,
+                        "rule 2 fires for an app-server credit within 14 days of its expiry")
+            expectEqual(expiring.expiresAt, Date(timeIntervalSince1970: recordedExpiresAt),
+                        "the advice carries the credit's expiry")
+
+            // Twenty days out — beyond the expiring horizon — with a short
+            // pool, rule 1 fires. An app-server reading could never pass the
+            // usable-now gate before: the shape has no applicable count.
+            let useNow = Date(timeIntervalSince1970: recordedExpiresAt - 20 * 86400)
+            let farResets = ResetAdvisor.resets(from: credits, now: useNow)
+            let farUsage = ResetAdvisor.Usage(
+                weeklyUsedPercent: 98, weeklyResetsAt: useNow.addingTimeInterval(30 * 3600),
+                sessionUsedPercent: nil)
+            expectEqual(
+                ResetAdvisor.advise(usage: farUsage, resets: farResets,
+                                    pool: ResetAdvisor.Pool(usableFraction: 0.5), now: useNow).state,
+                .useNow,
+                "rule 1 fires for an app-server credit: usable now, weekly spent, pool short")
+
+            // 47 h before expiry at 10% usage: the quiet notice, so nothing
+            // lapses unseen.
+            let soonNow = Date(timeIntervalSince1970: recordedExpiresAt - 47 * 3600)
+            let quietUsage = ResetAdvisor.Usage(weeklyUsedPercent: 10, weeklyResetsAt: nil, sessionUsedPercent: nil)
+            expectEqual(
+                ResetAdvisor.advise(usage: quietUsage, resets: ResetAdvisor.resets(from: credits, now: soonNow),
+                                    pool: healthy, now: soonNow).state,
+                .expiresSoon,
+                "the 48 h notice fires for an app-server credit regardless of usage")
+
+            // #392: usable needs BOTH a positive reported count and an
+            // unexpired available credit. Only the count varies below, with
+            // the same 98%-spent weekly window, healthy pool and 10-day expiry
+            // as the positive control above.
+            let countOnly = try storedCredits(rateLimitsFixture(resetCredits:
+                "{\"credits\":[" + credit("available", expiresAt: Int(recordedExpiresAt)) + "]}"))
+            let zeroCount = try storedCredits(rateLimitsFixture(resetCredits:
+                "{\"availableCount\":0,\"credits\":["
+                + credit("available", expiresAt: Int(recordedExpiresAt)) + "]}"))
+            let zeroResets = ResetAdvisor.resets(from: zeroCount, now: expiringNow)
+            expectEqual(zeroResets.usableNow, false, "a reported count of 0 is not usable, whatever the entries say")
+            expectEqual(zeroResets.count, 0, "the reported 0 is preserved")
+            expectEqual(zeroResets.endsAt, nil as Date?, "a zero count advertises no expiry")
+            expectEqual(ResetAdvisor.advise(usage: spentUsage, resets: zeroResets, pool: healthy, now: expiringNow).state,
+                        .none, "a zero count advises nothing")
+            let missingResets = ResetAdvisor.resets(from: countOnly, now: expiringNow)
+            expectEqual(missingResets.usableNow, nil as Bool?, "a missing count leaves usability unknown, never usable")
+            expectEqual(missingResets.count, nil as Int?, "a missing count stays unknown, never 0")
+            expect(!missingResets.isKnown, "a reading with entries but no count is unknown")
+            expectEqual(ResetAdvisor.advise(usage: spentUsage, resets: missingResets, pool: healthy, now: expiringNow).state,
+                        .none, "a missing count advises nothing")
+            expectEqual(
+                ResetAdvisor.advise(usage: farUsage, resets: ResetAdvisor.resets(from: zeroCount, now: useNow),
+                                    pool: ResetAdvisor.Pool(usableFraction: 0.5), now: useNow).state,
+                .none, "rule 1 also needs the positive count")
+
+            // Mixed statuses and expiries at one fixed instant: lapsed,
+            // exactly now, non-available, two future, and an index missing
+            // either status or expiry. The earliest strictly-future
+            // *available* expiry wins.
+            let now = Date(timeIntervalSince1970: 1_797_000_000)
+            func epoch(_ offset: TimeInterval) -> Int { Int(now.timeIntervalSince1970 + offset) }
+            let mixed = rateLimitsFixture(resetCredits:
+                "{\"availableCount\":5,\"credits\":[" + [
+                    credit("available", expiresAt: epoch(-3600)),
+                    credit("available", expiresAt: epoch(0)),
+                    credit("used", expiresAt: epoch(60)),
+                    credit("available", expiresAt: epoch(3 * 86400)),
+                    credit("available", expiresAt: epoch(5 * 86400)),
+                    credit("available", expiresAt: nil),
+                    credit(nil, expiresAt: epoch(120)),
+                ].joined(separator: ",") + "]}")
+            let mixedCredits = try storedCredits(mixed)
+            expectEqual(mixedCredits?.availableCount, 5, "the mixed reply's reported count")
+            expectEqual(mixedCredits?.availableExpiresAt?.count, 4,
+                        "only the four available credits with an archived expiry are retained")
+            var mixedResets = ResetAdvisor.resets(from: mixedCredits, now: now)
+            expectEqual(mixedResets.endsAt, now.addingTimeInterval(3 * 86400),
+                        "the earliest strictly-future available expiry is endsAt — a lapsed, exactly-now, or non-available credit never is")
+            expectEqual(mixedResets.usableNow, true, "a future available credit is usable now")
+            // Re-evaluating the same reading after that expiry selects the
+            // next eligible credit; after the last, nothing — and the count
+            // stays as reported, never rewritten to 0.
+            mixedResets = ResetAdvisor.resets(from: mixedCredits, now: now.addingTimeInterval(4 * 86400))
+            expectEqual(mixedResets.endsAt, now.addingTimeInterval(5 * 86400),
+                        "after the first credit lapses, the next future one is endsAt")
+            let lapsed = ResetAdvisor.resets(from: mixedCredits, now: now.addingTimeInterval(6 * 86400))
+            expectEqual(lapsed.endsAt, nil as Date?, "once every credit has lapsed, endsAt is nil")
+            expectEqual(lapsed.usableNow, false, "and nothing is usable now")
+            expectEqual(lapsed.count, 5, "the reported count is preserved after every credit lapsed")
+            expectEqual(ResetAdvisor.advise(usage: spentUsage, resets: lapsed, pool: healthy,
+                                            now: now.addingTimeInterval(6 * 86400)).state, .none,
+                        "a fully-lapsed reading advises nothing")
+
+            // A partial `wham/usage` archive is untouched by the app-server
+            // keys: usability and expiry stay unknown without the applicable
+            // count, and an explicit 0 still maps to false.
+            let partialWham = OpenAIUsageResponse.parseStoredReading(
+                #"{"overall_status":"allowed","rate_limit_reset_credits.available_count":"2"}"#)
+            expectEqual(partialWham.credits?.availableExpiresAt, nil,
+                        "a wham reading never gains an app-server expiry list")
+            let partialResets = ResetAdvisor.resets(from: partialWham.credits, now: now)
+            expectEqual(partialResets.usableNow, nil,
+                        "a wham reading with only available_count has unknown usability")
+            expectEqual(partialResets.endsAt, nil, "a wham reading has unknown expiry")
+            let zeroApplicable = OpenAIUsageResponse.parseStoredReading(
+                #"{"overall_status":"allowed","rate_limit_reset_credits.available_count":"2","rate_limit_reset_credits.applicable_available_count":"0"}"#)
+            expectEqual(ResetAdvisor.resets(from: zeroApplicable.credits, now: now).usableNow, false,
+                        "an explicit applicable count of 0 maps to false")
+
+            // The 200-field cap cannot crowd the credit out of a real reply:
+            // the sorted walk visits `rateLimitResetCredits` before
+            // `rateLimits`/`rateLimitsByLimitId`, so a reply with 40
+            // per-model sub-limits (well over the cap) still archives every
+            // credit field.
+            let subLimits = (0..<40).map { i -> String in
+                "\"limit_\(i)\":{\"limitId\":\"limit_\(i)\",\"limitName\":\"L\(i)\","
+                + "\"primary\":{\"usedPercent\":\(i),\"windowDurationMins\":10080,\"resetsAt\":1785967226},"
+                + "\"secondary\":null,\"credits\":null,\"individualLimit\":null,"
+                + "\"spendControlReached\":null,\"planType\":\"pro\",\"rateLimitReachedType\":null}"
+            }.joined(separator: ",")
+            let crowded = rateLimitsFixture(resetCredits:
+                "{\"availableCount\":1,\"credits\":["
+                + credit("available", expiresAt: Int(recordedExpiresAt)) + "]}")
+                .replacingOccurrences(
+                    of: "\"rateLimitsByLimitId\":{", with: "\"rateLimitsByLimitId\":{" + subLimits + ",")
+            let crowdedSnapshot = try CodexAppServerClient.snapshot(
+                accountResult: nil, rateLimitsResult: Data(crowded.utf8))
+            let archivedLimits = Set(crowdedSnapshot.rawFields.keys
+                .filter { $0.hasPrefix("rate_limits.rateLimitsByLimitId.") }
+                .map { String($0.split(separator: ".")[2]) })
+            expect(archivedLimits.count < 42,
+                   "40 sub-limits push the archive past the 200-field cap (\(archivedLimits.count) of 42 archived)")
+            expectEqual(crowdedSnapshot.rawFields["rate_limits.rateLimitResetCredits.credits.0.expiresAt"],
+                        "1798264504",
+                        "the credits are archived before the windows, so the cap cannot crowd them out")
+            expectEqual(crowdedSnapshot.rawFields["rate_limits.rateLimitResetCredits.credits.0.status"],
+                        "available", "the credit's status survives the same capped archive")
+
+            // When the cap itself falls inside the credits array, pairing is
+            // still by index: a credit the cap left with an expiry but no
+            // status is skipped, never paired with a neighbour's.
+            let many = rateLimitsFixture(resetCredits:
+                "{\"availableCount\":40,\"credits\":["
+                + (0..<40).map { credit("available", expiresAt: epoch(Double($0 + 1) * 3600)) }.joined(separator: ",")
+                + "]}")
+            let manySnapshot = try CodexAppServerClient.snapshot(
+                accountResult: nil, rateLimitsResult: Data(many.utf8))
+            let creditKey = "rate_limits.rateLimitResetCredits.credits."
+            expect(manySnapshot.rawFields["\(creditKey)39.expiresAt"] == nil,
+                   "the cap dropped the tail of the 40-credit array")
+            expect((0..<40).contains { i in
+                manySnapshot.rawFields["\(creditKey)\(i).expiresAt"] != nil
+                    && manySnapshot.rawFields["\(creditKey)\(i).status"] == nil
+            }, "the cap left one credit with an expiry but no status")
+            let pairedExpiries = (0..<40).compactMap { i -> Date? in
+                guard manySnapshot.rawFields["\(creditKey)\(i).status"] == "available",
+                      let raw = manySnapshot.rawFields["\(creditKey)\(i).expiresAt"],
+                      let seconds = Double(raw) else { return nil }
+                return Date(timeIntervalSince1970: seconds)
+            }
+            expect(pairedExpiries.count > 0 && pairedExpiries.count < 40,
+                   "the fixture straddles the cap (\(pairedExpiries.count) credits fully archived)")
+            let manyCredits = OpenAIUsageResponse.parseStoredReading(blob(manySnapshot.rawFields)).credits
+            expectEqual(manyCredits?.availableCount, 40, "the reported count survives the truncation")
+            expectEqual(manyCredits?.availableExpiresAt, pairedExpiries,
+                        "pairing is by index: a credit the cap left without its status is never paired with another's expiry")
+            expectEqual(ResetAdvisor.resets(from: manyCredits, now: now).endsAt,
+                        now.addingTimeInterval(3600),
+                        "the earliest fully-archived credit's expiry is endsAt")
+
+            // The real write path → `ranking.json`. Rows are archived by
+            // `writeUsageToDB` exactly as a poll archives them, and the export
+            // carries the count plus advice with the credit's UTC expiry.
+            // `exportNow` reads the clock, so the credit expires ten days
+            // from the real now — inside the expiring horizon.
+            try withSelfTestTempDir("app-server-reset-credits") { dir in
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let outPath = dir.appendingPathComponent("ranking.json").path
+                UsageStore(dbPath: dbPath).ensureDatabase()
+                let poller = OAuthPoller(dbPath: dbPath)
+                let db = try openDatabase(dbPath)
+                // Two seconds back, like `testPoolTallyHonorsStoredRejection`:
+                // `loadFromDatabase` compares ISO strings as text with a
+                // fractional-seconds cutoff, so a row written in this same
+                // wall-clock second (`…:06Z`) would sort above it.
+                let liveNow = Date().addingTimeInterval(-2)
+                let iso = ISO8601DateFormatter().string(from: liveNow)
+
+                /// Archives one app-server reply the way a poll would: the
+                /// account row, then `writeSnapshotToDB`'s exact write.
+                @MainActor
+                func archive(_ accountId: String, email: String, reply: String) throws {
+                    // The capture's static weekly reset is long past; an expired
+                    // window is dropped as unknown, so move it ahead of the
+                    // observation like a live reading's would be.
+                    let liveReset = Int(liveNow.addingTimeInterval(4 * 86400).timeIntervalSince1970.rounded(.down))
+                    let live = reply.replacingOccurrences(
+                        of: "\"resetsAt\":1785967226", with: "\"resetsAt\":\(liveReset)")
+                    let snapshot = try CodexAppServerClient.snapshot(
+                        accountResult: nil, rateLimitsResult: Data(live.utf8))
+                    try db.run("""
+                        INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider)
+                        VALUES (?, ?, ?, 'pro', ?, 0, 'openai')
+                    """, accountId, email, email, iso)
+                    let windows = snapshot.rateLimit
+                    poller.writeUsageToDB(
+                        accountId: accountId,
+                        sessionPercent: windows.session?.usedPercent,
+                        weeklyPercent: windows.weekly?.usedPercent,
+                        sessionReset: windows.session?.resetAtISO,
+                        weeklyReset: windows.weekly?.resetAtISO,
+                        rawFields: snapshot.rawFields, probeModel: "openai-usage",
+                        httpStatus: snapshot.httpStatus,
+                        namedLimits: windows.named, observedAt: liveNow
+                    )
+                }
+
+                // Three seats: one credit at 98% weekly, the capture's known
+                // zero, and a pre-0.171 reply with no object at all.
+                let liveExpiry = Int(liveNow.addingTimeInterval(10 * 86400).timeIntervalSince1970.rounded(.down))
+                let accountId = "user-appserver"
+                try archive(accountId, email: "a@example.com", reply: rateLimitsFixture(resetCredits:
+                    "{\"availableCount\":1,\"credits\":[" + credit("available", expiresAt: liveExpiry) + "]}")
+                    .replacingOccurrences(of: "\"usedPercent\":37", with: "\"usedPercent\":98"))
+                try archive("user-zero", email: "z@example.com", reply: codexRateLimitsFixture)
+                try archive("user-pre171", email: "p@example.com", reply: rateLimitsFixture(resetCredits: nil))
+
+                // The shared stored-reading result: the record the popover
+                // and `accounts list` read, and `codex list`'s source.
+                let store = UsageStore(dbPath: dbPath)
+                store.loadFromDatabase()
+                guard let record = store.latestUsage[accountId] else {
+                    checks += 1
+                    failures.append("the archived app-server row did not load as the account's latest usage record")
+                    return
+                }
+                expectEqual(record.resetCredits?.availableCount, 1,
+                            "the latest-usage record carries the app-server count")
+                expectEqual(record.resetCredits?.availableExpiresAt, [Date(timeIntervalSince1970: Double(liveExpiry))],
+                            "the latest-usage record carries the app-server expiry")
+                let line = ResetAdvisor.displayLine(record: record, poolTally: nil, now: liveNow)
+                expect(line?.contains("stored reset expires in") == true,
+                      "the record-based display line names the expiry: \(line ?? "nil")")
+                let listed = UsageStore(dbPath: dbPath).latestResetCredits(accountId: accountId)
+                expectEqual(CodexCLI.resetCreditsSummary(listed), "  → 1 unused limit reset",
+                            "codex list's source reads the app-server count")
+                expectEqual(CodexCLI.resetCreditsSummary(
+                    UsageStore(dbPath: dbPath).latestResetCredits(accountId: "user-zero")),
+                    "  → 0 unused limit resets",
+                    "codex list's source reads the app-server known zero")
+
+                RankingExporter.exportNow(dbPath: dbPath, outputPath: outPath)
+                guard let data = FileManager.default.contents(atPath: outPath),
+                      let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let accounts = root["accounts"] as? [[String: Any]] else {
+                    checks += 1
+                    failures.append("app-server reset-credits export produced no readable accounts")
+                    return
+                }
+                func exported(_ email: String) -> [String: Any]? {
+                    accounts.first { ($0["email"] as? String) == email }
+                }
+
+                let flagged = exported("a@example.com")
+                let credits = flagged?["reset_credits"] as? [String: Any]
+                expectEqual(credits?["available_count"] as? Int, 1, "ranking.json carries the app-server available_count")
+                expect(credits?["applicable_available_count"] == nil,
+                       "ranking.json omits applicable_available_count — the shape has none")
+                let advice = flagged?["reset_advice"] as? [String: Any]
+                expectEqual(advice?["state"] as? String, "expiring",
+                            "ranking.json advises expiring for an app-server credit within 14 days")
+                expectEqual(UsageRecord.parseISO(advice?["expires_at"] as? String),
+                            Date(timeIntervalSince1970: Double(liveExpiry)),
+                            "reset_advice.expires_at is the credit's expiry in UTC")
+                expect((advice?["expires_at"] as? String)?.hasSuffix("Z") == true,
+                       "expires_at is normalized to UTC")
+
+                // The known zero exports as 0 — never omitted — and advises
+                // nothing; the pre-0.171 reply omits the key entirely.
+                let zero = exported("z@example.com")
+                expectEqual((zero?["reset_credits"] as? [String: Any])?["available_count"] as? Int, 0,
+                            "ranking.json carries the app-server known zero as 0")
+                expect(zero?["reset_advice"] == nil, "a known-zero account omits reset_advice")
+                let pre171 = exported("p@example.com")
+                expect(pre171?["reset_credits"] == nil,
+                       "a pre-0.171 reply with no object omits reset_credits — unknown, never 0")
+                expect(pre171?["reset_advice"] == nil, "a reading with no reset data omits reset_advice")
+            }
+        } catch {
+            checks += 1
+            failures.append("codex app-server reset-credits test threw: \(error)")
         }
     }
 
@@ -5332,6 +8650,14 @@ enum SelfTest {
         var errorDescription: String? { "the async operation did not finish inside the self-test budget" }
     }
 
+    /// Thrown by a check that cannot continue once a load-bearing assertion
+    /// has failed, so the rest of the test reports one clear failure instead
+    /// of crashing on a force-unwrap.
+    private struct CheckFailed: Error, LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
     /// Run an async operation to completion from `main()`'s synchronous thread.
     /// Safe because nothing in the operation needs the main actor; the bounded
     /// wait means a hung subprocess fails the self-test instead of hanging CI.
@@ -5531,6 +8857,102 @@ enum SelfTest {
         }
     }
 
+    private static func testProviderTotals() {
+        let now = UsageRecord.parseISO("2026-11-21T12:05:00Z")!
+        let accounts = ["a", "b", "stale", "drift"].map { poolAccount($0, .anthropic) }
+        let rows = accounts.map { account in
+            (account: account, usage: poolUsage(account.id, session: nil, weekly: 20.4,
+                age: account.id == "stale" ? 3600 : 0, now: now))
+        }
+        expectEqual(ProviderPoolSummary.totalHeadroom(rows: rows, tokenStatuses: ["drift": .drifted],
+            pollInterval: 600, now: now), 160, "the total sums displayed scores above 100 and omits suppressed readings")
+        expect(ProviderPoolSummary.totalHeadroom(rows: [], tokenStatuses: [:], pollInterval: 600) == nil,
+               "no known headroom displays a dash")
+
+        withSelfTestTempDir("provider-totals") { dir in
+            do {
+                let db = try openDatabase(dir.appendingPathComponent("usage.db").path)
+                try UsageStore.applySchema(db)
+                try db.execute("""
+                    INSERT INTO accounts (id, provider) VALUES ('a','anthropic'), ('b','anthropic'), ('o','openai');
+                    INSERT INTO usage_history (account_id, timestamp, weekly_all_percent, weekly_reset, is_synthetic) VALUES
+                        ('a','2026-11-14T12:55:00Z',40,NULL,0),
+                        ('a','2026-11-14T13:04:00Z',50,NULL,0),
+                        ('a','2026-11-14T13:05:00Z',60,NULL,0),
+                        ('a','2026-11-14T13:05:59Z',60,NULL,1),
+                        ('a','2026-11-14T13:06:00Z',0,NULL,1),
+                        ('a','2026-11-14T13:06:00Z',4,NULL,0),
+                        ('a','2026-11-14T13:07:00Z',6,NULL,0),
+                        ('a','2026-11-21T11:50:00Z',90,'2026-11-21T12:02:00Z',0),
+                        ('b','2026-11-21T11:55:00Z',80,NULL,0),
+                        ('o','2026-11-21T11:59:00Z',50,NULL,0),
+                        ('b','2026-11-21T12:02:00.500Z',3,NULL,0),
+                        ('b','2026-11-21T12:02:00Z',0,NULL,1),
+                        ('b','2026-11-21T12:02:00Z',2,NULL,0),
+                        ('b','2026-11-21T12:03:00Z',1,NULL,0),
+                        ('a','2026-11-21T12:04:00Z',95,'2026-11-28T12:02:00Z',0),
+                        ('a','2026-11-21T12:06:00Z',100,NULL,0);
+                    INSERT INTO token_sessions(session_id,first_message_ts,override_account_id,parent_session_id)
+                        VALUES ('parent','2026-11-21','o',NULL),('child','2026-11-21',NULL,'parent');
+                    INSERT INTO token_usage(session_id,timestamp,model,input_tokens,output_tokens,cache_creation_tokens,cache_read_tokens)
+                        VALUES ('child','2026-11-21T11:50:00Z','claude-test',5,6,2,99),
+                               ('anonymous','2026-11-21T11:55:00Z','claude-test',20,0,0,0),
+                               ('anonymous','2026-11-21T11:55:00Z','glm-test',30,0,0,0),
+                               ('anonymous','2026-11-21T11:55:00Z','unknown',40,0,0,0),
+                               ('anonymous','2026-11-21T12:06:00Z','claude-test',50,0,0,0);
+                    """)
+                func history(_ provider: AccountProvider) throws -> ProviderUsageHistory {
+                    try ProviderUsageHistory.load(db: db, provider: provider, now: now)
+                }
+                let anthropic = try history(.anthropic)
+                let points = anthropic.quota.map(\.points)
+                expectEqual(points.first, 0, "the pre-window reading sets the baseline without adding spend")
+                expectEqual(points.dropFirst().first, 26, "every increase within the hour counts, including spend after a reset")
+                expectEqual(points.dropFirst(2).first, 26, "an account going quiet keeps the points already recorded")
+                expectEqual(points.dropLast().last, 110, "a returning account adds its increase and a new account sets its baseline")
+                expectEqual(points.last, 208, "ordered reset markers and confirmed rollovers count new spend exactly once")
+                expect(zip(points, points.dropFirst()).allSatisfy { $0 <= $1 }, "provider consumption never decreases")
+                expectEqual(anthropic.tokens.map(\.count), [20], "only Anthropic's recorded tokens appear on its tab")
+                let openai = try history(.openai)
+                expectEqual(openai.quota.last?.points, 0, "a first weekly reading does not charge earlier spend to the period")
+                expectEqual(openai.tokens.map(\.count), [13], "a parent account mapping wins over a model label")
+                let zai = try history(.zai)
+                expectEqual(zai.tokens.map(\.count), [30], "unmapped GLM tokens reach the Z.ai chart")
+                expect(zai.quota.isEmpty, "a token-only chart has no fabricated weekly usage")
+            } catch {
+                failures.append("provider totals test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testHistoryOrdersMixedPrecision() {
+        do {
+            try withSelfTestTempDir("history-mixed-precision") { dir in
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: dbPath)
+                store.ensureDatabase()
+                let db = try openDatabase(dbPath)
+                let start = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 60)
+                let whole = UsageRecord.preciseISO(start)
+                let later = start.addingTimeInterval(0.5)
+                // Insert out of order. The two whole-second spellings denote
+                // the same instant, so their insertion IDs break the tie.
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, weekly_all_percent)
+                    VALUES ('chart', ?, 83), ('chart', ?, 19), ('chart', ?, 25)
+                """, UsageRecord.preciseISO(later), whole, whole.replacingOccurrences(of: "Z", with: ".000Z"))
+                expectEqual(store.loadHistory(for: "chart").map(\.weeklyPercent), [19, 25, 83],
+                            "weekly history sorts by instant then row ID")
+                expectEqual(store.loadFullHistory(for: "chart").map(\.weeklyAllPercent), [19, 25, 83],
+                            "the full chart ends at the newer fractional observation")
+                expectEqual(store.latestComparisonTimestamp(among: ["chart"]), later,
+                            "the comparison range includes the fractional observation")
+            }
+        } catch {
+            expect(false, "mixed precision chart fixture failed: \(error)")
+        }
+    }
+
     /// The shared `cutoffISOString(daysBack:)` helper must exclude a row
     /// older than the window and include one inside it — exercised through
     /// `loadHistory` since the helper itself is private to `UsageStore`.
@@ -5554,6 +8976,15 @@ enum SelfTest {
                 let history = store.loadHistory(for: "acct-cutoff", daysBack: 30)
                 expectEqual(history.count, 1, "a row outside the daysBack window is excluded")
                 expectEqual(history.first?.weeklyPercent, 30.0, "the in-window row is the one returned")
+
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, weekly_all_percent)
+                    VALUES ('session-only', ?, NULL), ('unlisted', ?, 50)
+                """, isoTimestamp(secondsAgo: 30), isoTimestamp(secondsAgo: 15))
+                expectEqual(store.latestComparisonTimestamp(among: ["acct-cutoff", "session-only"]),
+                            history.first?.timestamp, "the comparison range ends at the newest visible weekly reading")
+                expect(store.latestComparisonTimestamp(among: ["session-only"]) == nil,
+                       "an account without weekly data offers no comparison")
             } catch {
                 checks += 1
                 failures.append("loadHistory cutoff test threw: \(error)")
@@ -5584,6 +9015,14 @@ enum SelfTest {
                         (session_id, timestamp, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens)
                     VALUES ('sess-1', ?, 100, 50, 10, 5)
                 """, isoTimestamp(secondsAgo: 60))
+                try db.run("""
+                    INSERT INTO token_sessions (session_id, first_message_ts, override_account_id, inferred_account_id)
+                    VALUES ('overridden', ?, 'second', 'acct-token'), ('unattributed', ?, NULL, NULL)
+                """, isoTimestamp(secondsAgo: 60), isoTimestamp(secondsAgo: 60))
+                try db.run("""
+                    INSERT INTO token_usage (session_id, timestamp, input_tokens)
+                    VALUES ('overridden', ?, 42), ('unattributed', ?, 99)
+                """, isoTimestamp(secondsAgo: 60), isoTimestamp(secondsAgo: 60))
                 // Well outside the 30-day window below — must not contribute.
                 try db.run("""
                     INSERT INTO token_usage
@@ -5599,6 +9038,11 @@ enum SelfTest {
                 expectEqual(history.first?.cacheCreationTokens, 10, "cache_creation_tokens round-trips")
                 expectEqual(history.first?.cacheReadTokens, 5, "cache_read_tokens round-trips")
                 expectEqual(history.first?.billableTokens, 160, "billableTokens excludes cache reads")
+
+                let comparisons = store.loadTokenHistoryByAccount(daysBack: 30)
+                expectEqual(Set(comparisons.keys), ["acct-token", "second"], "comparison series omit unattributed spend")
+                expectEqual(comparisons["acct-token"]?.first?.billableTokens, 160, "the inferred account keeps its own spend")
+                expectEqual(comparisons["second"]?.first?.billableTokens, 42, "the override takes precedence in comparisons")
             } catch {
                 checks += 1
                 failures.append("loadTokenHistory round-trip test threw: \(error)")
@@ -7512,7 +10956,7 @@ enum SelfTest {
                 """)
 
                 let poller = OAuthPoller(dbPath: dbPath)
-                guard let (env, count, excludedHostLocal) = poller.exportAccountsEnv() else {
+                guard let (env, count, excludedHostLocal, _) = poller.exportAccountsEnv() else {
                     checks += 1
                     failures.append("exportAccountsEnv returned nil for a store with exportable accounts")
                     return
@@ -7581,7 +11025,7 @@ enum SelfTest {
                 """)
 
                 let poller = OAuthPoller(dbPath: dbPath)
-                guard let (env, count, identityOnly) = poller.exportAccountsEnv() else {
+                guard let (env, count, identityOnly, _) = poller.exportAccountsEnv() else {
                     checks += 1
                     failures.append("exportAccountsEnv returned nil for a mixed host with a tokenless Codex account")
                     return
@@ -7639,7 +11083,7 @@ enum SelfTest {
                 """)
 
                 let poller = OAuthPoller(dbPath: dbPath)
-                guard let (env, count, identityOnly) = poller.exportAccountsEnv() else {
+                guard let (env, count, identityOnly, _) = poller.exportAccountsEnv() else {
                     checks += 1
                     failures.append("exportAccountsEnv returned nil for a Codex-only host — it must carry the identity instead")
                     return
@@ -7735,7 +11179,7 @@ enum SelfTest {
                 """)
 
                 let poller = OAuthPoller(dbPath: dbPath)
-                guard let (env, _, _) = poller.exportAccountsEnv() else {
+                guard let (env, _, _, _) = poller.exportAccountsEnv() else {
                     checks += 1
                     failures.append("exportAccountsEnv returned nil for a store with exportable accounts")
                     return
@@ -8478,7 +11922,7 @@ enum SelfTest {
 
             poller.declareCodexIdentity(email: "agent3@example.com", homeLabel: "agent3")
 
-            guard let (env, count, identityOnly) = poller.exportAccountsEnv() else {
+            guard let (env, count, identityOnly, _) = poller.exportAccountsEnv() else {
                 checks += 1
                 failures.append("a host holding only a declared identity exported nothing at all")
                 return
@@ -8891,6 +12335,237 @@ enum SelfTest {
         expectEqual(AccountSyncRemote.resolveSSHBinary(
             environment: [AccountSyncRemote.sshOverrideEnvKey: "/nonexistent/ssh", "PATH": "/usr/bin"]),
                     nil, "a non-executable ssh override resolves to nil instead of falling back to PATH")
+    }
+
+    private static func testAccountScopeTransfers() {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping account scope CLI checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        withSelfTestTempDir("account-scope") { dir in
+            do {
+                let path = dir.appendingPathComponent("usage.db").path
+                UsageStore(dbPath: path).ensureDatabase()
+                let poller = OAuthPoller(dbPath: path)
+                poller.saveCredentialForAccount(accountId: "team", email: "team@example.test", orgName: nil,
+                                                plan: "Max", accessToken: "fixture-team-token")
+                poller.saveCredentialForAccount(accountId: "home", email: "home@example.test", orgName: nil,
+                                                plan: "GLM", accessToken: "fixture-private-token", provider: .zai)
+                let codex = poller.declareCodexIdentity(email: "team@example.test", homeLabel: "team-codex")
+                poller.saveCredentialForAccount(accountId: "no-email", email: nil, orgName: "Offline",
+                                                plan: "Max", accessToken: "fixture-other-token")
+
+                @MainActor func accounts(_ args: [String]) throws -> AccountSyncRemote.RemoteResult {
+                    try AccountSyncRemote.runProcess(
+                        executable: "/usr/bin/env",
+                        arguments: ["\(reentryGuardEnvKey)=1", cli, "accounts"] + args + ["--db", path],
+                        timeout: TimeInterval(remoteSyncCheckTimeoutSeconds)
+                    )
+                }
+
+                expectEqual(try accounts(["scope", "home@example.test", "personal"]).status, 0, "set scope by email")
+                expectEqual(try accounts(["scope", "no-email", "personal"]).status, 0, "set scope by id without email")
+                for selector in ["missing", "team@", "team@example.test"] {
+                    expect(try accounts(["scope", selector, "personal"]).status != 0,
+                           "unknown, partial and shared selectors must fail: \(selector)")
+                }
+                let db = try openDatabase(path)
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, primary_percent)
+                    VALUES ('home', '2026-01-01T00:00:00Z', 41)
+                    """)
+                let reopened = UsageStore(dbPath: path)
+                reopened.ensureDatabase()
+                reopened.loadFromDatabase()
+                expectEqual(reopened.latestUsage["home"]?.primaryPercent, 41, "personal usage still loads after restart")
+                let listing = String(decoding: try accounts(["list"]).stdout, as: UTF8.self)
+                expect(listing.split(separator: "\n").contains { $0.contains("home@example.test") && $0.contains("personal") },
+                       "a separate list process reads the persisted scope")
+                let jsonListing = try accounts(["list", "--json"])
+                expectEqual(jsonListing.status, 0, "accounts list --json exits 0")
+                let jsonObjects = try JSONSerialization.jsonObject(with: jsonListing.stdout) as? [[String: Any]]
+                expectEqual(jsonObjects?.count, 4, "accounts list --json emits one object per account")
+                let scopesByAccount = Dictionary(
+                    (jsonObjects ?? []).compactMap { obj -> (String, String)? in
+                        guard let account = obj["account"] as? String,
+                              let provider = obj["provider"] as? String,
+                              let scope = obj["scope"] as? String else { return nil }
+                        return ("\(provider):\(account)", scope)
+                    },
+                    uniquingKeysWith: { _, latest in latest }
+                )
+                expectEqual(scopesByAccount["anthropic:team@example.test"], "work",
+                            "accounts list --json reports work scope")
+                expectEqual(scopesByAccount["openai:team-codex"], "work",
+                            "accounts list --json reports work scope for Codex account")
+                expectEqual(scopesByAccount["zai:home@example.test"], "personal",
+                            "accounts list --json reports personal scope")
+                expectEqual(scopesByAccount["anthropic:Offline"], "personal",
+                            "accounts list --json reports personal scope for account without email")
+
+                let captured = dir.appendingPathComponent("stdin.json")
+                let ssh = try writeStub(in: dir, name: "ssh", body: """
+                    #!/bin/sh
+                    cat > \(AccountSyncRemote.shellQuote(captured.path))
+                    """)
+                for includePersonal in [false, true] {
+                    let flags = includePersonal ? ["--include-personal"] : []
+                    let options = try AccountSyncRemote.parseArgs(["worker", "--db", path] + flags, verb: .push)
+                    var errors: [String] = []
+                    let status = AccountSyncRemote.runPush(options, environment: remoteSyncTestEnvironment(ssh: ssh),
+                        output: AccountSyncRemote.Output(info: { _ in }, error: { errors.append($0) }))
+                    expectEqual(status, 0, "push delivers the bundle")
+                    let exported = try accounts(["export", "--compact"] + flags)
+                    expectEqual(exported.status, 0, "export writes a bundle")
+                    for payload in [try Data(contentsOf: captured), exported.stdout] {
+                        let json = String(decoding: payload, as: UTF8.self)
+                        expect(json.contains("fixture-team-token"), "the work credential is present")
+                        expectEqual(json.contains("fixture-private-token"), includePersonal, "Z.ai credential follows scope")
+                        expectEqual(json.contains("fixture-other-token"), includePersonal, "Claude credential follows scope")
+                        let bundle = try JSONDecoder().decode(AccountSync.ExportBundle.self, from: payload)
+                        expectEqual(bundle.accounts.contains { $0.id == "home" }, includePersonal, "personal identity follows scope")
+                        expect(!bundle.accounts.contains { $0.provider == "openai" }, "Codex remains host-local")
+                    }
+                    if !includePersonal {
+                        expect(errors.joined().contains("home@example.test"), "push names the skipped account")
+                        expect(String(decoding: exported.stderr, as: UTF8.self).contains("home@example.test"),
+                               "export names the skipped account on stderr")
+                    }
+                }
+
+                let copy = poller.exportAccountsEnv()
+                expectEqual(copy?.skippedPersonal, 2, "Copy reports the number of personal accounts")
+                expectEqual(copy?.count, 1, "Copy emits only the work credential")
+                expectEqual(copy?.identityOnly, 1, "Copy includes the work Codex identity")
+                expect(copy?.env.contains("fixture-team-token") == true, "Copy retains the work token")
+                expect(copy?.env.contains("fixture-private-token") == false, "Copy omits the personal token")
+                guard let codexId = codex.accountId else {
+                    expect(false, "scope fixture must include a Codex identity")
+                    return
+                }
+                expectEqual(try accounts(["scope", codexId, "personal"]).status, 0, "mark the Codex identity personal")
+                expectEqual(try accounts(["scope", "team", "personal"]).status, 0, "mark the remaining account personal")
+                let personalOnly = poller.exportAccountsEnv()
+                expectEqual(personalOnly?.env, "", "an all-personal Copy leaves the clipboard alone")
+                expectEqual(personalOnly?.skippedPersonal, 4, "an all-personal Copy reports every exclusion")
+                expectEqual(try accounts(["scope", "home", "work"]).status, 0, "restore work scope")
+                expect(poller.exportAccountsEnv()?.env.contains("fixture-private-token") == true,
+                       "restoring work scope takes effect on the next Copy")
+            } catch {
+                checks += 1
+                failures.append("account scope transfer test threw: \(error)")
+            }
+        }
+    }
+
+    /// #338: Copy omits personal accounts, so Paste's replace semantics must
+    /// never treat their absence from the paste as a request to delete them.
+    private static func testAccountScopePasteKeepsPersonal() {
+        func account(_ id: String, _ email: String, _ scope: AccountScope,
+                     _ provider: AccountProvider = .anthropic) -> Account {
+            Account(id: id, provider: provider, scope: scope, accountName: nil, email: email,
+                    plan: nil, lastUpdated: nil, latestPercent: nil)
+        }
+        let accounts = [
+            account("work-kept", "Work@example.test", .work),
+            account("work-omitted", "old@example.test", .work),
+            account("home", "home@example.test", .personal),
+            account("zai-home", "zai@example.test", .personal, .zai),
+        ]
+        let results = [EnvImportResult(email: "work@example.test", success: true, error: nil)]
+        let removed = PasteReplacement.accountsToRemove(from: accounts, results: results).map { $0.id }
+        expectEqual(removed, ["work-omitted"], "paste removes only the omitted work account of the same provider")
+
+        // An identity-only paste arms nothing, personal or not.
+        var declared = EnvImportResult(email: "x@example.test", success: true, error: nil)
+        declared.identityOnly = true
+        expectEqual(PasteReplacement.accountsToRemove(from: accounts, results: [declared]).count, 0,
+                    "identity-only paste removes nothing")
+    }
+
+    private static func testAccountScopePasteRechecksScope() {
+        withSelfTestTempDir("paste-scope") { dir in
+            do {
+                let path = dir.appendingPathComponent("usage.db").path
+                let store = UsageStore(dbPath: path)
+                store.ensureDatabase()
+                let writer = try openDatabase(path)
+                try writer.execute("""
+                    INSERT INTO accounts (id) VALUES ('home'), ('old-work'), ('gone');
+                    INSERT INTO oauth_credentials (account_id, label, created_at, updated_at)
+                    VALUES ('home', 'fixture', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+                    INSERT INTO usage_history (account_id, timestamp) VALUES ('home', '2026-06-01T00:00:00Z');
+                    """)
+                store.loadFromDatabase()
+                let results = [EnvImportResult(email: "work@example.test", success: true, error: nil)]
+                let candidates = PasteReplacement.accountsToRemove(from: store.accounts, results: results)
+                expectEqual(candidates.map { $0.id }.sorted(), ["gone", "home", "old-work"],
+                            "all three omitted work accounts are initially eligible")
+
+                // Commit both external changes after selection and before Paste starts deleting.
+                try writer.run("UPDATE accounts SET scope = 'personal' WHERE id = 'home'")
+                try writer.run("DELETE FROM accounts WHERE id = 'gone'")
+                let removed = candidates.filter { store.deleteAccount(accountId: $0.id, preservingPersonal: true) }
+                expectEqual(removed.map { $0.id }, ["old-work"], "only the committed work deletion counts")
+                expectEqual(try writer.scalar("SELECT scope FROM accounts WHERE id = 'home'") as? String,
+                            "personal", "Paste keeps the newly personal account")
+                expectEqual(try writer.scalar("SELECT label FROM oauth_credentials WHERE account_id = 'home'") as? String,
+                            "fixture", "Paste keeps its credential")
+                expectEqual(try writer.scalar("SELECT COUNT(*) FROM usage_history WHERE account_id = 'home'") as? Int64,
+                            1, "Paste keeps its usage history")
+                expectEqual(try writer.scalar("SELECT COUNT(*) FROM accounts WHERE id = 'old-work'") as? Int64,
+                            0, "Paste still removes the omitted work account")
+
+                store.deleteAccount(accountId: "home")
+                expectEqual(try writer.scalar("SELECT COUNT(*) FROM accounts WHERE id = 'home'") as? Int64,
+                            0, "explicit Remove can delete a personal account")
+            } catch {
+                expect(false, "Paste scope recheck threw: \(error)")
+            }
+        }
+    }
+
+    private static func testAccountScopePull() {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping account scope pull check (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        withSelfTestTempDir("scope-pull") { dir in
+            do {
+                let source = dir.appendingPathComponent("source.db").path
+                UsageStore(dbPath: source).ensureDatabase()
+                let db = try openDatabase(source)
+                try db.run("INSERT INTO accounts (id, scope) VALUES ('private-id', 'personal')")
+                // SSH passes its last argument to the peer's shell. Run that command
+                // against the synthetic source DB, as a peer running the CLI would.
+                let ssh = try writeStub(in: dir, name: "ssh", body: """
+                    #!/bin/sh
+                    export \(reentryGuardEnvKey)=1
+                    for command do :; done
+                    exec /bin/sh -c "$command"' --db "$1"' sh \(AccountSyncRemote.shellQuote(source))
+                    """)
+                for includePersonal in [false, true] {
+                    let dest = dir.appendingPathComponent("dest-\(includePersonal).db").path
+                    let flags = includePersonal ? ["--include-personal"] : []
+                    let options = try AccountSyncRemote.parseArgs(["peer", "--db", dest, "--remote-bin", cli] + flags, verb: .pull)
+                    var errors: [String] = []
+                    let status = AccountSyncRemote.runPull(options, environment: remoteSyncTestEnvironment(ssh: ssh),
+                        output: AccountSyncRemote.Output(info: { _ in }, error: { errors.append($0) }))
+                    expectEqual(status, 0, "pull succeeds")
+                    let peer = UsageStore(dbPath: dest)
+                    peer.loadFromDatabase()
+                    expectEqual(peer.accounts.map(\.id), includePersonal ? ["private-id"] : [], "pull filters at the source")
+                    if includePersonal {
+                        expectEqual(peer.accounts.first?.scope, .work, "scope stays local to the sending host")
+                    } else {
+                        expect(errors.joined().contains("private-id"), "pull relays the source's exclusion on stderr")
+                    }
+                }
+            } catch {
+                checks += 1
+                failures.append("account scope pull test threw: \(error)")
+            }
+        }
     }
 
     /// End-to-end `accounts push` against a stub `ssh`, asserting the property
@@ -9538,6 +13213,50 @@ enum SelfTest {
         }
     }
 
+    /// A descendant that inherits a child's pipes keeps them open past the
+    /// child's exit (#234). `runCapturing` must still return what was read —
+    /// a builder's error text, for one — with the child's own status (#358).
+    private static func testRunCapturingReturnsOutputHeldOpenByDescendant() {
+        withSelfTestTempDir("held-open") { dir in
+            do {
+                let plain = blockOnQuotaProbe {
+                    await SubprocessIO.runCapturing(
+                        executable: "/bin/sh",
+                        arguments: ["-c", "echo out-marker; echo err-marker >&2; exit 7"], timeout: 30)
+                } ?? nil
+                expectEqual(plain?.status, 7, "an ordinary exit keeps the child's status")
+                expectEqual(plain?.stdout, Data("out-marker\n".utf8), "…and its complete stdout")
+                expectEqual(plain?.stderr, Data("err-marker\n".utf8), "…and its complete stderr")
+
+                let pidFile = dir.appendingPathComponent("holder.pid").path
+                let holder = try writeStub(in: dir, name: "holder", body: """
+                    #!/bin/sh
+                    sleep 20 &
+                    echo $! > '\(pidFile)'
+                    echo out-marker
+                    echo err-marker >&2
+                    exit 7
+                    """)
+                let started = Date()
+                let held = blockOnQuotaProbe {
+                    await SubprocessIO.runCapturing(executable: holder, arguments: [], timeout: 30, drainTimeout: 0.5)
+                } ?? nil
+                let elapsed = Date().timeIntervalSince(started)
+                _ = runShell("kill \"$(cat '\(pidFile)')\" 2>/dev/null", environment: [:])
+                expectEqual(held?.status, 7, "the direct child's exit status is kept while a descendant holds the pipes")
+                expectEqual(held?.stdout, Data("out-marker\n".utf8),
+                            "stdout read before the wait ran out is returned, not discarded")
+                expectEqual(held?.stderr, Data("err-marker\n".utf8),
+                            "stderr read before the wait ran out is returned, not discarded")
+                expect(elapsed < 15, "it returns within the drain bound, before the 20 s descendant exits "
+                        + "(took \(String(format: "%.1f", elapsed))s)")
+            } catch {
+                checks += 1
+                failures.append("held-open output test threw: \(error)")
+            }
+        }
+    }
+
     // MARK: - Duplicate account merge (#45)
 
     /// A database created before `10660f3` (v1.18.0) can carry two active
@@ -9613,6 +13332,8 @@ enum SelfTest {
                             '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z', '2026-01-05T00:00:00Z')
                 """, nativeId)
 
+                try db.run("UPDATE accounts SET scope = 'personal' WHERE id = ?", legacyId)
+
                 // The user had pinned the legacy row as their primary account.
                 try db.run("INSERT INTO settings (key, value) VALUES ('primary_account_id', ?)", legacyId)
 
@@ -9623,6 +13344,8 @@ enum SelfTest {
                     "SELECT id FROM accounts WHERE email = 'me@example.com' AND provider = 'openai'"
                 ).map { $0[0] as? String }
                 expectEqual(openaiRows.count, 1, "the openai duplicate pair merges into one row")
+                expectEqual(try db.scalar("SELECT scope FROM accounts WHERE id = ?", nativeId) as? String,
+                            "personal", "the merged identity retains its personal scope")
                 expectEqual(openaiRows.first.flatMap { $0 } ?? "", nativeId,
                             "the provider-native id survives over the locally generated UUID")
 
@@ -10320,6 +14043,11 @@ enum SelfTest {
                        "fixture must start without the provider column")
                 expect(!tableColumns(legacy, "accounts").contains("codex_home"),
                        "fixture must start without the codex_home column")
+                expect(!tableColumns(legacy, "accounts").contains("scope"), "the fixture predates account scopes")
+                expectEqual(try AccountSync.exportBundle(dbPath: dbPath).accounts.first?.id, "org-legacy",
+                            "a database without a scope column still exports its accounts")
+                expectEqual(OAuthPoller(dbPath: dbPath).exportAccountsEnv()?.count, 1,
+                            "Copy exports work accounts before the migration has run")
 
                 // --- What launching the current build does. ---
                 let store = UsageStore(dbPath: dbPath)
@@ -10350,6 +14078,8 @@ enum SelfTest {
                 // The pre-migration account keeps working with no user action.
                 store.loadFromDatabase()
                 expectEqual(store.accounts.count, 1, "migrated account still loads")
+                expectEqual(store.accounts.first?.scope, .work, "the migrated account defaults to work")
+                expect(tableColumns(db, "accounts").contains("scope"), "migration adds accounts.scope")
                 expectEqual(store.accounts.first?.provider, .anthropic, "loaded account resolves to anthropic")
                 expectEqual(headroomScore(store.latestUsage["org-legacy"]), 60, "usage still reads through the window model")
 

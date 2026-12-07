@@ -15,6 +15,8 @@ import Foundation
 ///   reports **absent** (#135): an identity this host is expected to have but
 ///   was never provisioned with, carried here by an account copy/paste and
 ///   remediated by the `codex provision <label>` line printed beside it.
+/// - `codex readings` prints this host's own readings as the JSON document a
+///   peer host mirrors from (#320) — derived numbers only, never a credential.
 /// - `codex import` brings a credential in from Codex CLI's own store — the
 ///   original path, still supported.
 ///
@@ -50,6 +52,8 @@ enum CodexCLI {
             runList(Array(args.dropFirst()))
         case "provision":
             runProvision(Array(args.dropFirst()))
+        case "readings":
+            runReadings(Array(args.dropFirst()))
         case "--help", "-h", "help":
             printUsage()
             exit(0)
@@ -421,7 +425,8 @@ enum CodexCLI {
                         print(resetLine)
                     }
                     if account.isSnapshotOnly, let profileHome = account.codexHome {
-                        print("  → \(snapshotSummary(home: profileHome))")
+                        let stored = store.latestStoredCodexReading(accountId: account.accountId)
+                        print("  → \(snapshotSummary(home: profileHome, stored: stored))")
                     }
                     if account.isAbsent {
                         let remediation = account.provisionLabel.map {
@@ -478,15 +483,18 @@ enum CodexCLI {
         dispatchMain()
     }
 
-    /// One line describing an account's unused limit resets (#298), parsed
-    /// from its latest stored reading (`wham/usage`'s
-    /// `rate_limit_reset_credits`, archived in `usage_history.raw_data`).
+    /// One line describing an account's unused limit resets (#298, #392),
+    /// parsed from its latest stored reading — `wham/usage`'s
+    /// `rate_limit_reset_credits` or `codex app-server`'s
+    /// `rateLimitResetCredits`, archived in `usage_history.raw_data`.
     /// nil when the reading carried no counts — an account with no
     /// reset-credit reading prints nothing extra. The count is labeled
     /// "unused" because that is all the wire states; what spending one does
     /// is unverified, so the line claims nothing beyond the count. A reached
     /// limit with an applicable reset is called out, since that is the one
-    /// case where a reset is spendable right now.
+    /// case where a reset is spendable right now (the `wham` shape only —
+    /// `app-server` reports no applicable count; its per-credit expiry
+    /// reaches the RESET ADVICE column instead).
     static func resetCreditsSummary(_ reading: OpenAIUsageResponse.StoredResetCredits?) -> String? {
         guard let credits = reading?.credits else { return nil }
         var parts: [String] = []
@@ -501,18 +509,148 @@ enum CodexCLI {
         return "  → " + parts.joined(separator: " · ")
     }
 
-    /// One line describing a Loom profile's latest rate-limit snapshot, read
-    /// from its rollout logs (never by probing the home).
-    static func snapshotSummary(home: String, now: Date = Date()) -> String {
-        guard let snap = CodexProfiles.latestSnapshot(home: home, now: now) else {
-            return "no rate-limit snapshot yet (one Codex turn on this account records one)"
+    /// Human-readable source name for a stored or rollout Codex profile reading.
+    static func snapshotSourceLabel(_ source: String?) -> String {
+        switch source {
+        case "codex-quota-container": return "quota container"
+        case "loom-accounts-check-live": return "loom live check"
+        case let peer? where peer.hasPrefix(CodexPeerReadings.peerSourcePrefix)
+            && peer.count > CodexPeerReadings.peerSourcePrefix.count:
+            // A reading mirrored from a peer host (#320) names that host.
+            return String(peer.dropFirst(CodexPeerReadings.peerSourcePrefix.count))
+        case "codex-rollout-snapshot": return "rollout snapshot"
+        case let other? where !other.isEmpty: return other
+        default: return "stored reading"
         }
-        let hours = now.timeIntervalSince(snap.observedAt) / 3600
-        let age = hours < 48 ? String(format: "%.0fh ago", hours) : String(format: "%.1fd ago", hours / 24)
-        guard !snap.rateLimit.isEmpty else { return "last snapshot \(age) has rolled over; usage unknown" }
-        func pct(_ w: RateLimitWindow?) -> String { w.map { String(format: "%.0f%%", $0.usedPercent) } ?? "—" }
-        let reset = snap.rateLimit.weekly?.resetAt.map { " (weekly resets \(ISO8601DateFormatter().string(from: $0)))" } ?? ""
-        return "5h \(pct(snap.rateLimit.session)) · weekly \(pct(snap.rateLimit.weekly)) as of \(age)\(reset)"
+    }
+
+    /// One line describing a Loom profile's newest rate-limit reading across
+    /// the database (quota container, Loom live check, or prior rollout) and
+    /// the on-disk rollout logs — never by probing or spawning `codex`.
+    static func snapshotSummary(home: String, stored: StoredCodexReading? = nil, now: Date = Date()) -> String {
+        func storedWins(_ storedAt: Date, source: String?, over rolloutAt: Date) -> Bool {
+            if storedAt != rolloutAt { return storedAt > rolloutAt }
+            return source.map { !$0.hasPrefix(CodexPeerReadings.peerSourcePrefix) } ?? false
+        }
+        func formatAge(_ observedAt: Date) -> String {
+            let elapsed = max(0, now.timeIntervalSince(observedAt))
+            if elapsed < 60 { return "<1m ago" }
+            if elapsed < 3600 { return "\(Int(elapsed / 60))m ago" }
+            let hours = elapsed / 3600
+            return hours < 48 ? String(format: "%.0fh ago", hours) : String(format: "%.1fd ago", hours / 24)
+        }
+
+        let rollout = CodexProfiles.latestSnapshot(home: home, now: now)
+        let usableRollout: (observedAt: Date, rateLimit: RateLimitSnapshot, source: String?)? = rollout.flatMap { snap in
+            snap.rateLimit.isEmpty ? nil : (snap.observedAt, snap.rateLimit, "codex-rollout-snapshot")
+        }
+        let usableStored: (observedAt: Date, rateLimit: RateLimitSnapshot, source: String?)? = stored.flatMap { rec in
+            let active = rec.rateLimit.current(at: now)
+            return active.isEmpty ? nil : (rec.observedAt, active, rec.source)
+        }
+
+        let chosen: (observedAt: Date, rateLimit: RateLimitSnapshot, source: String?)?
+        switch (usableRollout, usableStored) {
+        case (let r?, let s?):
+            if storedWins(s.observedAt, source: s.source, over: r.observedAt) {
+                chosen = s
+            } else {
+                chosen = r
+            }
+        case (let r?, nil):
+            chosen = r
+        case (nil, let s?):
+            chosen = s
+        case (nil, nil):
+            chosen = nil
+        }
+
+        if let chosen = chosen {
+            func pct(_ w: RateLimitWindow?) -> String { w.map { String(format: "%.0f%%", $0.usedPercent) } ?? "—" }
+            let age = formatAge(chosen.observedAt)
+            let source = snapshotSourceLabel(chosen.source)
+            let reset = chosen.rateLimit.weekly?.resetAt.map { " (weekly resets \(ISO8601DateFormatter().string(from: $0)))" } ?? ""
+            return "5h \(pct(chosen.rateLimit.session)) · weekly \(pct(chosen.rateLimit.weekly)) as of \(age) via \(source)\(reset)"
+        }
+
+        let staleRollout: (observedAt: Date, source: String?)? = rollout.map { ($0.observedAt, "codex-rollout-snapshot") }
+        let staleStored: (observedAt: Date, source: String?)? = stored.map { ($0.observedAt, $0.source) }
+        let latestStale: (observedAt: Date, source: String?)?
+        switch (staleRollout, staleStored) {
+        case (let r?, let s?):
+            latestStale = storedWins(s.observedAt, source: s.source, over: r.observedAt) ? s : r
+        case (let r?, nil):
+            latestStale = r
+        case (nil, let s?):
+            latestStale = s
+        case (nil, nil):
+            latestStale = nil
+        }
+        guard let stale = latestStale else {
+            return "no rate-limit reading yet (one Codex turn or a live/container poll records one)"
+        }
+        return "last reading \(formatAge(stale.observedAt)) via \(snapshotSourceLabel(stale.source)) has rolled over · inactive on this host"
+    }
+
+    // MARK: - codex readings
+
+    private static func runReadings(_ args: [String]) -> Never {
+        var dbPath: String?
+
+        var i = 0
+        while i < args.count {
+            switch CLIArgs.matchCommon(args, i) {
+            case .db(let value):
+                dbPath = value
+                i += 1
+            case .help:
+                printUsage()
+                exit(0)
+            case .notMatched:
+                CLIArgs.fail("Unknown option '\(args[i])' (see --help)")
+            }
+            i += 1
+        }
+
+        // The document is the endpoint a Codex peer mirrors from over ssh
+        // (`CodexPeerReadings`): derived readings only, never a credential,
+        // never an account bundle. Nothing reads it by eye — JSON on stdout,
+        // straight into a decoder on the requesting host.
+        print(String(decoding: readingsDocument(dbPath: dbPath), as: UTF8.self))
+        exit(0)
+    }
+
+    /// The peer wire document for this host's own Codex readings. Pure over
+    /// its inputs apart from the clock, so `SelfTest` drives it against a
+    /// scratch database offline.
+    ///
+    /// Only snapshot-mode registrations share the Loom profile namespace.
+    /// A missing or unreadable database yields an empty document.
+    static func readingsDocument(dbPath: String?) -> Data {
+        let now = Date()
+        let path = dbPath ?? AppPaths.existingDatabasePath()
+        let readings = path.flatMap { path in
+            try? Connection.withReadOnlySnapshot(at: path) { db in
+                let profiles = try db.prepare("""
+                    SELECT id, codex_home, plan FROM accounts
+                    WHERE provider = 'openai' AND codex_home_mode = ?
+                      AND codex_home IS NOT NULL AND TRIM(codex_home) != ''
+                    ORDER BY sort_order, id
+                """).bind(CodexProfiles.snapshotMode)
+                var readings: [CodexPeerReadings.Reading] = []
+                while let row = try profiles.stepRow() {
+                    guard let id = row[0] as? String, let home = row[1] as? String,
+                          let reading = try UsageStore.latestStoredCodexReading(
+                              in: db, accountId: id, now: now, forPeer: true) else { continue }
+                    readings.append(CodexPeerReadings.Reading(
+                        profile: (home as NSString).lastPathComponent, observedAt: reading.observedAt,
+                        plan: row[2] as? String, rateLimit: reading.rateLimit
+                    ))
+                }
+                return readings
+            }
+        }
+        return CodexPeerReadings.encodeDocument(readings: readings ?? [], generatedAt: now)
     }
 
     /// The status word for a Loom Codex profile, which `codex list` reports
@@ -809,6 +947,7 @@ enum CodexCLI {
               llm-monitor codex provision <label> [--db <path>]
               llm-monitor codex add --home <path> [--db <path>]
               llm-monitor codex list [--db <path>]
+              llm-monitor codex readings [--db <path>]
               llm-monitor codex import [--auth <path>] [--db <path>]
 
             provision  Collapse home-create + login + register into one
@@ -887,6 +1026,13 @@ enum CodexCLI {
                     ever fails, the account's token dot turns yellow (still
                     valid, renewal failing) or red (expired). Re-running this
                     command re-imports a fresh credential.
+
+            readings Print this host's Codex readings as the JSON document a
+                    peer host mirrors from (`CodexPeerReadings`): profile
+                    name, windows, reset instants, observed-at — derived
+                    readings only. No credential, no `auth.json` content, no
+                    home path, and never an account export; the requesting
+                    host joins on the profile name and writes nothing here.
 
             --db <path> overrides ~/.llm-monitor/usage.db (writing
             ranking.json beside it) — mainly for exercising these commands end

@@ -4,7 +4,7 @@ LLM Monitor shows subscription quota, reset times and usage trends for Claude,
 OpenAI Codex and z.ai GLM Coding Plan accounts, as a macOS menu-bar app or a
 headless Linux daemon.
 
-Status as of 2026-11-13, `main` @ `84df471`.
+Status as of 2026-12-05, `main` @ `00e6a76`.
 
 [`WORK_PLAN.md`](../WORK_PLAN.md) is generated from issue labels and
 [`WORK_LOG.md`](../WORK_LOG.md) records what merged; this file is the direction.
@@ -14,8 +14,11 @@ Status as of 2026-11-13, `main` @ `84df471`.
 
 ## Where it stands
 
-Released: **v2.1.0** (2026-09-26, `CHANGELOG.md`). `UsageStore.swift` still
-reads `static let current = "2.1.0"`.
+Release state: **2.2.0** is prepared on `main` (`UsageStore.swift` reads
+`static let current = "2.2.0"`, `scripts/build-macos-app.sh` carries `2.2.0`,
+and `CHANGELOG.md` has `## [2.2.0] - 2026-11-14`), but is **not yet
+published**; the latest tag and published GitHub release are still **v2.1.0**
+(2026-09-26).
 
 Done and on `main`:
 
@@ -32,95 +35,114 @@ Done and on `main`:
 - **Multi-host.** `accounts push` / `pull` over ssh (`AccountSyncRemote.swift`),
   rolled Claude tokens read from Loom's pool (`ClaudeTokenFiles.swift`,
   `claude sync`), Loom Codex profiles read-only (`LoomAccountsCheck.swift`).
-- **Tests and CI.** `llm-monitor selftest` (`SelfTest.swift`, about 10,000
-  lines, ~146 test functions, no network) runs on macOS and Linux in
-  `.github/workflows/build.yml`, which also builds a static-stdlib
-  `llm-monitor-linux-x64` binary and attaches it to each published release.
+- **Tests and CI.** `llm-monitor selftest` (`SelfTest.swift`, about 11,000
+  lines, ~149 test functions, no network, with `--list` and `--filter`) runs on
+  macOS and Linux in `.github/workflows/build.yml`, which also builds a
+  static-stdlib `llm-monitor-linux-x64` binary and attaches it to each
+  published release.
 
-Merged since v2.1.0 and **not yet released** (`CHANGELOG.md` `[Unreleased]`,
-backfilled by #274): live Codex readings from `loom-daemon accounts check
---live` (#230), single-instance lock (#238), the reason line on stale rows
-(#237), resizable popover (#236), provider-neutral UI and the Add Account
-provider picker (#225, #226, #227), calibration alert moved to the popover
-footer (#243), time-to-limit bounded by the window reset (#221), revoked
-credentials exported as `"status": "blocked"` (#240, #241), the `selftest`
-recursion fix (#234), and `claude sync` documentation (#278).
+Post-2.2.0 changes already recorded in `CHANGELOG.md` `[Unreleased]` (all
+closed/merged): per-provider popover tabs and `llm-monitor accounts list`
+(#297, #302), Codex unused limit-reset credits in `codex list`, the popover,
+and `ranking.json` (#298, #299), the read-only `ResetAdvisor` (#303, #304,
+#305), faster deterministic popover sorting (#330, #331, #333), removal of the
+Claude Monitor compatibility shims (#210), and fixes for non-root Linux
+container builds (#343), Docker Desktop `PATH` in the live Codex check (#346),
+deterministic Codex usage archive truncation (#301, #312), and `latestUsage`
+reset-row tie-breaking (#310, #311).
+
+## Done since 2026-11-13
+
+- **Prepared the 2.2.0 release** (#287, PR #293 — closed 2026-11-14). Rolled
+  `CHANGELOG.md` and bumped `UsageStore.swift` and `scripts/build-macos-app.sh`
+  to `2.2.0`. Publishing the tag/release remains an attended step under
+  "Blocked and waiting".
+- **`selftest --list` and `--filter`** (#288, PR #292 — closed 2026-11-14).
+- **`install-linux.sh --from-release` non-x86_64 guard** (#289, PR #294 —
+  closed 2026-11-14). Checks `uname -m` before downloading via
+  `require_x64_for_release`.
+- **Live verification of `LoomAccountsCheck`** (#231 — closed 2026-11-21).
+  Verified against a populated `loom-daemon accounts check --live` report.
+- **Removal of Claude Monitor → LLM Monitor compatibility shims** (#210, PR
+  #366 — closed 2026-11-29).
+- **Renovate proposal** (PR #208 — closed without merge 2026-11-15).
+  `.github/dependabot.yml` remains actions-only.
 
 ## Now
 
-Nothing in the tracker is ready to build: no open issue carries `loom:issue`.
-The three items below can start today and have no issue yet; drafts exist.
-
-1. **Prepare the 2.2.0 release.** A host installed with
-   `install-linux.sh --from-release` gets v2.1.0, which lacks every change
-   listed above, including the `blocked` status in `ranking.json`.
-   Done when: a PR renames `[Unreleased]` to `[2.2.0]` with a fresh empty
-   `[Unreleased]` above it, and the version constant and both plist strings
-   read `2.2.0` (the `bump:` command in `.repo/release-policy.md`), with CI
-   green. Publishing the release is a separate, attended step; it triggers
-   `publish-linux-release-asset`, which attaches the Linux binary.
-2. **`selftest --filter` and `--list`.** The suite is one command that runs
-   everything; there is no way to run one area while working on it.
-   Done when: `llm-monitor selftest --list` prints the test names,
-   `--filter <substring>` runs only matching tests and exits non-zero when
-   nothing matches, the unfiltered run is unchanged, and `selftest --help` and
-   the README "Run" section describe both.
-3. **`install-linux.sh --from-release` refuses a non-x86_64 host up front.**
-   The only release asset is `llm-monitor-linux-x64`; on another architecture
-   the script downloads it and fails later at the `--version` smoke test.
-   Done when: the script checks `uname -m` before downloading, exits with a
-   message that names `--from-source` as the alternative, and `--from-source`
-   and `--binary` are unaffected.
+None right now: no open issue can be started today without an open PR already
+in flight or a human decision. All open feature issues either have open PRs
+under "Next" or are held under "Blocked and waiting", and publishing 2.2.0 is
+an attended maintainer step.
 
 ## Next
 
+- **In-app macOS update check and one-click self-install** (#323, open
+  `loom:building`; PR #325, open `loom:pr`). Judge-approved and awaiting merge
+  (live macOS update test noted on the PR).
 - **z.ai seats from Loom's shared API-key pool, and sub-1% burn display**
-  (#249, PR #250). Done when a Linux host with only pool key files shows its
-  z.ai seats in `zai list` and `ranking.json`, and a lightly used seat no
-  longer reads `0%`. Unblocked once the scope question under "Blocked and
-  waiting" is answered and PR #250 is rebased (it conflicts with `main`).
+  (#249, open `loom:operator`; PR #352, open `loom:ci-failure`,
+  `loom:operator`, replacing closed PR #250). Implements per-host opt-in
+  selection of shared-pool seats and sub-1% quota display; held on the CodeQL
+  gate under "Blocked and waiting".
+- **Per-account scope (`personal` | `work`)** (#338, open `loom:issue`; PR
+  #340, open `loom:ci-failure`, `loom:operator`). Excludes personal accounts
+  from `accounts push`/`export` and clipboard exports while marking them in the
+  popover; held on the CodeQL gate.
+- **Per-account Claude usage-limit resets** (#285, open `loom:building`; PR
+  #334, open `loom:changes-requested`, `loom:ci-failure`, `loom:operator`).
+  Imports a pasted `cedar_ember` reading without storing a web cookie; live
+  verification against a redacted response is tracked in #347 (open,
+  `loom:operator`).
+- **Codex app-server reset credits with per-credit expiry** (#392, open
+  `loom:building`; PR #393, open `loom:ci-failure`, `loom:operator`). Parses
+  `rateLimitResetCredits` and expiry into `ResetAdvisor`; code reviewed on the
+  merits and parked on the advisory CodeQL gate.
+- **Cross-host Codex usage mirroring and persistent per-profile quota
+  containers** (#320, open `loom:building` / PR #321, open
+  `loom:changes-requested`, `loom:ci-failure`, `loom:operator`; PR #356, open
+  `loom:ci-failure`, `loom:operator`).
 
 ## Later
 
-- **Per-account usage-limit resets** (#285). Question first: how may the app
-  read a claude.ai web session at all, given that it stores no cookie today,
-  and which endpoint carries the data? See below.
 - **A linux-arm64 release asset.** Question first: does any host that runs the
   headless daemon need it, or is `--from-source` enough there?
-- **Splitting `SelfTest.swift` and `OAuthPoller.swift`** (about 10,000 and 3,400
-  lines). Question first: does `--filter` (Now item 2) remove most of the pain,
-  and can the split be done without changing any assertion?
+- **Splitting `SelfTest.swift` and `OAuthPoller.swift`** (about 11,000 and
+  3,600 lines). `selftest --list` and `--filter` (#288, closed) now remove the
+  pain of running the full suite while working on one area; the remaining
+  question is whether file navigation or compile-time ergonomics still justify
+  a split without changing any assertion.
 - **A real `lint` step.** `package.json`'s `lint` script is a placeholder.
   Question first: is the toolchain's `swift format lint` acceptable with a
   configuration that needs no mass reformat of the existing sources?
 
 ## Blocked and waiting
 
-- **#285, operator decision.** The issue body ranks three options (a
-  browser-console script with nothing stored, a stored session cookie, or
-  dropping the feature). Endpoint discovery is paused: the 2026-11-13 comment
-  records that an automated browser hit a captcha loop on login.
-- **#249 / PR #250, scope ruling.** The issue asks for pool seats to be
-  discovered; a 2026-10-30 comment on the issue asks that shared-pool seats not
-  be imported unless a denylist is honoured. Those two need reconciling before
-  PR #250 is worth rebasing. The PR also comes from a fork and has been
-  cycling between hold labels (see its 2026-10-17 comment).
-- **#231, needs a specific host.** Live verification of `LoomAccountsCheck`
-  against a populated `accounts check --live` report needs a Swift-capable
-  host with a live database and at least one provisioned Codex profile. The
-  decoder and fixture are covered offline; this is evidence, not code.
-- **#210, deployment state.** See Next; not checkable from this repository.
-- **PR #208, unreviewed since 2026-09-21.** It replaces
-  `.github/dependabot.yml` with Renovate. The current `dependabot.yml` states
-  that an actions-only Dependabot configuration is deliberate, so the PR needs
-  an explicit accept-or-close decision. It carries no review label.
+- **Publishing v2.2.0 (attended maintainer step).** Release prep is on `main`
+  (#287, PR #293 — closed), while the latest published release is still
+  `v2.1.0`. Tagging and publishing requires a maintainer and triggers
+  `publish-linux-release-asset` to attach `llm-monitor-linux-x64`.
+- **CodeQL gate holds on open feature PRs** (PRs #321, #334, #340, #352, #356,
+  #393 — all open with `loom:ci-failure` and `loom:operator`). The repo ruling
+  (#341, closed) makes GitHub's default-setup CodeQL check advisory for
+  `usage.db`, and these PRs are waiting on the organization-level CodeQL
+  rollout / operator recheck.
+- **#249 (open, `loom:operator`).** Held alongside PR #352 (`loom:ci-failure`,
+  `loom:operator`) after replacing closed PR #250.
+- **#347 (open, `loom:operator`).** Needs a redacted live Claude `cedar_ember`
+  reset-credit response from an operator to verify PR #334's offline fixture
+  against real wire data.
+- **#379 (open, `loom:operator`).** Loom config resolver exits 126 once
+  `defaults.json` exceeds 128 KB (`create-pr.sh` stops after push); waiting on
+  operator/upstream handling.
 
 ## Not planned
 
-- **A Linux tray indicator.** #246 was closed as not planned; Linux stays
-  headless and other tools read `ranking.json`.
+- **A Linux tray indicator.** #246 (closed) was closed as not planned; Linux
+  stays headless and other tools read `ranking.json`.
 - **Storing an OpenAI credential.** The 2026-08-15 supersession in
   `docs/spikes/2026-07-30-codex-usage-probe.md` reversed that design; usage is
   read over `codex app-server`.
 - **Calling claude.ai cookie endpoints from the app.** The README's roll-token
-  section keeps those in a browser console; #285 may revisit this, by decision.
+  section keeps those in a browser console; #285 (open, PR #334) keeps that
+  boundary by reading a pasted response rather than storing a session cookie.

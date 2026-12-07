@@ -814,12 +814,13 @@ struct UsagePopoverView: View {
                 SummaryHeaderRow(sortBy: $sortBy, sortDir: $sortDir, visibleProviders: providers)
                 Divider()
 
+                let rows = tabRows
                 ScrollView {
                     // Resolved once per render, not once per row: it sorts
                     // every account, and each row used to ask several times.
                     let menubarAccountId = store.effectivePrimaryAccountId
                     VStack(spacing: 0) {
-                        ForEach(tabRows, id: \.account.id) { item in
+                        ForEach(rows, id: \.account.id) { item in
                             SummaryRow(
                                 account: item.account,
                                 usage: item.usage,
@@ -834,6 +835,14 @@ struct UsagePopoverView: View {
                                 }
                             )
                         }
+                    }
+                }
+                if case .provider(let provider) = selectedTab {
+                    Divider()
+                    SummaryTotalRow(headroom: ProviderPoolSummary.totalHeadroom(
+                        rows: rows, tokenStatuses: tokenStatusByAccount, pollInterval: oauthPoller.pollInterval
+                    ), provider: provider) {
+                        ChartWindowController.showTotal(for: provider, store: store)
                     }
                 }
             }
@@ -1014,14 +1023,14 @@ struct UsagePopoverView: View {
     /// only** — its email, provider, and home label — so the destination host
     /// can name the identity it is missing (#135).
     private func copyAccounts() {
-        // `exportAccountsEnv` returns nil only when there is truly nothing to
-        // report: the store is empty, or every credential is inactive for a
-        // reason unrelated to being a Codex identity. A Codex-only host still
-        // gets a non-nil result (count 0, identityOnly > 0) so its status
-        // message can name what was copied instead of reading a bare,
-        // misleading "Nothing to copy" (#129).
-        guard let (env, count, identityOnly) = oauthPoller.exportAccountsEnv() else {
+        guard let (env, count, identityOnly, skippedPersonal) = oauthPoller.exportAccountsEnv() else {
             flashTransferStatus("Nothing to copy")
+            return
+        }
+
+        let skipped = skippedPersonal == 0 ? "" : " · skipped \(skippedPersonal) personal"
+        guard !env.isEmpty else {
+            flashTransferStatus("Nothing to copy\(skipped)")
             return
         }
 
@@ -1034,9 +1043,9 @@ struct UsagePopoverView: View {
             ? ""
             : " + \(identityOnly) Codex \(identityOnly == 1 ? "identity" : "identities") (no credential)"
         if count == 0 {
-            flashTransferStatus("Copied \(identityOnly) Codex \(identityOnly == 1 ? "identity" : "identities") (no credentials — provision each host)")
+            flashTransferStatus("Copied \(identityOnly) Codex \(identityOnly == 1 ? "identity" : "identities") (no credentials — provision each host)\(skipped)")
         } else {
-            flashTransferStatus("Copied \(count) account\(count == 1 ? "" : "s")\(identityNote)")
+            flashTransferStatus("Copied \(count) account\(count == 1 ? "" : "s")\(identityNote)\(skipped)")
         }
     }
 
@@ -1078,18 +1087,19 @@ struct UsagePopoverView: View {
                 // silently unregisters a working, provisioned home — a
                 // destructive act the operator never asked for, to undo work
                 // (`codex provision`) that can only be redone interactively.
-                let providersInPaste = Set(results.filter { !$0.identityOnly }.map { $0.provider })
-                let pastedEmailsByProvider = Dictionary(grouping: results, by: { $0.provider })
-                    .mapValues { Set($0.map { $0.email.lowercased() }) }
-                let toRemove = store.accounts.filter { account in
-                    guard providersInPaste.contains(account.provider) else { return false }
-                    let pastedEmails = pastedEmailsByProvider[account.provider] ?? []
-                    return !pastedEmails.contains((account.email ?? "").lowercased())
+                //
+                // **Personal accounts (#338) are never removed**: Copy omits
+                // them, so their absence from a paste is not a request to
+                // delete them (see `PasteReplacement`).
+                let candidates = PasteReplacement.accountsToRemove(from: store.accounts, results: results)
+                var removed = 0
+                for account in candidates {
+                    if store.deleteAccount(accountId: account.id, preservingPersonal: true) {
+                        removed += 1
+                    }
                 }
-                for account in toRemove { removeAccount(account) }
-                if !toRemove.isEmpty { store.loadFromDatabase() }
 
-                let removedNote = toRemove.isEmpty ? "" : " · removed \(toRemove.count)"
+                let removedNote = removed == 0 ? "" : " · removed \(removed)"
                 flashTransferStatus("Imported \(ok) of \(results.count)\(removedNote)")
             }
         }
@@ -1102,6 +1112,46 @@ struct UsagePopoverView: View {
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             await MainActor.run { transferStatus = nil }
         }
+    }
+}
+
+private struct SummaryTotalRow: View {
+    let headroom: Int?
+    let provider: AccountProvider
+    let openChart: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Color.clear.frame(width: SummaryColumns.radio, height: 1)
+            Text("Total")
+                .frame(width: SummaryColumns.account, alignment: .leading)
+            Text(headroom.map(String.init) ?? "—")
+                .monospacedDigit()
+                .frame(width: SummaryColumns.headroom, alignment: .trailing)
+                .help("Sum of the displayed headroom scores")
+            Spacer(minLength: 0)
+            HistoryButton(label: "Open \(provider.displayName) total usage history", action: openChart)
+        }
+        .font(.caption.bold())
+        .padding(.horizontal, SummaryColumns.horizontalPadding)
+        .padding(.vertical, 6)
+    }
+}
+
+private struct HistoryButton: View {
+    let label: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chart.line.uptrend.xyaxis")
+                .foregroundColor(.accentColor)
+        }
+        .buttonStyle(.plain)
+        .frame(width: SummaryColumns.chart)
+        .accessibilityLabel(label)
+        .help(label)
+        .pointerCursorOnHover()
     }
 }
 
@@ -1407,7 +1457,8 @@ struct SummaryRow: View {
     /// An absent identity (#135) is included on the same principle: it has no
     /// reading at all, and must never present one.
     private var displayUsage: UsageRecord? {
-        (isDrifted || isStale || isAbsent) ? nil : usage
+        AccountFreshness.displayUsage(for: account, usage: usage, tokenStatus: tokenStatus,
+                                      pollInterval: oauthPoller.pollInterval)
     }
 
     /// Data age in seconds (nil if no usage data)
@@ -1439,13 +1490,16 @@ struct SummaryRow: View {
     private var freshnessLabel: String {
         if isAbsent { return "Not provisioned on this host — nothing has ever been polled" }
         guard let age = dataAge else { return "No data" }
-        if isDrifted { return tokenStatusHelp }
+        // A reading mirrored from a peer (#320) names its origin, wherever the
+        // freshness itself is reported — the numbers are not this host's own.
+        let peerSuffix = usage?.peerHost.map { " · via \($0)" } ?? ""
+        if isDrifted { return tokenStatusHelp + peerSuffix }
         let interval = oauthPoller.pollInterval
-        if age < interval { return "Fresh (\(Int(age / 60)) min)" }
+        if age < interval { return "Fresh (\(Int(age / 60)) min)" + peerSuffix }
         if age < AccountFreshness.staleThreshold(pollInterval: interval) {
-            return "Aging (\(Int(age / 60)) min) — as of \(asOfTimeString)"
+            return "Aging (\(Int(age / 60)) min) — as of \(asOfTimeString)" + peerSuffix
         }
-        return "Stale — as of \(asOfTimeString)"
+        return "Stale — as of \(asOfTimeString)" + peerSuffix
     }
 
     /// One line explaining a row that has no current figures to show, laid
@@ -1460,7 +1514,11 @@ struct SummaryRow: View {
         if let usage {
             guard isStale else { return nil }
             let since = "Last reading \(Self.idleSinceFormatter.string(from: usage.timestamp))"
-            return reason.map { "\(since) · \($0)" } ?? since
+            var parts: [String] = []
+            // A mirrored reading keeps its origin even once stale (#320).
+            if let host = usage.peerHost { parts.append("via \(host)") }
+            if let reason { parts.append(reason) }
+            return parts.isEmpty ? since : since + " · " + parts.joined(separator: " · ")
         }
         // Never read at all. Only worth a line when there is a reason to give.
         return reason.map { "No reading yet · \($0)" }
@@ -1601,6 +1659,15 @@ struct SummaryRow: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .foregroundColor(isAbsent ? .secondary : .primary)
+                        if account.scope == .personal {
+                            Text("Personal")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 4)
+                                .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                                .fixedSize()
+                                .help("Skipped by Copy and by default when syncing accounts")
+                        }
                         if isAbsent {
                             AbsentBadge()
                         }
@@ -1670,7 +1737,8 @@ struct SummaryRow: View {
                 // apply to the weekly window, and every other provider's
                 // readings carry no counts, so the suffix never appears there.
                 percentText(displayUsage?.rateLimit.weekly?.usedPercent,
-                            resetCount: displayUsage?.resetCredits?.availableCount)
+                            resetCount: displayUsage.flatMap { ResetAdvisor.resets(for: $0, now: Date()).count },
+                            resetHelp: displayUsage?.claudeResets.map { ClaudeResetCredits.summaryLine($0) })
                     .frame(width: SummaryColumns.percent, alignment: .trailing)
 
                 if SummaryColumns.shows(.premium, among: visibleProviders) {
@@ -1703,14 +1771,7 @@ struct SummaryRow: View {
                 .frame(width: SummaryColumns.dot)
 
             // History column — opens the detailed chart window
-            Button(action: openChart) {
-                Image(systemName: "chart.line.uptrend.xyaxis")
-                    .foregroundColor(.accentColor)
-            }
-            .buttonStyle(.plain)
-            .frame(width: SummaryColumns.chart)
-            .help("Open usage history")
-            .pointerCursorOnHover()
+            HistoryButton(label: "Open usage history", action: openChart)
         }
         .font(.caption)
         .padding(.horizontal, SummaryColumns.horizontalPadding)
@@ -1807,7 +1868,7 @@ struct SummaryRow: View {
     /// unknown and 0 render the bare percentage, so the fixed-width column
     /// (and the row) never widens for them.
     @ViewBuilder
-    private func percentText(_ value: Double?, resetCount: Int? = nil) -> some View {
+    private func percentText(_ value: Double?, resetCount: Int? = nil, resetHelp: String? = nil) -> some View {
         if let pct = value {
             if let count = resetCount, count > 0 {
                 HStack(spacing: 2) {
@@ -1818,7 +1879,7 @@ struct SummaryRow: View {
                         .foregroundColor(.secondary)
                 }
                 .lineLimit(1)
-                .help("\(count) unused rate-limit reset\(count == 1 ? "" : "s") available")
+                .help(resetHelp ?? "\(count) unused rate-limit reset\(count == 1 ? "" : "s") available")
             } else {
                 Text("\(Int(pct))%")
                     .foregroundColor(PercentSeverity(percent: pct).color)

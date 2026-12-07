@@ -36,6 +36,113 @@ enum SubprocessIO {
     /// thread-safe, so this is a no-op after the first call.
     static func ignoreSIGPIPE() { _ = sigpipeIgnored }
 
+    /// What a finished (or abandoned) child left behind.
+    struct Captured: Sendable {
+        /// The exit status, or nil when the child was killed at the deadline.
+        let status: Int32?
+        let stdout: Data
+        let stderr: Data
+        var succeeded: Bool { status == 0 }
+    }
+
+    /// Run one short-lived tool to completion and capture both streams — the
+    /// spawn/drain/deadline loop a one-shot helper call needs, spelled once.
+    /// `input`, when given, is written to the child's stdin and the pipe
+    /// closed; otherwise stdin is `/dev/null`. Nil only when nothing could be
+    /// spawned. Suspends on `Task.sleep` rather than `waitUntilExit()` (which
+    /// hangs off the main thread), and a child still running at `timeout`
+    /// takes SIGTERM then SIGKILL and comes back with a nil status.
+    ///
+    /// A descendant can inherit the output pipes and hold them open long after
+    /// the child itself is gone. `drainTimeout` bounds the wait for each
+    /// stream to close; whatever was read by then is returned (#358).
+    static func runCapturing(
+        executable: String,
+        arguments: [String],
+        input: Data? = nil,
+        timeout: TimeInterval,
+        drainTimeout: TimeInterval = 5
+    ) async -> Captured? {
+        ignoreSIGPIPE()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        let inPipe = input == nil ? nil : Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        process.standardInput = inPipe ?? FileHandle.nullDevice
+        let outDrain = PipeDrain(outPipe.fileHandleForReading)
+        let errDrain = PipeDrain(errPipe.fileHandleForReading)
+        do {
+            try process.run()
+        } catch {
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForWriting.close()
+            await outDrain.finishAndClose(timeout: 1)
+            await errDrain.finishAndClose(timeout: 1)
+            return nil
+        }
+        if let input = input, let inPipe = inPipe {
+            // EPIPE (the child exited without reading) is the child's failure
+            // to report through its status, not ours to throw.
+            try? inPipe.fileHandleForWriting.write(contentsOf: input)
+            try? inPipe.fileHandleForWriting.close()
+        }
+        var status: Int32?
+        let deadline = Date().addingTimeInterval(timeout)
+        while status == nil {
+            status = childExitStatusIfExited(process)
+            if status == nil, Date() >= deadline {
+                process.terminate()
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if childExitStatusIfExited(process) == nil { kill(process.processIdentifier, SIGKILL) }
+                break
+            }
+            if status == nil { try? await Task.sleep(nanoseconds: 50_000_000) }
+        }
+        await outDrain.finishAndClose(timeout: drainTimeout)
+        await errDrain.finishAndClose(timeout: drainTimeout)
+        // An unfinished drain means a descendant still holds the pipe; what
+        // was read so far is all there is to report (#234), and taking it
+        // must not wait again.
+        let stdout = outDrain.waitForEOF(timeout: 0).data
+        let stderr = errDrain.waitForEOF(timeout: 0).data
+        return Captured(status: status, stdout: stdout, stderr: stderr)
+    }
+
+    /// The child's own exit status once it has exited, or nil while it runs.
+    ///
+    /// On Linux, `Process.isRunning` stays true until every descendant that
+    /// inherited the child's launch socket is gone — Foundation reaps only
+    /// then — so a child that left one behind looked alive to the timeout
+    /// loop, which held the call until the descendant exited (#358). The
+    /// child is therefore asked directly: `waitid` with `WNOWAIT` reports the
+    /// status without reaping (Foundation still does that, later) and
+    /// `WNOHANG` keeps the poll non-blocking. Elsewhere `Process` already
+    /// tracks the child itself. A status for a signalled death is the signal
+    /// number, which is also what `terminationStatus` reports.
+    private static func childExitStatusIfExited(_ process: Process) -> Int32? {
+        #if canImport(Glibc)
+        var info = siginfo_t()
+        let options = WEXITED | WNOWAIT | WNOHANG
+        var result = waitid(P_PID, id_t(process.processIdentifier), &info, options)
+        while result == -1, errno == EINTR {
+            result = waitid(P_PID, id_t(process.processIdentifier), &info, options)
+        }
+        if result == 0 {
+            // glibc exposes `si_pid` and `si_status` only as macros over this
+            // union member, which Swift cannot see.
+            let child = info._sifields._sigchld
+            return child.si_pid == 0 ? nil : child.si_status
+        }
+        #endif
+        // Foundation's own answer: elsewhere it tracks the child itself, and
+        // on Linux this is reached only once it has reaped the child.
+        return process.isRunning ? nil : process.terminationStatus
+    }
+
     private static let sigpipeIgnored: Bool = {
         signal(SIGPIPE, SIG_IGN)
         return true

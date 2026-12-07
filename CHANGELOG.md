@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and an orange marker on the menu-bar percentage. Unknown reset data reads
   "resets: unknown" in `accounts list`, never 0; the popover row shows only the
   actionable badges, not the unknown case.
+- **Loom Codex profiles created while the monitor runs are registered
+  automatically** (#368, #371). Each usage poll tick now discovers new profile
+  directories under the Loom profile root without a relaunch or `codex list`,
+  and guards registration so an account id whose row already owns another home
+  no longer takes over that row.
 
 ### Changed
 
@@ -49,6 +54,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`accounts list` and `ranking.json` now count a 100%-used Codex window as
+  exhausted** (#367, #370). A Codex snapshot whose weekly window reached 100%
+  without an explicit status string was exported as `available` and tallied
+  usable while the popover counted it exhausted; export status classification
+  now treats any stored window at its cap as spent.
+- **The popover pool tally now honours archived provider rejections below
+  100%** (#372, #373). A seat rejected by the provider before its usage reached
+  100% was still counted usable in the popover while `accounts list` and
+  `ranking.json` marked it exhausted or rate-limited; the popover now reads the
+  archived status verdicts with the same precedence.
 - **Linux container builds no longer leave a root-owned `.build/`** (#343).
   `install-linux.sh --from-source` and the README recipe build as the invoking
   user from `scripts/Dockerfile.swift-linux`.
@@ -61,6 +76,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The latest reading no longer shows 0% right after a reset** (#310, #311).
   The synthetic reset row could share a timestamp with the real row and win the
   "newest row" read; reads now tie-break on insertion order.
+- **`install-linux.sh --from-release` now refuses non-`x86_64` hosts before
+  downloading** (#289, #294). Running `--from-release` on `arm64`/`aarch64` now
+  exits immediately naming the host architecture and pointing at `--from-source`
+  or `--binary` instead of installing an incompatible `x86_64` binary.
 
 ## [2.2.0] - 2026-11-14
 

@@ -24,7 +24,13 @@ OAuth tokens you provide, and renders the data locally on your Mac.
   90%, red above 95%.
 - **Summary table popover.** All accounts at a glance: session %, weekly %,
   reset times, data freshness, token health, and a one-click chart launcher
-  per row.
+  per row. Each provider tab has a **Total** row pinned beneath
+  the sortable accounts. Its headroom is the sum of the displayed scores.
+  Its chart shows cumulative weekly quota consumed across those accounts over
+  the last seven days (100 points per full weekly allowance), alongside hourly
+  billable tokens. Resets preserve the running total. Token
+  records use their mapped account’s provider when available, then a
+  recognizable model family.
 - **Headroom score** (0–100). A single number — `100 − max(session %,
   weekly %)` — answering "which account should I be using". Default sort.
 - **Click any column header to sort.** Account, Headroom, percents, reset
@@ -203,28 +209,182 @@ creates the placeholder if it isn't there and does nothing at all if it is
 (including after the identity has actually been provisioned), so it is safe to
 keep in a shared master list across the whole fleet.
 
-### Loom Codex Profiles (read-only)
+### Loom Codex Profiles
 
 If this host runs Loom, every profile in `~/.loom/codex-profiles/<name>`
 (or `$LOOM_CODEX_PROFILE_ROOT`) appears automatically as an OpenAI account.
 There is nothing to register.
 
-These homes belong to Loom's session containers, which serialize OpenAI's
-rotating refresh token. So llm-monitor **never runs `codex` against them and
-never reads their credentials**. It reads only the rate-limit snapshot Codex
-records in each profile's `sessions/**/rollout-*.jsonl` during normal use.
+Loom owns these profiles and manages their rotating credentials. LLM Monitor
+reads the rate-limit snapshot Codex records in `sessions/**/rollout-*.jsonl`
+and a live reading from `loom-daemon accounts check --live`. For a
+session-managed profile, Loom takes that live reading inside the account’s
+Docker container. If you enable quota containers, LLM Monitor can also read
+quota for profiles that have no Loom session container. The newest usable
+observation wins.
 
 Snapshots have trade-offs:
 
-- **A reading is only as fresh as the account's last Codex turn.** It is
-  stamped with when Codex recorded it, so an idle profile shows as stale
-  rather than current.
+- **A rollout snapshot is as fresh as the last Codex turn.** An idle
+  profile can still have a current reading from a successful live check.
 - **Expired windows are dropped.** Once a window's reset time has passed, the
   reading shows as unknown rather than as its old percentage.
 - **Registration is refused.** `codex add --home` rejects a profile path; a
   profile needs no registration.
 
-`llm-monitor codex list` shows each profile's latest snapshot and its age.
+`llm-monitor codex list` shows each profile's newest current reading (from
+rollout logs or the database), its age, and its source, without probing the
+home.
+
+#### Optional quota containers
+
+Set `LLM_MONITOR_CODEX_QUOTA_CONTAINER=1` in LLM Monitor's environment to
+enable this fallback. It is off by default. On a host that uses Loom without
+session containers, a profile's rollout snapshot can go stale while it is idle.
+With the fallback enabled, LLM Monitor keeps one small quota container for
+each logged-in profile whose Loom session container is absent.
+
+```bash
+docker run -d --init --restart unless-stopped \
+  --name llm-monitor-codex-quota-<profile> \
+  --label "llm-monitor.quota-owner=$(cat ~/.llm-monitor/codex-quota-owner)" \
+  --label "llm-monitor.codex-home=$HOME/.loom/codex-profiles/<profile>" \
+  --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+  --read-only --tmpfs /tmp -e HOME=/tmp -e CODEX_HOME=/codex-home \
+  -v ~/.loom/codex-profiles/<profile>:/codex-home \
+  llm-monitor-codex-quota:<codex version> sleep infinity
+```
+
+The container only idles (a few MB of memory) and comes back by itself after
+a reboot. On the 10-minute usage cadence the app runs
+`docker exec -i <id> codex -s read-only -a never app-server` in it, asks for
+the account's rate limits over stdio, and `codex` exits. Each cycle the app
+manages containers bearing its installation ID, quota name prefix and home label.
+The ID is generated on first use and saved beside `usage.db` in `codex-quota-owner`.
+When copying a data directory for a second installation, omit the ID file so
+the copy gets its own ID. The monitor starts stopped containers, replaces ones
+whose image or mount has changed, and removes ones whose profiles are gone.
+If another installation or an older container without an owner ID holds the
+name, the profile uses the other quota sources. To retire an older container, verify its profile mount and owner
+manually before removing it by ID.
+
+- **It needs Docker** (or a compatible CLI named `docker`) reachable by the
+  app. `LLM_MONITOR_DOCKER_BIN` names a nonstandard binary. Without one the
+  feature is silently off.
+- **The image is built automatically** the first time it is missing: Alpine,
+  CA certificates and the static Codex release binary, nothing else. The
+  build downloads the Codex release from GitHub and checks it against the
+  SHA-256 pinned in the app before extracting it, so a corrupt or tampered
+  download fails the build. A failed build, a network error for example, is
+  retried after 30 minutes, then with the wait doubling up to six hours;
+  each failure is a line in `debug.log`. Set
+  `LLM_MONITOR_CODEX_QUOTA_IMAGE` to run an image of your own that has
+  `codex` on its `PATH`; that image is never built by the app. The image may
+  be a tag or a digest reference. An existing quota container is kept while it
+  was created from the same reference and replaced when the reference or the
+  profile home changes.
+- **A Loom session reserves its profile even while stopped.** If
+  `docker ps -a` lists either `loom-codex-session-<profile>` or the container
+  named in the profile’s `.session-managed.json`, LLM Monitor leaves that
+  profile and its quota container alone. The app checks both names again
+  immediately before each probe. If the listing fails or an existing marker
+  cannot be read, the probe is skipped. If two registered homes map to the
+  same quota container name, both use the other quota sources and the shared
+  container is left alone.
+- **The whole profile directory is mounted read-write, on purpose.** Codex
+  saves a refreshed login by renaming a new `auth.json` into place under a
+  lock file in the same directory. Mounting only `auth.json` would make that
+  save fail after the refresh token had already been rotated. LLM Monitor
+  reads the account ID from `auth.json` to identify the login. Only containerized
+  Codex uses the login tokens on this path. The monitor checks the login and
+  reported identity before writing quota or plan, and drops windows whose
+  reset time has passed, including when it reuses a cached observation. Codex
+  also updates its own state files in the profile while it runs.
+- To disable the fallback, unset `LLM_MONITOR_CODEX_QUOTA_CONTAINER` and
+  restart LLM Monitor. Existing quota containers stay in place. To remove them by ID, run
+
+  ```sh
+  owner=$(cat ~/.llm-monitor/codex-quota-owner) && [ -n "$owner" ] &&
+    docker ps -a --no-trunc --filter 'name=^/llm-monitor-codex-quota-' \
+      --filter "label=llm-monitor.quota-owner=$owner" \
+      --format '{{if .Label "llm-monitor.codex-home"}}{{.ID}}{{end}}' |
+    while read -r id; do
+      [ -z "$id" ] || docker rm -f "$id"
+    done
+  ```
+
+`debug.log` reports how many profiles were measured, and names (never paths)
+for any profile that could not be.
+
+#### Docker setup for live Codex quota
+
+Run the following on the same host and as the same user that runs LLM Monitor.
+On macOS, start Docker Desktop (or your Docker-compatible runtime). From the
+repository you want the session to use, check the Docker server and Loom’s
+machine-level account registry.
+
+```bash
+docker info --format '{{.ServerVersion}}'
+registry="${LOOM_SHARED_ACCOUNTS_ROOT:-$HOME}"
+loom-daemon accounts list --provider codex --workspace "$registry"
+```
+
+Choose the short name of an existing Codex profile. For a new account, run
+`loom-daemon accounts add codex NAME --device-auth --workspace "$registry"`
+and finish the login. Start the owning session and verify its quota report.
+Replace `my-codex` with the profile name.
+
+```bash
+profile=my-codex
+loom-daemon accounts session start "$profile" --workspace "$registry" --mount-workspace "$PWD"
+loom-daemon accounts session status "$profile" --workspace "$registry"
+loom-daemon accounts check --provider codex --live --json --workspace "$registry"
+```
+
+A numeric `7d_utilization` or `5h_utilization` means Loom measured that
+window. A value of `0` is a valid reading. For `session_unavailable`, check
+that Docker is reachable and the named session is running. For
+`not_logged_in`, reauthenticate the profile with Loom. If the shell check
+works but the menu bar stays stale, verify that the launched app can find
+`loom-daemon` and that its child process can find the Docker CLI. A
+Finder-launched app can have a different `PATH` from your terminal. The app
+accepts `LLM_MONITOR_LOOM_DAEMON_BIN` for a nonstandard Loom install.
+To test the shell environment on macOS, quit the menu bar app, run
+`/Applications/LLMMonitor.app/Contents/MacOS/LLMMonitor` from the terminal
+where the check succeeded, and compare freshness after the next poll.
+
+The live check supplies **quota utilization and reset times**. The hourly
+token plot uses counters from the transcript importer. A successful live
+check can therefore populate the quota chart while token history stays empty.
+
+#### Seeing readings from hosts that still run Codex (peers)
+
+A snapshot is only as fresh as its host's last Codex turn. When the accounts
+move — the profiles stay on a Mac while the work happens on Linux workers,
+say — this host's readings go stale even though the pool itself is fine. The
+fix is read-only mirroring from peers over the existing ssh channel (#320).
+
+Name the peers in `~/.llm-monitor/codex-peers.txt` beside the database (one
+ssh host per line, `#` comments; per-host ssh tuning goes through
+`~/.ssh/config` aliases), or set `LLM_MONITOR_CODEX_PEERS="worker-1
+worker-2"`. The list is empty by default, so nothing changes for a host that
+never configures it. Once a poll cycle, llm-monitor asks each peer for its
+Codex readings with one read-only command — `'llm-monitor' codex readings`
+— and joins them by Loom profile name. **Only derived readings cross the
+channel** (profile name, windows, reset instants, observed-at): no
+credential, no `auth.json` content, no home path, and never `accounts
+export`'s plaintext-token bundle. Nothing is written to the peer, and every
+failure — peer unreachable, no ssh, timeout, undecodable output — falls back
+silently to the local sources.
+
+A peer's reading wins only when it is **newer** than this host's own, and
+only when it actually measured something — the same newer-wins rule the
+local live check follows. The row is written with the peer's own timestamp
+and records which host it came from: `codex list` prints the origin beside
+the age (`… as of 3h ago · via worker-3`), and the popover's freshness
+tooltip names it the same way. A profile with no local activity and no peer
+reading shows as *inactive on this host* rather than "usage unknown" — the
+numbers aren't unknowable, they just live somewhere else.
 
 ### Adding an OpenAI (Codex) Account
 
@@ -337,10 +497,13 @@ llm-monitor codex list
 #   → llm-monitor codex add --home <path>
 ```
 
-An account whose latest `wham/usage` reading carried reset credits also prints
-an unused-reset line, e.g. `  → 1 unused limit reset` (with `· limit reached —
-1 applicable now` appended when the account is cut off and a reset is
-spendable). Accounts whose readings carry no reset credits print nothing extra.
+An account whose latest reading carried reset credits — from `wham/usage` or
+from `codex app-server` (codex-cli 0.171+, whose reply also carries each
+credit's own expiry) — also prints an unused-reset line, e.g.
+`  → 1 unused limit reset` (with `· limit reached — 1 applicable now` appended
+when the account is cut off and a reset is spendable; that marker is
+`wham/usage`-only, since the `app-server` reply reports no applicable count).
+Accounts whose readings carry no reset credits print nothing extra.
 
 `list` reports each home's live state: **logged in**, **needs login** (the home
 exists but `codex login` hasn't been run in it), **home missing** (the directory
@@ -608,6 +771,29 @@ Both authenticate with the **claude.ai web session cookie**
 browser console on a logged-in claude.ai page, never from the app itself.
 Minting can't be automated either: `claude setup-token` requires interactive
 browser OAuth.
+
+#### Limit resets (`cedar_ember`, undocumented)
+
+Per-account limit resets come from the same usage call the claude.ai Usage
+page makes, with one extra query parameter (undocumented; observed
+2026-11-17, not guaranteed stable):
+
+- `GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1` with
+  `Authorization: Bearer <token>` and `anthropic-beta: oauth-2025-04-20`
+  (the claude.ai form, `GET https://claude.ai/api/organizations/{org}/usage?cedar_ember=1`,
+  is from a public report and unverified here).
+- Fields used: `cedar_ember.grants[]` with `id`, `label`, `type`
+  (`weekly`/`full`), `resets_left`, `resets_total`, `ends_at`, `usable_now`,
+  `clears[]`. Without the parameter `cedar_ember` is `null`.
+- A fleet **setup token** gets `403 OAuth token does not meet scope
+  requirement user:profile`; only a full `claude` login token works.
+
+The app never calls either endpoint and never spends a reset. Paste a saved
+body in by hand: `llm-monitor claude resets import --account <id|email> body.json`
+(or `-` for stdin). Only the grant fields above are stored. `accounts list`
+(`--json` too), `ranking.json` (`reset_credits`/`reset_advice`) and the popover
+show the count, scope and expiry with the paste's age, labelled stale when
+old; an account with no import reads `resets: unknown`.
 
 The script is defensive about known flakiness: it re-lists live tokens between
 revoke rounds and retries stragglers for up to 10 rounds, and a 403 on the
@@ -977,6 +1163,27 @@ llm-monitor accounts push worker-1 --then-loom
 llm-monitor accounts pull mac-studio
 ```
 
+Accounts start with **work** scope. To keep an account on this host, set its
+scope to **personal** using its full email address or account ID. Use the ID
+when several accounts share an email address.
+
+```bash
+llm-monitor accounts scope me@example.com personal
+llm-monitor accounts list
+llm-monitor accounts scope me@example.com work
+```
+
+Personal accounts still poll normally and show a **Personal** badge in the
+popover. `accounts export`, `push`, and the source of a `pull` skip them by
+default and name them on stderr. Pass `--include-personal` to any of those
+three commands to include eligible personal accounts for that transfer.
+Codex accounts remain host-local. Popover **Copy Accounts** always skips
+personal accounts, including Codex identities, and reports how many it skipped.
+
+Scope stays on the host where you set it. A newly imported account starts as
+work, and an existing account keeps its local scope. Marking an account personal
+leaves copies already sent to other hosts in place.
+
 - **Nothing is written to disk on either side.** `push` serializes the bundle
   in memory and streams it into `accounts import -` on the destination over
   the ssh channel; `pull` is the same channel in reverse. There is no
@@ -1134,16 +1341,21 @@ atomically, so a reader never sees a partial document.
   for that identity" (`blocked` + `absent`), which is what makes a fleet-wide
   "who is missing which account?" view possible at all. `schema` stays **1**.
 - **`reset_credits` is new and additive (#298).** The unused limit resets a
-  Codex subscription carries, read from the latest `wham/usage` reading's
-  `rate_limit_reset_credits` object. `available_count` is how many unused
-  resets the account holds; `applicable_available_count` is how many could be
-  spent right now (0 while no limit has been reached). The object appears only
-  when the latest reading carried it, and each count is omitted when unknown —
-  absence always means **unknown**, never 0. Anthropic accounts and Codex
-  readings taken through `codex app-server` or rollout snapshots never carry
-  the object, so they simply omit it. The interpretation is unverified (no
-  reset has actually been spent to confirm it), so treat the numbers as "unused
-  resets on the account", nothing stronger. `schema` stays **1**.
+  Codex subscription carries, read from the latest reading. Two shapes feed
+  it: `wham/usage`'s `rate_limit_reset_credits` object, and — on codex-cli
+  0.171+ — `codex app-server`'s `account/rateLimits/read` reply, whose
+  `rateLimitResetCredits` object lists each credit with its own `status` and
+  `expiresAt` (#392). `available_count` is how many unused resets the account
+  holds (both shapes); `applicable_available_count` is how many could be spent
+  right now (0 while no limit has been reached) and appears only for the
+  `wham/usage` shape, which is the only one that reports it. The object
+  appears only when the latest reading carried it, and each count is omitted
+  when unknown — absence always means **unknown**, never 0. Anthropic accounts
+  and Codex readings taken through rollout snapshots or loom-daemon's live
+  check never carry the object, so they simply omit it. The interpretation is
+  unverified (no reset has actually been spent to confirm it), so treat the
+  numbers as "unused resets on the account", nothing stronger. `schema` stays
+  **1**.
 - Accounts with a `NULL` email are still excluded entirely; `email` remains the
   sole join key, and it is not unique across providers — one person's Anthropic
   and OpenAI accounts can share an address, distinguished by `provider`.
@@ -1152,8 +1364,13 @@ atomically, so a reader never sees a partial document.
 - **`reset_advice` is new and additive (#303).**
   `{ "state": "use_now" | "expiring" | "expires_soon", "reason": "…", "expires_at": "…Z" }`,
   present only when there is something to advise; `expires_at` only when the
-  reading reports the reset's own expiry. It is read-only advice: the app never
-  spends a reset. `schema` stays **1**.
+  reading reports the reset's own expiry — a `codex app-server` credit does
+  (#392), the `wham/usage` shape does not. For the `app-server` shape, which
+  reports no applicable count, a reported `availableCount` above zero **and**
+  an `available` credit whose expiry is still in the future are both required
+  to read it as usable now (a zero or missing count advises nothing); that is this app's reading of the
+  provider's own status word, unverified by spending one. It is read-only
+  advice: the app never spends a reset. `schema` stays **1**.
 
 ## Transcript Token Ingest (`tokens sync`)
 

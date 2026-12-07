@@ -102,12 +102,13 @@ import Foundation
 /// spends resets by hand; nothing in this app calls anything that spends one.
 ///
 /// The key is **omitted entirely** when the advice is `none` or the reading
-/// carries no reset-credit data at all (unknown — e.g. an `app-server` or
-/// rollout reading, a non-OpenAI account until its feed lands) — absence is
+/// carries no reset-credit data at all (unknown — e.g. a rollout / loom-live
+/// reading, a non-OpenAI account until its feed lands) — absence is
 /// "nothing to advise" or "unknown", never 0. `expires_at` is present only
-/// when the reading reports the reset's own expiry (Codex reports none, so
-/// until the Claude feed (#285) lands it never appears). Additive within
-/// schema 1 like every other optional key here.
+/// when the reading reports the reset's own expiry: a `codex app-server`
+/// credit carries one (#392), the `wham/usage` shape does not, and the Claude
+/// feed (#285) will. Additive within schema 1 like every other optional key
+/// here.
 enum RankingExporter {
     static let schemaVersion = 1
 
@@ -243,9 +244,10 @@ enum RankingExporter {
             // popover's provider tabs and `accounts list` print, over every
             // configured account, never a recount. Each account's status is
             // the exported status itself.
+            let now = Date()
             var poolInputs: [PoolAccountInput] = []
             for row in accountRows {
-                let reading = statusReading(db: db, accountId: row.id)
+                let reading = statusReading(db: db, accountId: row.id, provider: row.provider, now: now)
                 poolInputs.append(PoolAccountInput(
                     account: Account(
                         id: row.id,
@@ -271,7 +273,8 @@ enum RankingExporter {
                 if let obj = buildAccount(db: db, accountId: row.id, email: email,
                                           plan: row.plan, provider: row.provider,
                                           isAbsent: row.isAbsent,
-                                          pool: ResetAdvisor.Pool(tally: poolTallies[row.provider])) {
+                                          pool: ResetAdvisor.Pool(tally: poolTallies[row.provider]),
+                                          now: now) {
                     accountObjects.append(obj)
                 }
             }
@@ -307,7 +310,8 @@ enum RankingExporter {
         plan: String?,
         provider: AccountProvider,
         isAbsent: Bool = false,
-        pool: ResetAdvisor.Pool
+        pool: ResetAdvisor.Pool,
+        now: Date = Date()
     ) -> [String: Any]? {
         // `provider` is emitted unconditionally (never omitted) so a consumer
         // can rely on its presence rather than defaulting per-account; rows that
@@ -328,7 +332,7 @@ enum RankingExporter {
         // Latest real (non-synthetic) usage reading for this account, and the
         // status derived from it — one shared implementation with
         // `accounts list` (#297).
-        let reading = RankingExporter.statusReading(db: db, accountId: accountId)
+        let reading = RankingExporter.statusReading(db: db, accountId: accountId, provider: provider, now: now)
 
         obj["status"] = reading.status
 
@@ -344,13 +348,16 @@ enum RankingExporter {
         if let w = normalizedISO(reading.weeklyReset) { resets["7d"] = w }
         if !resets.isEmpty { obj["resets"] = resets }
 
-        // reset_credits (#298): the unused Codex limit resets the latest
-        // reading carried (`wham/usage`'s `rate_limit_reset_credits`, archived
-        // verbatim in `raw_data`). Additive within schema 1 on the same
-        // reasoning as `absent`: the object is omitted entirely when the
-        // reading carries none, and each count omitted when unknown — absence
-        // is "unknown", never 0. Non-OpenAI and `app-server`/rollout readings
-        // never carry the object, so they simply omit it.
+        // reset_credits (#298, #392): the unused Codex limit resets the
+        // latest reading carried, archived verbatim in `raw_data` —
+        // `wham/usage`'s `rate_limit_reset_credits` (both counts) or
+        // `codex app-server`'s `rateLimitResetCredits` (count only; that
+        // shape reports no applicable count). Additive within schema 1 on
+        // the same reasoning as `absent`: the object is omitted entirely
+        // when the reading carries none, and each count omitted when
+        // unknown — absence is "unknown", never 0. Non-OpenAI and
+        // rollout/loom-live readings never carry the object, so they simply
+        // omit it.
         if let credits = reading.resetCredits {
             var resetCredits: [String: Any] = [:]
             if let available = credits.availableCount { resetCredits["available_count"] = available }
@@ -358,6 +365,26 @@ enum RankingExporter {
                 resetCredits["applicable_available_count"] = applicable
             }
             if !resetCredits.isEmpty { obj["reset_credits"] = resetCredits }
+        }
+
+        // reset_credits for Claude (#285): from the pasted cedar_ember reading,
+        // same keys as Codex's; `observed_at` says how old the paste is and
+        // `stale` marks one past the freshness threshold. Omitted when none.
+        if let claude = reading.claudeResets {
+            let r = ClaudeResetCredits.resets(from: claude)
+            var resetCredits: [String: Any] = [:]
+            if let count = r.count { resetCredits["available_count"] = count }
+            if let usable = r.usableNow {
+                let applicable = claude.grants
+                    .filter { ($0.resetsLeft ?? 0) > 0 && $0.usableNow == true }
+                    .reduce(0) { $0 + ($1.resetsLeft ?? 0) }
+                resetCredits["applicable_available_count"] = usable ? applicable : 0
+            }
+            if !resetCredits.isEmpty {
+                resetCredits["observed_at"] = iso8601(claude.observedAt)
+                if ClaudeResetCredits.isStale(claude) { resetCredits["stale"] = true }
+                obj["reset_credits"] = resetCredits
+            }
         }
 
         // reset_advice (#303): whether this account should spend a stored
@@ -395,15 +422,24 @@ enum RankingExporter {
         from reading: AccountStatusReading,
         pool: ResetAdvisor.Pool
     ) -> ResetAdvisor.Advice {
-        ResetAdvisor.advise(
+        // One instant for the mapping and the rule (#392): the app-server
+        // shape's per-credit expiries are filtered against `now` when the
+        // reading is mapped, so a second clock read here could judge a
+        // different credit than the one the mapping selected.
+        let now = Date()
+        return ResetAdvisor.advise(
             usage: ResetAdvisor.Usage(
                 weeklyUsedPercent: reading.weeklyPercent,
                 weeklyResetsAt: UsageRecord.parseISO(reading.weeklyReset),
                 sessionUsedPercent: reading.sessionPercent
             ),
-            resets: ResetAdvisor.resets(from: reading.resetCredits),
+            resets: ResetAdvisor.resets(
+                claudeResets: reading.claudeResets,
+                codexCredits: reading.resetCredits,
+                now: now
+            ),
             pool: pool,
-            now: Date()
+            now: now
         )
     }
 
@@ -420,10 +456,12 @@ enum RankingExporter {
         let sessionReset: String?
         let weeklyReset: String?
         let updatedAt: String?
-        /// The unused Codex limit resets the latest reading carried (#298);
-        /// `nil` is "unknown", never 0. Non-OpenAI and `app-server`/rollout
-        /// readings never carry credits.
+        /// The unused Codex limit resets the latest reading carried (#298,
+        /// #392); `nil` is "unknown", never 0. Non-OpenAI and
+        /// rollout/loom-live readings never carry credits.
         let resetCredits: OpenAIUsageResponse.ResetCredits?
+        /// The latest pasted Claude reset reading (#285); nil = unknown.
+        var claudeResets: ClaudeResetCredits.Reading? = nil
 
         /// The reading as a minimal `UsageRecord`, for pool-eligibility
         /// inputs (#303): the timestamp feeds the staleness backstop and the
@@ -447,33 +485,39 @@ enum RankingExporter {
     }
 
     /// The account's status and latest real (non-synthetic) usage reading, as
-    /// the export path sees them.
-    static func statusReading(db: Connection, accountId: String) -> AccountStatusReading {
-        var sessionPercent: Double?
-        var weeklyPercent: Double?
-        var sessionReset: String?
-        var weeklyReset: String?
-        var rawData: String?
-        var updatedAt: String?
-
-        if let usageStmt = try? db.prepare("""
-            SELECT timestamp, session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
-            FROM usage_history
-            WHERE account_id = ? AND is_synthetic = 0
-            ORDER BY timestamp DESC LIMIT 1
-        """) {
-            for r in usageStmt.bind(accountId) {
-                updatedAt = r[0] as? String
-                sessionPercent = r[1] as? Double
-                weeklyPercent = r[2] as? Double
-                sessionReset = r[3] as? String
-                weeklyReset = r[4] as? String
-                rawData = r[5] as? String
-            }
+    /// the export path sees them. Uses `UsageStore.latestUsageRow` so OpenAI
+    /// accounts select the newest usable (non-expired) observation, matching
+    /// `UsageStore.loadFromDatabase` and `codex list` (#320).
+    static func statusReading(
+        db: Connection,
+        accountId: String,
+        provider: AccountProvider? = nil,
+        now: Date = Date()
+    ) -> AccountStatusReading {
+        let resolvedProvider: AccountProvider
+        if let provider = provider {
+            resolvedProvider = provider
+        } else if tableColumns(db, "accounts").contains("provider"),
+                  let raw = try? db.scalar("SELECT provider FROM accounts WHERE id = ?", accountId) as? String {
+            resolvedProvider = AccountProvider(stored: raw)
+        } else {
+            resolvedProvider = .anthropic
         }
 
-        // Parse the per-poll status blob written by OAuthPoller.writePingToDB().
-        let statuses = parseStoredStatuses(rawData)
+        let latestRow = try? UsageStore.latestUsageRow(
+            in: db, accountId: accountId, provider: resolvedProvider,
+            cutoffISO: nil, now: now, onlyReal: true
+        )
+        let updatedAt = latestRow?.timestamp
+        let sessionPercent = latestRow?.sessionPercent
+        let weeklyPercent = latestRow?.weeklyAllPercent
+        let sessionReset = latestRow?.sessionReset
+        let weeklyReset = latestRow?.weeklyReset
+        let rawData = latestRow?.rawData
+
+        // Parse the per-poll status blob written by OAuthPoller.writePingToDB(),
+        // clearing any window verdict whose reset has already passed.
+        let statuses = latestRow?.effectiveStoredStatuses ?? .unreported
         let credential = credentialState(db: db, accountId: accountId)
         // The stored window percentages join the parsed status strings (#367):
         // a reading whose `raw_data` carries no status at all — the Codex
@@ -489,10 +533,11 @@ enum RankingExporter {
             credentialRejected: credential.rejected
         )
 
-        // reset credits (#298): the unused Codex limit resets the latest
-        // reading carried (`wham/usage`'s `rate_limit_reset_credits`, archived
-        // verbatim in `raw_data`). `nil` is "unknown", never 0. Non-OpenAI and
-        // `app-server`/rollout readings never carry credits.
+        // reset credits (#298, #392): the unused Codex limit resets the
+        // latest reading carried — `wham/usage`'s `rate_limit_reset_credits`
+        // or `codex app-server`'s `rate_limits.rateLimitResetCredits`,
+        // archived verbatim in `raw_data`. `nil` is "unknown", never 0.
+        // Non-OpenAI and rollout/loom-live readings never carry credits.
         let resetCredits = OpenAIUsageResponse.parseStoredReading(rawData).credits
 
         return AccountStatusReading(
@@ -502,7 +547,8 @@ enum RankingExporter {
             sessionReset: sessionReset,
             weeklyReset: weeklyReset,
             updatedAt: updatedAt,
-            resetCredits: resetCredits
+            resetCredits: resetCredits,
+            claudeResets: UsageStore.loadClaudeResets(db: db, accountId: accountId)
         )
     }
 
