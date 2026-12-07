@@ -14,6 +14,7 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ### 2026-12-06
 
+- **PR #321**: feat: mirror Codex readings from peer hosts over ssh, read-only
 - **PR #406**: fix(codex-quota): retry and verify image builds, keep partial output
 - **PR #405**: fix: match quota containers by create-time image, not ps display
 - **PR #334**: feat: show Claude limit resets from a pasted cedar_ember reading
