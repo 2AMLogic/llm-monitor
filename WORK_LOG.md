@@ -14,6 +14,9 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ### 2026-12-07
 
+- **Issue #327** (closed): AppUpdater: pass the bundle path as an argv parameter, not interpolated into the relaunch shell script
+- **Issue #323** (closed): Offer an in-app "Update now" when a newer release is available
+- **PR #325**: feat: add in-app update check and one-click self-install for macOS
 - **PR #340**: feat: exclude personal accounts from sync and clipboard exports
 - **Issue #338** (closed): Per-account scope (personal | work): push/export skip personal accounts; popover marks them
 - **Issue #285** (closed): Show each account's available usage-limit resets (weekly and per-model) alongside utilization
