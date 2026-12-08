@@ -12,6 +12,10 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-08
+
+- **Issue #412** (closed): docs: record how `claudeauth` shares `accounts.env` with this app
+
 ### 2026-12-07
 
 - **Issue #327** (closed): AppUpdater: pass the bundle path as an argv parameter, not interpolated into the relaunch shell script
