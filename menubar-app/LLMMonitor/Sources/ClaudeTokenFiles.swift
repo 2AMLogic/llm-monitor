@@ -138,6 +138,11 @@ enum ClaudeTokenFiles {
         reportedOrg: String, fileEmail: String?,
         existingIds: Set<String>, claudeIdByEmail: [String: String]
     ) -> Target {
+        // A further seat of this org, stored under the file's email (ClaudeSeat).
+        if let email = fileEmail?.lowercased(), let stored = claudeIdByEmail[email],
+           stored != reportedOrg, ClaudeSeat.org(of: stored) == reportedOrg, existingIds.contains(stored) {
+            return .roll(accountId: stored)
+        }
         if existingIds.contains(reportedOrg) { return .roll(accountId: reportedOrg) }
         if let email = fileEmail?.lowercased(), let stored = claudeIdByEmail[email], stored != reportedOrg {
             return .rekey(from: stored, to: reportedOrg)

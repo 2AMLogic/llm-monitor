@@ -196,7 +196,7 @@ class OAuthPoller: ObservableObject {
     /// The drift diagnostic for a Claude row, or nil when the token reports
     /// the row's own org (or no org at all). Pure, for the self-test.
     nonisolated static func claudeOrgDriftMessage(rowId: String, reportedOrg: String) -> String? {
-        guard !reportedOrg.isEmpty, reportedOrg != rowId else { return nil }
+        guard !reportedOrg.isEmpty, reportedOrg != ClaudeSeat.org(of: rowId) else { return nil }
         return "This token answers as org \(reportedOrg.prefix(8))…, not this account's \(rowId.prefix(8))…, "
             + "so its usage is not recorded here. Put the account's token in its token file "
             + "(~/.claude-oauth or the Loom pool); the next sync re-keys or rolls the row."
@@ -218,6 +218,20 @@ class OAuthPoller: ObservableObject {
 
     // MARK: - Add Account with Token
 
+    /// The account id for a Claude token of `org` declared as `email`: the bare
+    /// org, or `<org>:<email>` when another seat of the org already holds it.
+    private func claudeSeatId(org: String, email: String?) -> String {
+        var existing: [String: String?] = [:]
+        if FileManager.default.fileExists(atPath: dbPath), let db = try? openDatabase(dbPath, readonly: true),
+           let rows = try? db.prepare(
+               "SELECT id, lower(email) FROM accounts WHERE COALESCE(provider, 'anthropic') = 'anthropic'") {
+            for row in rows {
+                if let id = row[0] as? String { existing[id] = row[1] as? String }
+            }
+        }
+        return ClaudeSeat.accountId(org: org, email: email, existing: existing)
+    }
+
     /// Validate a token via a ping, identify org via headers, create/update the account.
     /// Returns the account org ID on success. If email is provided (e.g. from .env), it's stored.
     func addAccountWithToken(_ token: String, email: String? = nil) async -> (orgId: String?, error: String?) {
@@ -237,12 +251,13 @@ class OAuthPoller: ObservableObject {
             // Fall back to count_tokens for identification (no quota cost)
             do {
                 let orgId = try await apiClient.identifyToken(accessToken: token)
+                let accountId = claudeSeatId(org: orgId, email: email)
                 saveCredentialForAccount(
-                    accountId: orgId, email: email, orgName: nil, plan: "Max",
+                    accountId: accountId, email: email, orgName: nil, plan: "Max",
                     accessToken: token, source: "token"
                 )
-                flog.info("addAccountWithToken: identified via count_tokens — org \(orgId)", category: fcat)
-                return (orgId, nil)
+                flog.info("addAccountWithToken: identified via count_tokens — org \(orgId), account \(accountId)", category: fcat)
+                return (accountId, nil)
             } catch {
                 flog.error("addAccountWithToken: both ping and identify failed: \(error.localizedDescription)", category: fcat)
                 return (nil, "Invalid token: \(error.localizedDescription)")
@@ -256,16 +271,18 @@ class OAuthPoller: ObservableObject {
 
         flog.info("addAccountWithToken: org \(orgId), session: \(Int(ping.sessionPercent))%, weekly: \(Int(ping.weeklyPercent))%", category: fcat)
 
-        // Save credential and account
+        // Save credential and account: one row per seat, so two members of
+        // one org do not share (and overwrite) a row (ClaudeSeat).
+        let accountId = claudeSeatId(org: orgId, email: email)
         saveCredentialForAccount(
-            accountId: orgId, email: email, orgName: nil, plan: "Max",
+            accountId: accountId, email: email, orgName: nil, plan: "Max",
             accessToken: token, source: "token"
         )
 
         // Write the usage data we got from the ping
-        writePingToDB(accountId: orgId, ping: ping)
+        writePingToDB(accountId: accountId, ping: ping)
 
-        return (orgId, nil)
+        return (accountId, nil)
     }
 
     // MARK: - Add OpenAI / Codex Account
@@ -857,11 +874,17 @@ class OAuthPoller: ObservableObject {
             case .create:
                 break
             }
+            let accountId: String
+            switch target {
+            case .roll(let id): accountId = id
+            case .rekey(_, let to): accountId = to
+            case .create(let id): accountId = id
+            }
             saveCredentialForAccount(
-                accountId: org, email: file.email, orgName: nil, plan: "Max",
+                accountId: accountId, email: file.email, orgName: nil, plan: "Max",
                 accessToken: file.token, source: "token-file")
-            writePingToDB(accountId: org, ping: ping)
-            if let email = claudeIdByEmail.first(where: { $0.value == org })?.key ?? file.email?.lowercased() {
+            writePingToDB(accountId: accountId, ping: ping)
+            if let email = claudeIdByEmail.first(where: { $0.value == accountId })?.key ?? file.email?.lowercased() {
                 rolledByEmail[email] = file.token
             }
             flog.info("syncClaudeTokenFiles: \(file.name) → org \(org.prefix(8))… (\(target))", category: fcat)

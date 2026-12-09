@@ -50,7 +50,7 @@ struct RollTokenView: View {
                     Text("Copy this script, open the browser console (⌥⌘J), paste it, and press Return. It revokes every authorization token on the account.")
                         .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                     Button {
-                        TokenRoller.copyScript(orgId: account.id)
+                        TokenRoller.copyScript(orgId: ClaudeSeat.org(of: account.id))
                         copiedScript = true
                     } label: {
                         Label(copiedScript ? "Copied — paste into the console" : "Copy revoke script",

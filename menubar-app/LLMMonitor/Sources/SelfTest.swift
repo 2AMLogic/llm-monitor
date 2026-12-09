@@ -2357,6 +2357,14 @@ enum SelfTest {
         expectEqual(ClaudeTokenFiles.resolveTarget(reportedOrg: "org-new", fileEmail: nil,
                                                    existingIds: ids, claudeIdByEmail: byEmail),
                     .create(accountId: "org-new"), "an unknown org with no email is a new account")
+        let seatIds: Set<String> = ["org-team", "org-team:b@x.com"]
+        let seatByEmail = ["a@x.com": "org-team", "b@x.com": "org-team:b@x.com"]
+        expectEqual(ClaudeTokenFiles.resolveTarget(reportedOrg: "org-team", fileEmail: "B@x.com",
+                                                   existingIds: seatIds, claudeIdByEmail: seatByEmail),
+                    .roll(accountId: "org-team:b@x.com"), "a second seat's token file rolls that seat, not the org row")
+        expectEqual(ClaudeTokenFiles.resolveTarget(reportedOrg: "org-team", fileEmail: "a@x.com",
+                                                   existingIds: seatIds, claudeIdByEmail: seatByEmail),
+                    .roll(accountId: "org-team"), "the first seat keeps the bare org row")
 
         let env = """
             # header comment
@@ -2382,6 +2390,27 @@ enum SelfTest {
         expect(OAuthPoller.claudeOrgDriftMessage(rowId: "org-a", reportedOrg: "") == nil, "no org reported is not drift")
         expect(OAuthPoller.claudeOrgDriftMessage(rowId: "org-wrong18", reportedOrg: "org-real18")?.contains("org-real") == true,
                "a mismatched org is reported, naming the org the token answers as")
+        expect(OAuthPoller.claudeOrgDriftMessage(rowId: "org-team:b@x.com", reportedOrg: "org-team") == nil,
+               "a second seat's row is not drift for its own org")
+        expect(OAuthPoller.claudeOrgDriftMessage(rowId: "org-team:b@x.com", reportedOrg: "org-other") != nil,
+               "a second seat's row still reports a token of another org")
+
+        // ClaudeSeat: one row per seat of an org (issue #404)
+        expectEqual(ClaudeSeat.accountId(org: "org-t", email: "a@x.com", existing: [:]), "org-t",
+                    "the first seat of an org gets the bare org id")
+        expectEqual(ClaudeSeat.accountId(org: "org-t", email: "A@x.com", existing: ["org-t": "a@x.com"]), "org-t",
+                    "the same seat again keeps the bare org id")
+        expectEqual(ClaudeSeat.accountId(org: "org-t", email: "b@x.com", existing: ["org-t": "a@x.com"]), "org-t:b@x.com",
+                    "another email of the same org gets its own seat id")
+        expectEqual(ClaudeSeat.accountId(org: "org-t", email: "b@x.com",
+                                         existing: ["org-t": "a@x.com", "org-t:b@x.com": "b@x.com"]), "org-t:b@x.com",
+                    "a stored seat is found again")
+        expectEqual(ClaudeSeat.accountId(org: "org-t", email: "b@x.com", existing: ["org-t": String?.none]), "org-t",
+                    "a bare row with no email is claimed, not split")
+        expectEqual(ClaudeSeat.accountId(org: "org-t", email: nil, existing: ["org-t": "a@x.com"]), "org-t",
+                    "no email: the org row, as before")
+        expectEqual(ClaudeSeat.org(of: "org-t:b@x.com"), "org-t", "the org of a seat id")
+        expectEqual(ClaudeSeat.org(of: "org-t"), "org-t", "the org of a bare id")
     }
 
     private static func testClaudeAccountRekey() {
