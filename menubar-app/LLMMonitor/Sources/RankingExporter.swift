@@ -29,7 +29,7 @@ import Foundation
 ///       "status": "available",
 ///       "utilization": { "5h": 0.12, "7d": 0.44 },
 ///       "resets":      { "5h": "2026-01-01T02:00:00Z", "7d": "2026-01-04T00:00:00Z" },
-///       "models":      { "fable": { "utilization": 0.30 } },
+///       "models":      { "fable": { "utilization": 0.30, "resets": "2026-01-04T00:00:00Z" } },
 ///       "updated_at":  "2026-01-01T00:00:00Z"
 ///     }
 ///   ]
@@ -633,14 +633,12 @@ enum RankingExporter {
     /// `probe_snapshots` table. This repo never creates or writes that table, so
     /// every access is defensive: a missing table, missing row, or unparseable
     /// headers simply yields `nil` and the `models` key is omitted. Returns a dict
-    /// shaped like `{ "fable": { "utilization": 0.30 } }` when data is available.
+    /// shaped like `{ "fable": { "utilization": 0.30, "resets": "…" } }` when data is available.
     ///
-    /// Semantics: the value is the unified 5h utilization (0.0–1.0) observed in the
-    /// response headers of the most recent successful (HTTP 200) Fable-model probe.
-    /// Anthropic's unified rate-limit headers are account-scoped rather than truly
-    /// per-model, so this is "utilization seen while exercising the Fable model,"
-    /// not a separate Fable-only quota. It is an optional/extensible signal per the
-    /// schema's `models` note; consumers that don't understand it ignore it.
+    /// Semantics: the Fable weekly limit, the `7d_oi` bucket of the most recent
+    /// successful (HTTP 200) Fable-model probe — the same reading `UsageStore` shows as
+    /// `fablePercent`. Not the unified 5h utilization: that one is account-wide, and
+    /// exporting it made every consumer show the 5-hour % as Fable's.
     private static func fableModels(db: Connection, accountId: String) -> [String: Any]? {
         // `prepare` throws if probe_snapshots doesn't exist — tolerated via try?.
         guard let stmt = try? db.prepare("""
@@ -655,11 +653,20 @@ enum RankingExporter {
                   let headers = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return nil
             }
-            if let util = parseDoubleValue(headers["anthropic-ratelimit-unified-5h-utilization"]) {
-                return ["fable": ["utilization": clampFraction(util)]]
-            }
+            return fableModels(headers: headers)
         }
         return nil
+    }
+
+    /// The `models` entry from one Fable probe's response headers: the `7d_oi` utilization
+    /// and, when present, its reset (epoch seconds in the header, ISO 8601 out). Nil without `7d_oi`.
+    static func fableModels(headers: [String: Any]) -> [String: Any]? {
+        guard let util = parseDoubleValue(headers["anthropic-ratelimit-unified-7d_oi-utilization"]) else { return nil }
+        var fable: [String: Any] = ["utilization": clampFraction(util)]
+        if let reset = parseDoubleValue(headers["anthropic-ratelimit-unified-7d_oi-reset"]), reset > 0 {
+            fable["resets"] = iso8601(Date(timeIntervalSince1970: reset))
+        }
+        return ["fable": fable]
     }
 
     /// Convert a 0–100 percentage to a 0.0–1.0 fraction, rounded to 4 decimals.
