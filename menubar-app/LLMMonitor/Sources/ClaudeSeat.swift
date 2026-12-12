@@ -28,7 +28,7 @@ enum ClaudeSeat {
 
     static func normalizedEmail(_ email: String?) -> String? {
         guard let value = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              !value.isEmpty else { return nil }
+              !value.contains(separator), looksLikeEmailAddress(value) else { return nil }
         return value
     }
 

@@ -143,6 +143,7 @@ struct EnvImportResult {
     let email: String
     let success: Bool
     let error: String?
+    var warning: String? = nil
     /// Which upstream this entry authenticated against. Defaults to
     /// `.anthropic` so existing call sites that predate multi-provider
     /// clipboard transfer (#67) — the file-read-error path in
@@ -167,7 +168,12 @@ enum PasteReplacement {
     /// **personal** account is never removed — Copy deliberately omits it, so
     /// its absence from a paste says nothing about whether it is wanted here.
     static func accountsToRemove(from accounts: [Account], results: [EnvImportResult]) -> [Account] {
-        let providersInPaste = Set(results.filter { !$0.identityOnly }.map { $0.provider })
+        var providersInPaste = Set(results.filter { !$0.identityOnly }.map { $0.provider })
+        // A token can identify a seat that the paste cannot name. Comparing
+        // email lists in that case can delete the seat we just imported.
+        if results.contains(where: { $0.provider == .anthropic && ClaudeSeat.normalizedEmail($0.email) == nil }) {
+            providersInPaste.remove(.anthropic)
+        }
         let pastedEmailsByProvider = Dictionary(grouping: results, by: { $0.provider })
             .mapValues { Set($0.map { $0.email.lowercased() }) }
         return accounts.filter { account in
@@ -192,12 +198,13 @@ class OAuthPoller: ObservableObject {
     /// Claude rows whose org-id drift has been logged this process, so the
     /// warning is written once, not every poll.
     private var claudeDriftReported = Set<String>()
+    private nonisolated static let claudeDriftPrefix = "This token answers as org "
 
     /// The drift diagnostic for a Claude row, or nil when the token reports
     /// the row's own org (or no org at all). Pure, for the self-test.
     nonisolated static func claudeOrgDriftMessage(rowId: String, reportedOrg: String) -> String? {
         guard !reportedOrg.isEmpty, reportedOrg != ClaudeSeat.org(of: rowId) else { return nil }
-        return "This token answers as org \(reportedOrg.prefix(8))…, not this account's \(rowId.prefix(8))…, "
+        return "\(claudeDriftPrefix)\(reportedOrg.prefix(8))…, not this account's \(rowId.prefix(8))…, "
             + "so its usage is not recorded here. Put the account's token in its token file "
             + "(~/.claude-oauth or the Loom pool); the next sync re-keys or rolls the row."
     }
@@ -232,7 +239,7 @@ class OAuthPoller: ObservableObject {
             let tokenMatches = Set(try ClaudeSeat.stored(in: db, matchingToken: token).keys)
 
             let id = try resolve(db, accounts, tokenMatches)
-            let seatEmail = ClaudeSeat.normalizedEmail(email) ?? accounts[id] ?? nil
+            let seatEmail = ClaudeSeat.normalizedEmail(email) ?? ClaudeSeat.normalizedEmail(accounts[id] ?? nil)
             try saveCredentialForAccount(
                 in: db, accountId: id, email: seatEmail, orgName: nil, plan: "Max",
                 accessToken: token, source: source, provider: .anthropic,
@@ -802,6 +809,11 @@ class OAuthPoller: ObservableObject {
         try db.execute("BEGIN")
         let matches = try ClaudeSeat.stored(in: db, matchingToken: file.token)
         guard !matches.isEmpty else { return false }
+        // A poll can have observed that this exact credential is filed under
+        // the wrong org. Recheck it against the live API before moving history.
+        if file.email != nil, let error = try db.scalar("""
+            SELECT last_error FROM oauth_credentials WHERE access_token = ? AND is_active = 1
+            """, file.token) as? String, error.hasPrefix(Self.claudeDriftPrefix) { return false }
         guard let email = ClaudeSeat.normalizedEmail(file.email) else { return true }
         guard matches.count == 1, let seat = matches.first else { throw ClaudeSeat.IdentityError.conflictingIdentity }
         if let saved = ClaudeSeat.normalizedEmail(seat.value) {
@@ -816,13 +828,39 @@ class OAuthPoller: ObservableObject {
         return true
     }
 
+    private func uniqueActiveClaudeToken(in db: Connection, for id: String) throws -> String? {
+        let rows = try db.prepare("""
+            SELECT access_token FROM oauth_credentials WHERE account_id = ? AND is_active = 1
+            AND COALESCE(provider, 'anthropic') = 'anthropic'
+            """).bind(id)
+        guard let token = try rows.stepRow()?[0] as? String, !token.isEmpty,
+              try rows.stepRow() == nil, try ClaudeSeat.stored(in: db, matchingToken: token).count == 1 else { return nil }
+        return token
+    }
+
+    /// Two orgs can have the same member. Verify the old row's own credential
+    /// outside the write transaction and check it again under the write lock.
+    private func verifiedRekeySource(for file: ClaudeTokenFile, org: String) async throws -> (id: String, token: String)? {
+        let db = try openDatabase(dbPath, readonly: true)
+        guard let id = try ClaudeTokenFiles.rekeyCandidate(reportedOrg: org, fileEmail: file.email,
+                                                           existing: ClaudeSeat.stored(in: db)),
+              let token = try uniqueActiveClaudeToken(in: db, for: id) else { return nil }
+        if token != file.token {
+            do {
+                guard try await apiClient.identifyToken(accessToken: token) == org else { return nil }
+            } catch ProviderAPIError.unauthorized {
+                return nil
+            }
+        }
+        return (id, token)
+    }
+
     /// Sync new and rotated tokens onto the seats named by their org and
     /// configured email. Unchanged credentials need no network call. Update
     /// the matching entries in accounts.env so bootstrap sees the new keys.
     @discardableResult
     func syncClaudeTokenFiles(directories: [String] = ClaudeTokenFiles.directories()) async -> [EnvImportResult] {
         var results: [EnvImportResult] = []
-        var rolledByEmail: [String: String] = [:]
         for file in ClaudeTokenFiles.scan(directories: directories) {
             let label = file.email ?? file.name
             let ping: PingResponse
@@ -847,19 +885,35 @@ class OAuthPoller: ObservableObject {
             }
 
             let accountId: String
+            var previousKey: String?
             do {
+                let source = try await verifiedRekeySource(for: file, org: org)
                 accountId = try saveClaudeImport(token: file.token, email: file.email, source: "token-file") { db, accounts, tokenMatches in
+                    var verifiedId: String?
+                    if let source, try uniqueActiveClaudeToken(in: db, for: source.id) == source.token {
+                        verifiedId = source.id
+                    }
+                    let id: String
                     switch try ClaudeTokenFiles.resolveTarget(
-                        reportedOrg: org, fileEmail: file.email, existing: accounts, tokenMatches: tokenMatches
+                        reportedOrg: org, fileEmail: file.email, existing: accounts,
+                        tokenMatches: tokenMatches, verifiedOldId: verifiedId
                     ) {
                     case .rekey(let from, let to):
                         guard UsageStore.rekeyAccount(db, from: from, to: to, inTransaction: true) else {
                             throw ClaudeSeat.IdentityError.conflictingIdentity
                         }
-                        return to
-                    case .roll(let id), .create(let id):
-                        return id
+                        id = to
+                    case .roll(let target), .create(let target):
+                        id = target
                     }
+                    previousKey = try uniqueActiveClaudeToken(in: db, for: id)
+                    if !tokenMatches.isEmpty {
+                        try db.run("""
+                            UPDATE oauth_credentials SET last_error = NULL
+                            WHERE account_id = ? AND access_token = ? AND last_error LIKE ?
+                            """, id, file.token, Self.claudeDriftPrefix + "%")
+                    }
+                    return id
                 }
             } catch ClaudeSeat.IdentityError.emailRequired {
                 let why = "token file \(file.name) needs a seat email in index.json for an existing organization"
@@ -870,32 +924,52 @@ class OAuthPoller: ObservableObject {
                 continue
             }
             writePingToDB(accountId: accountId, ping: ping)
-            if let email = ClaudeSeat.normalizedEmail(file.email) {
-                rolledByEmail[email] = file.token
-            }
+            let warning = updateAccountsEnvFiles(for: file, accountId: accountId, previousKey: previousKey)
             flog.info("syncClaudeTokenFiles: \(file.name) → org \(org.prefix(8))…", category: fcat)
-            results.append(EnvImportResult(email: label, success: true, error: nil))
+            results.append(EnvImportResult(email: label, success: true, error: nil, warning: warning))
         }
-        if !rolledByEmail.isEmpty { updateAccountsEnvFiles(keysByEmail: rolledByEmail) }
         return results
     }
 
     /// Replace the rolled accounts' `ACCOUNT_KEY_N` in the master and local
     /// `accounts.env` (only lines for those emails change; the file stays
     /// `0600`, written atomically). Logs counts, never keys.
-    private func updateAccountsEnvFiles(keysByEmail: [String: String]) {
-        for path in [masterAccountsPath, localAccountsPath] {
-            guard let content = try? String(contentsOfFile: path, encoding: .utf8),
-                  let (updated, replaced) = ClaudeTokenFiles.rewriteAccountsEnv(content, keysByEmail: keysByEmail)
-            else { continue }
-            do {
-                try updated.write(toFile: path, atomically: true, encoding: .utf8)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
-                flog.info("Updated \(replaced) rolled key(s) in \((path as NSString).lastPathComponent)", category: fcat)
-            } catch {
-                flog.error("Could not update \((path as NSString).lastPathComponent): \(error.localizedDescription)", category: fcat)
+    private func updateAccountsEnvFiles(for file: ClaudeTokenFile, accountId: String, previousKey: String?) -> String? {
+        guard let email = ClaudeSeat.normalizedEmail(file.email) else { return nil }
+        var warnings: [String] = []
+        do {
+            // CLI and app syncs share this lock. Recheck the committed key
+            // before rewriting either file in case another rotation won.
+            let db = try openDatabase(dbPath)
+            try db.execute("BEGIN IMMEDIATE")
+            defer { try? db.execute("ROLLBACK") }
+            guard try uniqueActiveClaudeToken(in: db, for: accountId) == file.token else { return nil }
+            let seats = try ClaudeSeat.stored(in: db)
+            guard ClaudeSeat.normalizedEmail(seats[accountId] ?? nil) == email else { return nil }
+            let shared = seats.contains { $0.key != accountId && ClaudeSeat.normalizedEmail($0.value) == email }
+            let rotation = ClaudeTokenFiles.Rotation(email: email, previousKey: previousKey, key: file.token, uniqueEmail: !shared)
+            for path in [masterAccountsPath, localAccountsPath] where FileManager.default.fileExists(atPath: path) {
+                do {
+                    let content = try String(contentsOfFile: path, encoding: .utf8)
+                    let (updated, replaced, ambiguous) = ClaudeTokenFiles.rewriteAccountsEnv(content, rotation: rotation)
+                    if !ambiguous.isEmpty {
+                        warnings.append("Kept unverified keys at indices \(ambiguous.joined(separator: ", ")) in \((path as NSString).lastPathComponent)")
+                    }
+                    guard replaced > 0 else { continue }
+                    try updated.write(toFile: path, atomically: true, encoding: .utf8)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+                    flog.info("Updated \(replaced) rolled key(s) in \((path as NSString).lastPathComponent)", category: fcat)
+                } catch {
+                    warnings.append("Could not update \((path as NSString).lastPathComponent): \(error.localizedDescription)")
+                }
             }
+        } catch {
+            warnings.append("Could not verify the current seat for accounts.env: \(error.localizedDescription)")
         }
+        guard !warnings.isEmpty else { return nil }
+        let warning = warnings.joined(separator: ". ")
+        flog.warning(warning, category: fcat)
+        return warning
     }
 
     // MARK: - Loom Codex profiles (snapshot mode)
@@ -1855,12 +1929,12 @@ class OAuthPoller: ObservableObject {
             // has no token, and a tokenless Anthropic entry is skipped below
             // exactly as it always was.
             let stmt = try db.prepare("""
-                SELECT COALESCE(a.email, a.account_name, c.label) AS email, c.access_token,
+                SELECT a.email, c.access_token,
                        \(hasAcctProvider ? "a.provider" : "NULL") AS provider,
                        c.refresh_token,
                        \(hasTokenExpiry ? "c.token_expires_at" : "NULL") AS token_expires_at,
                        \(hasCodexHome ? "a.codex_home" : "NULL") AS codex_home,
-                       a.account_name, a.id, \(scopeColumn)
+                       a.account_name, a.id, \(scopeColumn), c.label
                 FROM accounts a
                 LEFT JOIN oauth_credentials c ON c.account_id = a.id AND c.is_active = 1
                 ORDER BY a.sort_order, a.id
@@ -1887,12 +1961,14 @@ class OAuthPoller: ObservableObject {
                 // usable one is not worth emitting: `account-N` would be a
                 // fabricated join key, and the receiving host would create a
                 // placeholder nobody can match to a real account.
-                let resolvedEmail = (row[0] as? String).flatMap {
+                let storedEmail = row[0] as? String
+                let label = storedEmail ?? (row[6] as? String) ?? (row[9] as? String)
+                let resolvedEmail = provider == .anthropic ? ClaudeSeat.normalizedEmail(storedEmail) : label.flatMap {
                     $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0
                 }
                 if token == nil && resolvedEmail == nil { continue }
                 n += 1
-                let email = resolvedEmail ?? "account-\(n)"
+                let email = resolvedEmail ?? (provider == .anthropic ? "" : "account-\(n)")
                 lines.append("ACCOUNT_EMAIL_\(n)=\(email)")
                 if let token = token {
                     credentialed += 1
@@ -2006,10 +2082,12 @@ class OAuthPoller: ObservableObject {
 
         var pairs: [ParsedAccountEntry] = []
         for i in 1...99 {
-            guard let email = env["ACCOUNT_EMAIL_\(i)"], !email.isEmpty else {
+            guard let field = env["ACCOUNT_EMAIL_\(i)"] else {
                 continue  // Skip gaps — files may have non-consecutive numbering
             }
             let provider = AccountProvider(stored: env["ACCOUNT_PROVIDER_\(i)"])
+            let email = provider == .anthropic ? ClaudeSeat.normalizedEmail(field) ?? "" : field
+            guard provider == .anthropic || !email.isEmpty else { continue }
             let token = env["ACCOUNT_KEY_\(i)"].flatMap { $0.isEmpty ? nil : $0 }
             // Keyless is a declared identity, which only exists for a
             // non-Anthropic provider. A keyless Anthropic entry is malformed
@@ -2042,6 +2120,34 @@ class OAuthPoller: ObservableObject {
         ((dbPath as NSString).deletingLastPathComponent as NSString).appendingPathComponent("accounts.local.env")
     }
 
+    /// Read the ordered account entries, applying unambiguous local overrides.
+    func accountFileEntries() -> [ParsedAccountEntry] {
+        let fm = FileManager.default
+        func entries(_ path: String, label: String) -> [ParsedAccountEntry] {
+            guard fm.fileExists(atPath: path),
+                  let content = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+            let pairs = parseAccountPairs(content)
+            flog.info("syncFromAccountFiles: \(label) lists \(pairs.count) account(s)", category: fcat)
+            return pairs
+        }
+
+        var merged = entries(masterAccountsPath, label: "master")
+        let local = entries(localAccountsPath, label: "local")
+        let masterIndices = Dictionary(grouping: merged.indices, by: { merged[$0].email })
+        let overrides = Dictionary(grouping: local, by: \.email)
+        for pair in local {
+            // A repeated or absent address cannot identify an override. Let
+            // the token's verified org and seat identity resolve each entry.
+            if !pair.email.isEmpty, let indices = masterIndices[pair.email], indices.count == 1,
+               let index = indices.first, overrides[pair.email]?.count == 1, merged[index].provider == pair.provider {
+                merged[index] = pair
+            } else {
+                merged.append(pair)
+            }
+        }
+        return merged
+    }
+
     /// Load the master account list plus the local override/additions file, merge
     /// them (local overrides master for a matching email and appends new emails),
     /// and additively import each. Accounts already in the DB but absent from the
@@ -2066,27 +2172,7 @@ class OAuthPoller: ObservableObject {
     /// identity has been provisioned for real.
     @discardableResult
     func syncFromAccountFiles(includeCodexProfiles: Bool = true) async -> [EnvImportResult] {
-        let fm = FileManager.default
-        var merged: [ParsedAccountEntry] = []
-        var indexByEmail: [String: Int] = [:]
-
-        func apply(_ path: String, label: String) {
-            guard fm.fileExists(atPath: path),
-                  let content = try? String(contentsOfFile: path, encoding: .utf8) else { return }
-            let pairs = parseAccountPairs(content)
-            flog.info("syncFromAccountFiles: \(label) lists \(pairs.count) account(s)", category: fcat)
-            for pair in pairs {
-                if let existing = indexByEmail[pair.email] {
-                    merged[existing] = pair            // local overrides master token
-                } else {
-                    indexByEmail[pair.email] = merged.count
-                    merged.append(pair)                // addition, order preserved
-                }
-            }
-        }
-
-        apply(masterAccountsPath, label: "master")
-        apply(localAccountsPath, label: "local")
+        let merged = accountFileEntries()
 
         // z.ai keys live in their own chezmoi-managed directory rather than in
         // the account list files; sync them on the same launch cadence.

@@ -990,6 +990,7 @@ class UsageStore: ObservableObject {
                 guard let id = row[0] as? String,
                       let provider = row[1] as? String,
                       let email = row[2] as? String else { continue }
+                if AccountProvider(stored: provider) == .anthropic && ClaudeSeat.normalizedEmail(email) == nil { continue }
                 candidates.append(Candidate(id: id, provider: provider, email: email, lastUpdated: row[3] as? String))
             }
 

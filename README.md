@@ -1455,12 +1455,18 @@ LLM_MONITOR_CLAUDE_TOKEN_DIRS=~/tokens-a:~/tokens-b llm-monitor claude sync
 ```
 
 **When it runs.** The app and the headless daemon sync at launch and on every
-poll tick. A token that is already stored is skipped without a network call,
-so the steady-state cost is reading the directories. A changed token is pinged
-once and filed under the account whose org id it reports: the credential is
-rolled in place and history is kept. If no account has that org id but the
-file's email names an account stored under a different id, that row is
-re-keyed with all of its history; otherwise a new account is created.
+poll tick. A changed token is matched to its reported organization and indexed
+seat email. An unchanged token needs another network check only if polling
+flagged an organization mismatch. If the same email appears in a new
+organization, sync keeps a separate history unless the previous credential
+also reports the new organization. In that case, the original history moves
+with the seat.
+
+For memberships sharing an email, sync uses the previous key to identify the
+entry to rotate in `accounts.env`. If the entry is ambiguous, `claude sync`
+reports its index so you can update the file. Copy Accounts leaves an unknown
+Claude email empty. To paste a new token for an existing organization, fill
+in `ACCOUNT_EMAIL_N` with the seat's email.
 
 **On demand.**
 

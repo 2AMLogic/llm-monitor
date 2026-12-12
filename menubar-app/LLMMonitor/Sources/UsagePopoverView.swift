@@ -2244,7 +2244,7 @@ struct AddAccountView: View {
         guard !token.isEmpty else { return }
 
         let email = ClaudeSeat.normalizedEmail(claudeEmailText)
-        if let email, !looksLikeEmailAddress(email) {
+        if email == nil && !claudeEmailText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             statusMessage = "Enter a valid seat email."
             return
         }
