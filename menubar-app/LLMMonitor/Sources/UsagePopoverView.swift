@@ -2010,6 +2010,7 @@ struct AddAccountView: View {
     /// for another.
     @State private var provider: AccountProvider = .anthropic
     @State private var tokenText = ""
+    @State private var claudeEmailText = ""
     @State private var zaiKeyText = ""
     @State private var zaiLabelText = ""
     @State private var zaiEmailText = ""
@@ -2129,6 +2130,9 @@ struct AddAccountView: View {
                 .textFieldStyle(.roundedBorder)
                 .font(.system(.caption, design: .monospaced))
                 .onSubmit { addToken() }
+            TextField("Seat email (for a shared organization)", text: $claudeEmailText)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { addToken() }
             addButton(isEmpty: tokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, action: addToken)
             note("Tokens in ~/.claude-oauth or the Loom pool (~/.loom/tokens) are picked up automatically; "
                  + "a rolled token replaces the old one without losing history.")
@@ -2239,18 +2243,25 @@ struct AddAccountView: View {
         let token = tokenText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return }
 
+        let email = ClaudeSeat.normalizedEmail(claudeEmailText)
+        if email == nil && !claudeEmailText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            statusMessage = "Enter a valid seat email."
+            return
+        }
+
         isAdding = true
         statusMessage = nil
 
         store.ensureDatabase()
 
         Task {
-            let (email, error) = await oauthPoller.addAccountWithToken(token)
+            let (accountId, error) = await oauthPoller.addAccountWithToken(token, email: email)
             await MainActor.run {
                 isAdding = false
-                if let email = email {
-                    statusMessage = "Added \(email)"
+                if accountId != nil {
+                    statusMessage = "Added Claude account"
                     tokenText = ""
+                    claudeEmailText = ""
                     store.loadFromDatabase()
                     onImported?()
                 } else {

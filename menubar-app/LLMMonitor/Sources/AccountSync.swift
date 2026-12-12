@@ -6,8 +6,8 @@ import Foundation
 ///
 /// Export serializes account identity records plus their OAuth credentials
 /// (excluding host-local operational state: keychain refs, last_poll_at,
-/// last_error). Import upserts by email (falling back to id when email is
-/// absent), and never regresses a local record whose `last_updated` is newer
+/// last_error). Import resolves Claude seats within their organization,
+/// and never regresses a local record whose `last_updated` is newer
 /// than the imported one.
 ///
 /// The exported bundle contains plaintext OAuth tokens — callers (see
@@ -220,8 +220,7 @@ enum AccountSync {
         var excluded: Int { outcomes.filter { $0.action == .excludedProvider }.count }
     }
 
-    /// Upserts accounts by email (falling back to id when email is absent on
-    /// either side), skipping any account whose local `last_updated` is newer
+    /// Upserts each account on its local row, skipping a local record newer
     /// than or equal to the imported record. Existing local ids are preserved
     /// on match so `usage_history` / `probe_snapshots` rows stay attached.
     @discardableResult
@@ -259,11 +258,13 @@ enum AccountSync {
             // Bring the target database up to the current schema first — a host
             // that has never launched the app still has a pre-migration
             // database, and the upserts below write the provider columns.
-            try? UsageStore.applySchema(db)
+            try UsageStore.applySchema(db)
+            try db.execute("BEGIN IMMEDIATE")
             var summary = ImportSummary()
             for account in bundle.accounts {
                 summary.outcomes.append(try importAccount(account, db: db))
             }
+            try db.execute("COMMIT")
             return summary
         } catch let error as SyncError {
             throw error
@@ -288,37 +289,35 @@ enum AccountSync {
         }
         let provider = resolvedProvider.rawValue
 
-        var existingId: String?
-        var existingLastUpdated: String?
-
-        // The email match MUST be scoped to the incoming account's provider: a
-        // Claude and a ChatGPT account legitimately share one address, and an
-        // unscoped match lands the OpenAI import on the Anthropic row —
-        // flipping its provider and overwriting its credential in place, which
-        // destroys the Claude token.
-        if let email = account.email, !email.isEmpty {
-            let stmt = try db.prepare("""
-                SELECT id, last_updated FROM accounts
-                WHERE email = ? AND COALESCE(provider, 'anthropic') = ? LIMIT 1
-            """)
-            for r in stmt.bind(email, provider) {
-                existingId = r[0] as? String
-                existingLastUpdated = r[1] as? String
+        var targetId = account.id
+        var email = account.email
+        if resolvedProvider == .anthropic {
+            email = ClaudeSeat.normalizedEmail(email)
+            // Legacy metadata-only records carry just an ID. They can be
+            // replayed by ID without assigning a credential to another seat.
+            if email != nil || !account.credentials.isEmpty {
+                var matches = Set<String>()
+                for token in Set(account.credentials.compactMap(\.accessToken)) where !token.isEmpty {
+                    matches.formUnion(try ClaudeSeat.stored(in: db, matchingToken: token).keys)
+                }
+                targetId = try ClaudeSeat.accountId(
+                    org: ClaudeSeat.org(of: account.id), email: email, existing: ClaudeSeat.stored(in: db),
+                    tokenMatches: matches, importedId: account.id)
             }
-        }
-        if existingId == nil {
-            let stmt = try db.prepare("SELECT id, last_updated FROM accounts WHERE id = ? LIMIT 1")
-            for r in stmt.bind(account.id) {
-                existingId = r[0] as? String
-                existingLastUpdated = r[1] as? String
-            }
+        } else if let email, !email.isEmpty {
+            targetId = try db.scalar("""
+                SELECT id FROM accounts WHERE email = ? AND COALESCE(provider, 'anthropic') = ? LIMIT 1
+                """, email, provider) as? String ?? account.id
         }
 
-        let isNewAccount = existingId == nil
-        let targetId = existingId ?? account.id
-
-        if !isNewAccount, isLocalAuthoritative(existingLastUpdated, incoming: account.lastUpdated) {
-            return ImportOutcome(email: account.email, id: targetId, action: .skippedNewer)
+        let existing = try db.prepare("SELECT provider, last_updated FROM accounts WHERE id = ?").bind(targetId).stepRow()
+        if let existing {
+            guard AccountProvider(stored: existing[0] as? String) == resolvedProvider else {
+                throw ClaudeSeat.IdentityError.conflictingIdentity
+            }
+            if isLocalAuthoritative(existing[1] as? String, incoming: account.lastUpdated) {
+                return ImportOutcome(email: email, id: targetId, action: .skippedNewer)
+            }
         }
 
         let now = ISO8601DateFormatter().string(from: Date())
@@ -333,13 +332,13 @@ enum AccountSync {
                 plan = COALESCE(excluded.plan, accounts.plan),
                 last_updated = excluded.last_updated,
                 provider = excluded.provider
-        """, targetId, account.accountName, account.email, account.plan, lastUpdated, provider)
+        """, targetId, account.accountName, email, account.plan, lastUpdated, provider)
 
         for credential in account.credentials {
             try importCredential(credential, accountId: targetId, db: db)
         }
 
-        return ImportOutcome(email: account.email, id: targetId, action: isNewAccount ? .created : .updated)
+        return ImportOutcome(email: email, id: targetId, action: existing == nil ? .created : .updated)
     }
 
     private static func importCredential(_ credential: ExportedCredential, accountId: String, db: Connection) throws {

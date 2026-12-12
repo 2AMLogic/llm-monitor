@@ -26,12 +26,9 @@ import Foundation
 ///
 /// ### Identity
 ///
-/// A token file does not name its account. **The account is always the org id
-/// the token itself reports** when pinged; that is the only identity this app
-/// keys Claude rows on. The email, when known, comes from the Loom pool's
-/// `index.json` (`accounts[].file` → `accounts[].email`) and is used only as a
-/// fallback to find an existing row whose stored id is wrong (see
-/// `ClaudeTokenFiles.resolveTarget`).
+/// The token reports its organization. The pool’s `index.json`
+/// (`accounts[].file` → `accounts[].email`) names the seat and can identify
+/// an existing row whose stored org is wrong.
 ///
 /// **No token is ever logged or printed** — only file names and org-id
 /// prefixes.
@@ -121,42 +118,53 @@ enum ClaudeTokenFiles {
     // MARK: - Mapping a token onto an account
 
     enum Target: Equatable {
-        /// The reported org already has a row: roll its credential in place
-        /// (history is keyed on the id, so it is kept automatically).
+        /// Replace the credential of the resolved seat and keep its history.
         case roll(accountId: String)
-        /// No row has the reported org, but the file's email names an existing
-        /// Claude row stored under a different id: that stored id is wrong.
-        /// Move the row, and all its history, to the id the token reports.
+        /// The old credential confirms that this row belongs to the reported org.
         case rekey(from: String, to: String)
-        /// A new account.
         case create(accountId: String)
     }
 
-    /// Where a token that reports `reportedOrg` belongs. Pure, so the one rule
-    /// that decides whether history is kept is testable offline.
+    static func rekeyCandidate(reportedOrg: String, fileEmail: String?, existing: [String: String?]) -> String? {
+        guard let email = ClaudeSeat.normalizedEmail(fileEmail),
+              !existing.keys.contains(where: { ClaudeSeat.org(of: $0) == reportedOrg }) else { return nil }
+        let matches = existing.filter { ClaudeSeat.normalizedEmail($0.value) == email }
+        return matches.count == 1 ? matches.first?.key : nil
+    }
+
     static func resolveTarget(
-        reportedOrg: String, fileEmail: String?,
-        existingIds: Set<String>, claudeIdByEmail: [String: String]
-    ) -> Target {
-        if existingIds.contains(reportedOrg) { return .roll(accountId: reportedOrg) }
-        if let email = fileEmail?.lowercased(), let stored = claudeIdByEmail[email], stored != reportedOrg {
-            return .rekey(from: stored, to: reportedOrg)
+        reportedOrg: String, fileEmail: String?, existing: [String: String?],
+        tokenMatches: Set<String> = [], verifiedOldId: String? = nil
+    ) throws -> Target {
+        if let oldId = verifiedOldId, tokenMatches.isEmpty || tokenMatches == [oldId],
+           rekeyCandidate(reportedOrg: reportedOrg, fileEmail: fileEmail, existing: existing) == oldId {
+            return .rekey(from: oldId, to: reportedOrg)
         }
-        return .create(accountId: reportedOrg)
+        let id = try ClaudeSeat.accountId(
+            org: reportedOrg, email: fileEmail, existing: existing, tokenMatches: tokenMatches)
+        if existing.keys.contains(id) { return .roll(accountId: id) }
+
+        return .create(accountId: id)
     }
 
     // MARK: - accounts.env
 
-    /// Rewrite `ACCOUNT_KEY_N` for every `ACCOUNT_EMAIL_N` in `keysByEmail`,
-    /// leaving every other line (comments, order, other providers' entries)
-    /// untouched. Returns nil when nothing changed. Pure, for the self-test.
+    /// A previous key identifies the membership even when two orgs use the
+    /// same email. Email alone is sufficient only when unique in both stores.
     ///
     /// Exists because loom-daemon's `tokens bootstrap` ranks this app's
     /// `accounts.env` first on a Mac: a file still holding revoked tokens would
     /// be copied back over a freshly rolled pool.
-    static func rewriteAccountsEnv(_ content: String, keysByEmail: [String: String]) -> (content: String, replaced: Int)? {
-        let wanted = Dictionary(uniqueKeysWithValues: keysByEmail.map { ($0.key.lowercased(), $0.value) })
+    struct Rotation {
+        let email: String
+        let previousKey: String?
+        let key: String
+        let uniqueEmail: Bool
+    }
+
+    static func rewriteAccountsEnv(_ content: String, rotation: Rotation) -> (content: String, replaced: Int, ambiguous: [String]) {
         var emailByIndex: [String: String] = [:]
+        var keyByIndex: [String: String] = [:]
         var nonAnthropic = Set<String>()
         let lines = content.components(separatedBy: "\n")
         func field(_ t: String, _ prefix: String) -> (index: String, value: String)? {
@@ -167,23 +175,33 @@ enum ClaudeTokenFiles {
         for line in lines {
             let t = line.trimmingCharacters(in: .whitespaces)
             if let f = field(t, "ACCOUNT_EMAIL_") { emailByIndex[f.index] = f.value.lowercased() }
+            if let f = field(t, "ACCOUNT_KEY_") { keyByIndex[f.index] = f.value }
             // One email can be both a Claude account and another provider's
             // entry (robb@ is a z.ai key too): only Anthropic entries — no
             // provider line, or `anthropic` — may receive a Claude token.
             if let f = field(t, "ACCOUNT_PROVIDER_"),
                AccountProvider(stored: f.value) != .anthropic { nonAnthropic.insert(f.index) }
         }
+        let matching = Set(emailByIndex.keys.filter { emailByIndex[$0] == rotation.email }).subtracting(nonAnthropic)
+        let previousIndices = matching.filter { keyByIndex[$0] != nil && keyByIndex[$0] == rotation.previousKey }
+        let oldIndex = previousIndices.count == 1 ? previousIndices.first : nil
+        let alreadyPresent = matching.contains { keyByIndex[$0] == rotation.key }
         var replaced = 0
+        var ambiguous: [String] = []
         let out = lines.map { line -> String in
             let t = line.trimmingCharacters(in: .whitespaces)
             guard t.hasPrefix("ACCOUNT_KEY_"), let eq = t.firstIndex(of: "=") else { return line }
             let idx = String(t[t.index(t.startIndex, offsetBy: "ACCOUNT_KEY_".count)..<eq])
-            guard !nonAnthropic.contains(idx), let email = emailByIndex[idx], let key = wanted[email] else { return line }
+            guard matching.contains(idx) else { return line }
             let current = String(t[t.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-            guard current != key else { return line }
+            guard current != rotation.key else { return line }
+            guard (idx == oldIndex && current == rotation.previousKey) || (rotation.uniqueEmail && matching.count == 1) else {
+                if oldIndex == nil && !alreadyPresent { ambiguous.append(idx) }
+                return line
+            }
             replaced += 1
-            return "ACCOUNT_KEY_\(idx)=\(key)"
+            return "ACCOUNT_KEY_\(idx)=\(rotation.key)"
         }
-        return replaced > 0 ? (out.joined(separator: "\n"), replaced) : nil
+        return (out.joined(separator: "\n"), replaced, ambiguous)
     }
 }

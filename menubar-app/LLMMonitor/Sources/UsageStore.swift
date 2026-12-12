@@ -968,11 +968,8 @@ class UsageStore: ObservableObject {
     }
 
     /// One-time-per-launch healing pass (#45): merges account rows that
-    /// share the same `(email, provider)` pair. Matching is provider-scoped
-    /// so a Claude and a ChatGPT account under one address never merge —
-    /// same guard `resolveOpenAIAccountId` and `AccountSync.importAccount`
-    /// already apply. Idempotent: once only one row remains per (email,
-    /// provider), the grouping query below finds nothing to merge.
+    /// share an email within one provider. Claude seats must also share an
+    /// organization, as the same email may hold a seat in more than one.
     // Pure function of its argument — touches no instance/class main-actor
     // state.
     private nonisolated static func mergeDuplicateAccountsSharingEmail(_ db: Connection) {
@@ -993,13 +990,16 @@ class UsageStore: ObservableObject {
                 guard let id = row[0] as? String,
                       let provider = row[1] as? String,
                       let email = row[2] as? String else { continue }
+                if AccountProvider(stored: provider) == .anthropic && ClaudeSeat.normalizedEmail(email) == nil { continue }
                 candidates.append(Candidate(id: id, provider: provider, email: email, lastUpdated: row[3] as? String))
             }
 
-            // Group key uses a separator that cannot appear in either field
-            // (both come from the accounts table, never user-typed free
-            // text) so an email/provider pair can't collide with another.
-            let groups = Dictionary(grouping: candidates) { "\($0.email)\u{0}\($0.provider)" }
+            let groups = Dictionary(grouping: candidates) { candidate in
+                if AccountProvider(stored: candidate.provider) == .anthropic {
+                    return [candidate.provider, candidate.email, ClaudeSeat.org(of: candidate.id)]
+                }
+                return [candidate.provider, candidate.email]
+            }
             for (_, group) in groups where group.count > 1 {
                 let survivorId = pickMergeSurvivor(group.map { (id: $0.id, lastUpdated: $0.lastUpdated) })
                 for candidate in group where candidate.id != survivorId {
@@ -1040,12 +1040,13 @@ class UsageStore: ObservableObject {
     // state.
     @discardableResult
     private nonisolated static func mergeAccountRow(
-        _ db: Connection, from loserId: String, into survivorId: String, prepareSurvivor: () throws -> Bool
+        _ db: Connection, from loserId: String, into survivorId: String,
+        inTransaction: Bool = false, prepareSurvivor: () throws -> Bool
     ) -> Bool {
         do {
-            try db.execute("BEGIN IMMEDIATE")
+            if !inTransaction { try db.execute("BEGIN IMMEDIATE") }
             guard try prepareSurvivor() else {
-                try db.execute("ROLLBACK")
+                if !inTransaction { try db.execute("ROLLBACK") }
                 return false
             }
             try db.run("UPDATE usage_history SET account_id = ? WHERE account_id = ?", survivorId, loserId)
@@ -1096,14 +1097,14 @@ class UsageStore: ObservableObject {
                        survivorId, primaryAccountSettingKey, loserId)
 
             try db.run("DELETE FROM accounts WHERE id = ?", loserId)
-            try db.execute("COMMIT")
+            if !inTransaction { try db.execute("COMMIT") }
             FileLogger.shared.info(
                 "mergeAccountRow: merged \(loserId.prefix(8))… into \(survivorId.prefix(8))…",
                 category: "DB"
             )
             return true
         } catch {
-            try? db.execute("ROLLBACK")
+            if !inTransaction { try? db.execute("ROLLBACK") }
             FileLogger.shared.error(
                 "mergeAccountRow: merge of \(loserId.prefix(8))… into \(survivorId.prefix(8))… failed: \(error)",
                 category: "DB"
@@ -1120,11 +1121,14 @@ class UsageStore: ObservableObject {
     /// only its key is wrong. Copies the row under `newId`, then merges `oldId`
     /// into it with `mergeAccountRow`, so every account-keyed table moves in
     /// one transaction. Refuses if `newId` already exists (that is a merge of
-    /// two real accounts, not a re-key).
+    /// two real accounts, not a re-key). When the caller owns the transaction,
+    /// it must roll back if this returns false.
     @discardableResult
-    nonisolated static func rekeyAccount(_ db: Connection, from oldId: String, to newId: String) -> Bool {
+    nonisolated static func rekeyAccount(
+        _ db: Connection, from oldId: String, to newId: String, inTransaction: Bool = false
+    ) -> Bool {
         guard oldId != newId else { return false }
-        return mergeAccountRow(db, from: oldId, into: newId) {
+        return mergeAccountRow(db, from: oldId, into: newId, inTransaction: inTransaction) {
             guard (try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", newId)) as? Int64 == 0,
                   (try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", oldId)) as? Int64 == 1 else { return false }
             let others = tableColumns(db, "accounts").subtracting(["id"]).sorted()

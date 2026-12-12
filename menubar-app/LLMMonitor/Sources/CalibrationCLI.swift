@@ -9,7 +9,7 @@ import Foundation
 /// (rjwalters/loom#8063) without the app running.
 ///
 /// The output goes to **stdout** and carries no identity beyond the opaque
-/// account ids already present in the database — no email, no path, no token.
+/// account ids. Older ids that contain an email are replaced with stable aliases.
 /// A database path is only ever echoed through `QuotaCalibration.redactPath`.
 enum CalibrationCLI {
     /// `args` is everything after the `calibrate` subcommand itself.

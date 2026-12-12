@@ -50,7 +50,7 @@ struct RollTokenView: View {
                     Text("Copy this script, open the browser console (⌥⌘J), paste it, and press Return. It revokes every authorization token on the account.")
                         .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                     Button {
-                        TokenRoller.copyScript(orgId: account.id)
+                        TokenRoller.copyScript(orgId: ClaudeSeat.org(of: account.id))
                         copiedScript = true
                     } label: {
                         Label(copiedScript ? "Copied — paste into the console" : "Copy revoke script",
@@ -208,13 +208,10 @@ struct RollTokenView: View {
         guard !token.isEmpty else { return }
         importStatus = .working
         Task {
-            let (orgId, error) = await oauthPoller.addAccountWithToken(token, email: account.email)
+            let (_, error) = await oauthPoller.addAccountWithToken(token, selectedAccountId: account.id)
             await MainActor.run {
                 if let error = error {
                     importStatus = .failure(error)
-                } else if orgId != account.id {
-                    // Guard against pasting a different account's token into this roll.
-                    importStatus = .failure("That token belongs to a different account (\(orgId ?? "unknown")).")
                 } else {
                     importStatus = .success("New token imported and verified.")
                     revokeCheck = .unchecked

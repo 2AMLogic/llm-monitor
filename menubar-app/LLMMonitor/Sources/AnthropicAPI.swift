@@ -77,7 +77,11 @@ typealias AnthropicAPIError = ProviderAPIError
 // Sendable), every method is a pure function of its arguments plus that
 // session, and there is no other instance-level mutable state.
 final class AnthropicAPIClient: Sendable {
-    private let session = URLSession.shared
+    private let session: URLSession
+
+    init(session: URLSession = .shared) {
+        self.session = session
+    }
 
     /// Ping a token with a minimal Haiku inference call.
     /// Both 200 and 429 responses include rate-limit headers with exact utilization data.

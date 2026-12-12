@@ -1245,12 +1245,12 @@ llm-monitor accounts import accounts.json
   provision <label>`. To carry across *which identities a host should have*
   (names only, still no credentials), use the popover's Copy/Paste — see
   [Declaring which identities a host should have](#declaring-which-identities-a-host-should-have).
-- **Idempotent, upsert-by-email:** `import` matches accounts by email
-  (falling back to id when email is absent), creates any account it doesn't
-  find locally, and updates the rest — except it **never regresses a newer
-  local record**: if the local `last_updated` is at least as recent as the
-  imported one, that account is left untouched. Safe to re-run against the
-  same file, and safe to import an older export after newer local polls.
+- **Repeat imports preserve local history.** For Claude, `import` matches
+  seats within their organization by normalized email or a known credential.
+  The first seat can differ between hosts. Each keeps its local account ID
+  and readings when it receives the other's bundle. For z.ai, import matches
+  by email and falls back to the account ID. An account is updated only
+  when the imported record is newer.
   `--dry-run` previews the account count without writing anything, and `-` as
   the path reads the export from stdin.
 - **A fresh host needs no prior store:** `import` creates
@@ -1455,12 +1455,18 @@ LLM_MONITOR_CLAUDE_TOKEN_DIRS=~/tokens-a:~/tokens-b llm-monitor claude sync
 ```
 
 **When it runs.** The app and the headless daemon sync at launch and on every
-poll tick. A token that is already stored is skipped without a network call,
-so the steady-state cost is reading the directories. A changed token is pinged
-once and filed under the account whose org id it reports: the credential is
-rolled in place and history is kept. If no account has that org id but the
-file's email names an account stored under a different id, that row is
-re-keyed with all of its history; otherwise a new account is created.
+poll tick. A changed token is matched to its reported organization and indexed
+seat email. An unchanged token needs another network check only if polling
+flagged an organization mismatch. If the same email appears in a new
+organization, sync keeps a separate history unless the previous credential
+also reports the new organization. In that case, the original history moves
+with the seat.
+
+For memberships sharing an email, sync uses the previous key to identify the
+entry to rotate in `accounts.env`. If the entry is ambiguous, `claude sync`
+reports its index so you can update the file. Copy Accounts leaves an unknown
+Claude email empty. To paste a new token for an existing organization, fill
+in `ACCOUNT_EMAIL_N` with the seat's email.
 
 **On demand.**
 

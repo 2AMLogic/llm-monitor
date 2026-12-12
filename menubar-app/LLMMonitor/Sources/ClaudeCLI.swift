@@ -60,7 +60,8 @@ enum ClaudeCLI {
                 print("Every token file is already current. Nothing to do.")
             }
             for r in results {
-                print("  \(r.success ? "ok  " : "FAIL") \(r.email)\(r.error.map { " — \($0)" } ?? "")")
+                let detail = r.error ?? r.warning
+                print("  \(r.success ? "ok  " : "FAIL") \(r.email)\(detail.map { " — \($0)" } ?? "")")
             }
             let failed = results.filter { !$0.success }.count
             print("Synced \(results.count - failed)/\(results.count) changed token file(s).")
