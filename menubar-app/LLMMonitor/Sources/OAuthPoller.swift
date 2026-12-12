@@ -860,8 +860,16 @@ class OAuthPoller: ObservableObject {
     /// the matching entries in accounts.env so bootstrap sees the new keys.
     @discardableResult
     func syncClaudeTokenFiles(directories: [String] = ClaudeTokenFiles.directories()) async -> [EnvImportResult] {
+        let files = ClaudeTokenFiles.scan(directories: directories)
+        let batchKeys = Set(files.map(\.token))
+        var keysByEmail: [String: Set<String>] = [:]
+        for file in files {
+            if let email = ClaudeSeat.normalizedEmail(file.email) {
+                keysByEmail[email, default: []].insert(file.token)
+            }
+        }
         var results: [EnvImportResult] = []
-        for file in ClaudeTokenFiles.scan(directories: directories) {
+        for file in files {
             let label = file.email ?? file.name
             let ping: PingResponse
             do {
@@ -923,7 +931,10 @@ class OAuthPoller: ObservableObject {
                 continue
             }
             writePingToDB(accountId: accountId, ping: ping)
-            let warning = updateAccountsEnvFiles(for: file, accountId: accountId, previousKey: previousKey)
+            let emailSharedInBatch = ClaudeSeat.normalizedEmail(file.email)
+                .map { (keysByEmail[$0]?.count ?? 0) > 1 } ?? false
+            let warning = updateAccountsEnvFiles(for: file, accountId: accountId, previousKey: previousKey,
+                                                 batchKeys: batchKeys, emailSharedInBatch: emailSharedInBatch)
             flog.info("syncClaudeTokenFiles: \(file.name) → org \(org.prefix(8))…", category: fcat)
             results.append(EnvImportResult(email: label, success: true, error: nil, warning: warning))
         }
@@ -933,7 +944,10 @@ class OAuthPoller: ObservableObject {
     /// Replace the rolled accounts' `ACCOUNT_KEY_N` in the master and local
     /// `accounts.env` (only lines for those emails change; the file stays
     /// `0600`, written atomically). Logs counts, never keys.
-    private func updateAccountsEnvFiles(for file: ClaudeTokenFile, accountId: String, previousKey: String?) -> String? {
+    private func updateAccountsEnvFiles(
+        for file: ClaudeTokenFile, accountId: String, previousKey: String?,
+        batchKeys: Set<String>, emailSharedInBatch: Bool
+    ) -> String? {
         guard let email = ClaudeSeat.normalizedEmail(file.email) else { return nil }
         var warnings: [String] = []
         do {
@@ -948,13 +962,17 @@ class OAuthPoller: ObservableObject {
             let shared = seats.contains { $0.key != accountId && ClaudeSeat.normalizedEmail($0.value) == email }
             let otherKeys = try db.prepare("SELECT DISTINCT access_token FROM oauth_credentials WHERE account_id != ?")
                 .bind(accountId)
-            var otherSeatKeys = Set<String>()
+            // Protect files that have yet to be processed, including unindexed
+            // ones. The batch alone cannot override a verified previous key.
+            var otherSeatKeys = batchKeys
+            otherSeatKeys.remove(file.token)
+            if let previousKey { otherSeatKeys.remove(previousKey) }
             while let row = try otherKeys.stepRow() {
                 if let key = row[0] as? String { otherSeatKeys.insert(key) }
             }
             let rotation = ClaudeTokenFiles.Rotation(
                 email: email, previousKey: previousKey, key: file.token,
-                uniqueEmail: !shared, otherSeatKeys: otherSeatKeys)
+                uniqueEmail: !shared && !emailSharedInBatch, otherSeatKeys: otherSeatKeys)
             for path in [masterAccountsPath, localAccountsPath] where FileManager.default.fileExists(atPath: path) {
                 do {
                     let content = try String(contentsOfFile: path, encoding: .utf8)

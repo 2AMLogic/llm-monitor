@@ -95,6 +95,7 @@ enum SelfTest {
         ("ClaudeTokenClipboardSeats", { runClaudeSeatFixture(verifyClaudeClipboardSeats) }),
         ("ClaudeTokenMembershipRotation", { runClaudeSeatFixture(verifyClaudeMembershipRotation) }),
         ("ClaudeTokenEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeEnvKeyOwnership) }),
+        ("ClaudeTokenColdEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeColdEnvKeyOwnership) }),
         ("ClaudeTokenRepairWithSibling", { runClaudeSeatFixture(verifyClaudeRepairWithSibling) }),
         ("ClaudeAccountRekey", { testClaudeAccountRekey() }),
         // The macOS-only ProviderColumnVisibility entry is spliced in here by
@@ -2424,6 +2425,13 @@ enum SelfTest {
         let separateSeat = try? ClaudeSeat.accountId(org: "org-team", email: "b@x.com", existing: unnamedSeat)
         expect(separateSeat?.hasPrefix("org-team:seat-") == true && separateSeat?.contains("@") == false,
                "an unmatched email gets an opaque ID and leaves an unnamed legacy seat intact")
+        let legacyLabel = Account(id: "org-team", accountName: "a@example.test", email: "b@example.test",
+                                  plan: nil, lastUpdated: nil, latestPercent: nil)
+        expectEqual(legacyLabel.displayName, "a@example.test", "the legacy label remains editable")
+        expectEqual(legacyLabel.distinctClaudeSeatEmail, "b@example.test", "the row also identifies the actual seat")
+        let matchingLabel = Account(id: "org-team", accountName: "B@example.test", email: "b@example.test",
+                                    plan: nil, lastUpdated: nil, latestPercent: nil)
+        expect(matchingLabel.distinctClaudeSeatEmail == nil, "an equivalent label already identifies the seat")
     }
 
     private final class ClaudeSeatFixtureProtocol: URLProtocol, @unchecked Sendable {
@@ -2724,6 +2732,42 @@ enum SelfTest {
                "rotation reports both preserved indices")
     }
 
+    private static func verifyClaudeColdEnvKeyOwnership(in dir: URL, session: URLSession) async throws {
+        let team = ClaudeSeatFixtureProtocol.token("b")
+        let other = ClaudeSeatFixtureProtocol.token("other-org")
+        for (order, tokens) in [[team, other], [other, team]].enumerated() {
+            let folder = dir.appendingPathComponent("batch-\(order)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let path = folder.appendingPathComponent("usage.db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let master = folder.appendingPathComponent("accounts.env")
+            let local = folder.appendingPathComponent("accounts.local.env")
+            let masterEntries = "ACCOUNT_EMAIL_1=b@example.test\nACCOUNT_KEY_1=\(other)\n"
+            let localEntries = "ACCOUNT_EMAIL_7=b@example.test\nACCOUNT_KEY_7=\(team)\n"
+            try masterEntries.write(to: master, atomically: true, encoding: .utf8)
+            try localEntries.write(to: local, atomically: true, encoding: .utf8)
+            try #"{"accounts":[{"file":"first.token","email":"b@example.test"},{"file":"second.token","email":"B@example.test"}]}"#.write(
+                to: folder.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+            try tokens[0].write(to: folder.appendingPathComponent("first.token"), atomically: true, encoding: .utf8)
+            try tokens[1].write(to: folder.appendingPathComponent("second.token"), atomically: true, encoding: .utf8)
+
+            let imported = await poller.syncClaudeTokenFiles(directories: [folder.path])
+            expectEqual(imported.map(\.success), [true, true], "both memberships import on a cold sync")
+            let unchanged = await poller.syncClaudeTokenFiles(directories: [folder.path])
+            expect(unchanged.isEmpty, "the next sync recognizes both stored credentials")
+            let db = try openDatabase(path)
+            let active = try db.prepare("""
+                SELECT account_id, access_token FROM oauth_credentials WHERE is_active = 1 ORDER BY account_id
+                """).map { $0.compactMap { $0 as? String } }
+            expectEqual(active, [["org-other", other], ["org-team", team]], "each membership keeps its own key in SQLite")
+            expectEqual(try String(contentsOf: master, encoding: .utf8), masterEntries,
+                        "the cold sync preserves the master membership's key in either file order")
+            expectEqual(try String(contentsOf: local, encoding: .utf8), localEntries,
+                        "the cold sync preserves the local membership's key in either file order")
+        }
+    }
+
     private static func verifyClaudeRepairWithSibling(in dir: URL, session: URLSession) async throws {
         let a = ClaudeSeatFixtureProtocol.token("a")
         let b = ClaudeSeatFixtureProtocol.token("b")
@@ -2742,6 +2786,12 @@ enum SelfTest {
             try db.run("UPDATE oauth_credentials SET last_error = ? WHERE account_id = 'wrong-id'",
                        OAuthPoller.claudeOrgDriftMessage(rowId: "wrong-id", reportedOrg: "org-team"))
             try db.run("INSERT INTO usage_history (account_id, timestamp, session_percent) VALUES ('wrong-id', '2026-09-20T00:00:00Z', 75)")
+            let observedAt = Date(timeIntervalSince1970: 1_800_000_000)
+            let siblingGrants: [ClaudeResetCredits.Grant] = [.init(resetsLeft: 1)]
+            let repairedGrants: [ClaudeResetCredits.Grant] = [.init(resetsLeft: 2)]
+            let store = UsageStore(dbPath: path)
+            try store.saveClaudeResets(matching: "org-team", grants: siblingGrants, observedAt: observedAt)
+            try store.saveClaudeResets(matching: "wrong-id", grants: repairedGrants, observedAt: observedAt)
             try #"{"accounts":[{"file":"bob.token","email":"b@example.test"}]}"#.write(
                 to: folder.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
             try fileToken.write(to: folder.appendingPathComponent("bob.token"), atomically: true, encoding: .utf8)
@@ -2766,6 +2816,14 @@ enum SelfTest {
                         "the repaired seat keeps both its historical and new readings")
             expectEqual(history.bind("org-team").compactMap { $0[0] as? Double }, [10],
                         "the sibling keeps its own history")
+            expectEqual(UsageStore.loadClaudeResets(db: db, accountId: repairedID)?.grants, repairedGrants,
+                        "the repaired seat keeps its saved grants")
+            expectEqual(UsageStore.loadClaudeResets(db: db, accountId: repairedID)?.observedAt, observedAt,
+                        "repair preserves the timestamp of the saved reading")
+            expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-team")?.grants, siblingGrants,
+                        "the sibling keeps its own saved grants")
+            expect(UsageStore.loadClaudeResets(db: db, accountId: "wrong-id") == nil,
+                   "the retired ID has no orphaned reset reading")
             let unchanged = await poller.syncClaudeTokenFiles(directories: [folder.path])
             expect(unchanged.isEmpty, "the repaired credential is recognized on the next sync")
         }
@@ -6433,24 +6491,26 @@ enum SelfTest {
                         (account_id, label, source, provider, access_token, is_active, created_at, updated_at)
                     VALUES ('org-a', 'a@example.com', 'token', 'anthropic', 'tok-test', 1, ?, ?)
                 """, stamp, stamp)
-                expect(store.claudeAccountId(matching: "A@example.com") == "org-a", "email resolves case-insensitively")
-                expect(store.claudeAccountId(matching: "nobody@example.com") == nil, "unknown account resolves to nil")
-                expect(!store.saveClaudeResets(accountId: "ghost", grants: held, observedAt: now),
-                       "an unknown account is refused")
+                do {
+                    try store.saveClaudeResets(matching: "nobody@example.com", grants: held, observedAt: now)
+                    expect(false, "an unknown account is refused")
+                } catch UsageStore.ClaudeResetImportError.accountNotFound {
+                    expect(true, "an unknown account is refused")
+                }
                 expect((try db.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64) == 0,
                        "a refused import writes nothing")
 
                 // Store `zero` first (whose fixture carries top-level and per-grant identity fields).
-                expect(store.saveClaudeResets(accountId: "org-a", grants: zero, observedAt: now), "import stores zero")
+                try store.saveClaudeResets(matching: "A@example.com", grants: zero, observedAt: now)
                 expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-a")?.grants, zero,
-                            "stored zero grants round-trip")
+                            "stored zero grants round-trip after a case-insensitive email lookup")
                 let json = (try db.scalar("SELECT grants_json FROM claude_reset_readings") as? String) ?? ""
                 for secret in ["SECRET", "acct-SECRET-456", "leak@example.com", "org-SECRET-123"] {
                     expect(!json.contains(secret), "no identity field reaches the DB (\(secret))")
                 }
 
                 // Replacing with `held` updates the single row in place.
-                expect(store.saveClaudeResets(accountId: "org-a", grants: held, observedAt: now), "import replaces")
+                try store.saveClaudeResets(matching: "org-a", grants: held, observedAt: now)
                 expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-a")?.grants, held,
                             "replaced grants round-trip")
                 expectEqual(try db.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64, 1,
@@ -6461,8 +6521,7 @@ enum SelfTest {
                     .init(type: "weekly", resetsLeft: 1, usableNow: false),
                     .init(type: "full", resetsLeft: 1, usableNow: true),
                 ]
-                expect(store.saveClaudeResets(accountId: "org-a", grants: mixedGrants, observedAt: Date()),
-                       "mixed grants store")
+                try store.saveClaudeResets(matching: "org-a", grants: mixedGrants, observedAt: Date())
                 let rankingPath = dir.appendingPathComponent("ranking.json").path
                 RankingExporter.exportNow(dbPath: dbPath, outputPath: rankingPath)
                 let rankingRoot = try JSONSerialization.jsonObject(
@@ -6539,6 +6598,32 @@ enum SelfTest {
                     let legacyRanking = legacyDir.appendingPathComponent("ranking.json")
                     expect(FileManager.default.fileExists(atPath: legacyRanking.path),
                            "CLI import refreshes ranking.json beside --db")
+
+                    try legacyDB.run("INSERT INTO accounts (id, email) VALUES ('org-other', ' A@example.com ')")
+                    let ambiguousRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "A@example.com", "--db", legacyDBPath, "-"],
+                        input: Data(heldBody.utf8),
+                        timeout: 60
+                    )
+                    let diagnostic = String(decoding: ambiguousRun.stderr, as: UTF8.self)
+                    expect(ambiguousRun.status != 0, "an ambiguous Claude email exits non-zero")
+                    expect(diagnostic.contains("Use an account ID") && diagnostic.contains("org-legacy")
+                           && diagnostic.contains("org-other"), "the error lists the possible account IDs")
+                    expectEqual(UsageStore.loadClaudeResets(db: legacyDB, accountId: "org-legacy")?.grants, zero,
+                                "an ambiguous import leaves the existing reading intact")
+                    expect(UsageStore.loadClaudeResets(db: legacyDB, accountId: "org-other") == nil,
+                           "an ambiguous import creates no reading")
+
+                    let explicitRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "org-other", "--db", legacyDBPath, "-"],
+                        input: Data(heldBody.utf8),
+                        timeout: 60
+                    )
+                    expectEqual(explicitRun.status, 0, "an explicit ID selects the intended membership")
+                    expectEqual(UsageStore.loadClaudeResets(db: legacyDB, accountId: "org-other")?.grants, held,
+                                "the reset reading is stored under the selected membership")
                 }
             }
         } catch {

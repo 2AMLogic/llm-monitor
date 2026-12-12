@@ -155,8 +155,8 @@ enum ClaudeTokenFiles {
     // MARK: - accounts.env
 
     /// A previous key identifies the membership even when two orgs use the
-    /// same email. Email alone is sufficient only when unique in both stores
-    /// and the env key does not belong to another account.
+    /// same email. Email alone is sufficient only when unique across the env
+    /// file, database, and sync batch, and the env key has no other owner.
     ///
     /// Exists because loom-daemon's `tokens bootstrap` ranks this app's
     /// `accounts.env` first on a Mac: a file still holding revoked tokens would

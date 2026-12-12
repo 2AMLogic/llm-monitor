@@ -36,7 +36,7 @@ struct RollTokenView: View {
                 header
 
                 step(1, "Log in as this account") {
-                    Text("Open the Claude Code token page in your browser, signed in as **\(account.displayName)**.")
+                    Text("Open the Claude Code token page in your browser, signed in as **\(account.distinctClaudeSeatEmail ?? account.displayName)**.")
                         .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                     Button {
                         NSWorkspace.shared.open(TokenRoller.settingsURL)

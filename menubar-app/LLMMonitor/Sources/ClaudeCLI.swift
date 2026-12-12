@@ -135,10 +135,13 @@ enum ClaudeCLI {
         }
         let store = UsageStore(dbPath: resolvedDBPath)
         store.ensureDatabase()
-        guard let id = store.claudeAccountId(matching: account) else {
+        do {
+            try store.saveClaudeResets(matching: account, grants: grants, observedAt: Date())
+        } catch UsageStore.ClaudeResetImportError.accountNotFound {
             CLIArgs.fail("No Claude account matches '\(account)'. Nothing stored.")
-        }
-        guard store.saveClaudeResets(accountId: id, grants: grants, observedAt: Date()) else {
+        } catch UsageStore.ClaudeResetImportError.ambiguousAccount(let ids) {
+            CLIArgs.fail("Multiple Claude accounts match '\(account)'. Use an account ID from \(ids.joined(separator: ", ")).")
+        } catch {
             CLIArgs.fail("Could not store the reading.")
         }
         exportRanking(dbPath)

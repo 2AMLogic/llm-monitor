@@ -1655,10 +1655,18 @@ struct SummaryRow: View {
                 } else {
                     HStack(spacing: 4) {
                         ProviderBadge(provider: account.provider)
-                        Text(account.displayName)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .foregroundColor(isAbsent ? .secondary : .primary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(account.displayName)
+                                .foregroundColor(isAbsent ? .secondary : .primary)
+                            if let email = account.distinctClaudeSeatEmail {
+                                Text(email)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .help(email)
+                            }
+                        }
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         if account.scope == .personal {
                             Text("Personal")
                                 .font(.caption2)

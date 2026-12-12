@@ -76,6 +76,14 @@ struct Account: Identifiable {
     var displayName: String {
         accountName ?? email ?? id
     }
+
+    /// The stored seat identity when the row's label does not show it.
+    var distinctClaudeSeatEmail: String? {
+        guard provider == .anthropic, let email,
+              let normalized = ClaudeSeat.normalizedEmail(email),
+              normalized != ClaudeSeat.normalizedEmail(displayName) else { return nil }
+        return email.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 struct UsageRecord: Identifiable {
@@ -1065,6 +1073,18 @@ class UsageStore: ObservableObject {
                 try db.run("UPDATE OR IGNORE quota_calibration_daily SET account_id = ? WHERE account_id = ?", survivorId, loserId)
                 try db.run("DELETE FROM quota_calibration_daily WHERE account_id = ?", loserId)
             }
+            if !tableColumns(db, "claude_reset_readings").isEmpty {
+                // A rekey carries the saved reading with the seat. If duplicate
+                // account rows are merged, keep the more recent reading.
+                try db.run("""
+                    INSERT INTO claude_reset_readings (account_id, observed_at, grants_json)
+                    SELECT ?, observed_at, grants_json FROM claude_reset_readings WHERE account_id = ?
+                    ON CONFLICT(account_id) DO UPDATE SET
+                        observed_at = excluded.observed_at, grants_json = excluded.grants_json
+                    WHERE excluded.observed_at > claude_reset_readings.observed_at
+                    """, survivorId, loserId)
+                try db.run("DELETE FROM claude_reset_readings WHERE account_id = ?", loserId)
+            }
 
             // Exactly one credential survives: the most recently renewed
             // between the two rows (falling back to updated_at for a
@@ -1693,27 +1713,39 @@ class UsageStore: ObservableObject {
         return nil
     }
 
-    /// Store the latest pasted reading for an existing account, replacing any
-    /// earlier one. Returns false (writing nothing) for an unknown account.
-    nonisolated func saveClaudeResets(accountId: String, grants: [ClaudeResetCredits.Grant], observedAt: Date) -> Bool {
-        guard let db = try? openDatabase(dbPath),
-              let json = ClaudeResetCredits.encode(grants),
-              (try? db.scalar("SELECT 1 FROM accounts WHERE id = ?", accountId)) != nil
-        else { return false }
-        let stamp = ISO8601DateFormatter().string(from: observedAt)
-        return (try? db.run(
-            "INSERT OR REPLACE INTO claude_reset_readings (account_id, observed_at, grants_json) VALUES (?, ?, ?)",
-            accountId, stamp, json)) != nil
+    enum ClaudeResetImportError: Error {
+        case accountNotFound
+        case ambiguousAccount([String])
+        case invalidGrants
     }
 
-    /// Resolve `<id|email>` to a Claude account id, or nil.
-    nonisolated func claudeAccountId(matching key: String) -> String? {
-        guard let db = try? openDatabase(dbPath, readonly: true),
-              let stmt = try? db.prepare(
-                "SELECT id FROM accounts WHERE provider = 'anthropic' AND (id = ? OR LOWER(email) = LOWER(?)) LIMIT 1")
-        else { return nil }
-        for row in stmt.bind(key, key) { return row[0] as? String }
-        return nil
+    /// Resolve the selector and write under one lock so the seat cannot be
+    /// rekeyed or gain a sibling between the lookup and the write.
+    nonisolated func saveClaudeResets(
+        matching selector: String, grants: [ClaudeResetCredits.Grant], observedAt: Date
+    ) throws {
+        guard let json = ClaudeResetCredits.encode(grants) else { throw ClaudeResetImportError.invalidGrants }
+        let db = try openDatabase(dbPath)
+        try db.execute("BEGIN IMMEDIATE")
+        defer { try? db.execute("ROLLBACK") }
+
+        let seats = try ClaudeSeat.stored(in: db)
+        let accountId: String
+        if seats.keys.contains(selector) {
+            accountId = selector
+        } else {
+            guard let email = ClaudeSeat.normalizedEmail(selector) else {
+                throw ClaudeResetImportError.accountNotFound
+            }
+            let matches = seats.filter { ClaudeSeat.normalizedEmail($0.value) == email }.keys.sorted()
+            guard let id = matches.first else { throw ClaudeResetImportError.accountNotFound }
+            guard matches.count == 1 else { throw ClaudeResetImportError.ambiguousAccount(matches) }
+            accountId = id
+        }
+        let stamp = ISO8601DateFormatter().string(from: observedAt)
+        try db.run("INSERT OR REPLACE INTO claude_reset_readings (account_id, observed_at, grants_json) VALUES (?, ?, ?)",
+                   accountId, stamp, json)
+        try db.execute("COMMIT")
     }
 
     /// One selected `usage_history` row shared by `loadFromDatabase` and
