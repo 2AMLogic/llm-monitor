@@ -1466,7 +1466,9 @@ For memberships sharing an email, sync uses the previous key to identify the
 entry to rotate in `accounts.env`. If the entry is ambiguous, `claude sync`
 reports its index so you can update the file. Copy Accounts leaves an unknown
 Claude email empty. To paste a new token for an existing organization, fill
-in `ACCOUNT_EMAIL_N` with the seat's email.
+in `ACCOUNT_EMAIL_N` with the seat's email. When Paste Accounts resolves all
+Claude entries, it removes omitted Claude work seats by their local account
+IDs. If any Claude entry fails to resolve, Paste keeps the existing Claude seats.
 
 **On demand.**
 

@@ -144,6 +144,8 @@ struct EnvImportResult {
     let success: Bool
     let error: String?
     var warning: String? = nil
+    /// The local account identified by a successful env import.
+    var accountId: String? = nil
     /// Which upstream this entry authenticated against. Defaults to
     /// `.anthropic` so existing call sites that predate multi-provider
     /// clipboard transfer (#67) — the file-read-error path in
@@ -163,25 +165,37 @@ struct EnvImportResult {
 /// Selects removal candidates for Paste Accounts (#338). The store rechecks
 /// each candidate's scope under the write lock before deleting it.
 enum PasteReplacement {
-    /// Accounts a paste removes: those of a provider the paste described with
-    /// a credentialed entry, whose email the paste does not list. A
-    /// **personal** account is never removed — Copy deliberately omits it, so
-    /// its absence from a paste says nothing about whether it is wanted here.
+    /// A credentialed entry arms replacement for its provider. An unresolved
+    /// Claude entry could belong to any local seat, even one with a different
+    /// email. Defer Claude removals until every pasted seat has a local ID.
     static func accountsToRemove(from accounts: [Account], results: [EnvImportResult]) -> [Account] {
-        var providersInPaste = Set(results.filter { !$0.identityOnly }.map { $0.provider })
-        // A token can identify a seat that the paste cannot name. Comparing
-        // email lists in that case can delete the seat we just imported.
-        if results.contains(where: { $0.provider == .anthropic && ClaudeSeat.normalizedEmail($0.email) == nil }) {
+        var providersInPaste = Set(results.filter { !$0.identityOnly }.map(\.provider))
+        if results.contains(where: { $0.provider == .anthropic && $0.accountId == nil }) {
             providersInPaste.remove(.anthropic)
         }
-        let pastedEmailsByProvider = Dictionary(grouping: results, by: { $0.provider })
+        let importedIds = Set(results.compactMap(\.accountId))
+        // For other providers a failed entry still protects its listed email.
+        let unresolvedEmails = Dictionary(grouping: results.filter { $0.accountId == nil }, by: \.provider)
             .mapValues { Set($0.map { $0.email.lowercased() }) }
         return accounts.filter { account in
-            guard account.scope != .personal else { return false }
-            guard providersInPaste.contains(account.provider) else { return false }
-            let pastedEmails = pastedEmailsByProvider[account.provider] ?? []
-            return !pastedEmails.contains((account.email ?? "").lowercased())
+            guard account.scope != .personal, providersInPaste.contains(account.provider),
+                  !importedIds.contains(account.id) else { return false }
+            return unresolvedEmails[account.provider]?.contains((account.email ?? "").lowercased()) != true
         }
+    }
+
+    @MainActor
+    static func removeOmittedAccounts(from store: UsageStore, results: [EnvImportResult]) -> Int {
+        guard results.contains(where: \.success) else { return 0 }
+        store.loadFromDatabase()
+        let candidates = accountsToRemove(from: store.accounts, results: results)
+        var removed = 0
+        for account in candidates {
+            if store.deleteAccount(accountId: account.id, preservingPersonal: true) {
+                removed += 1
+            }
+        }
+        return removed
     }
 }
 
@@ -758,37 +772,40 @@ class OAuthPoller: ObservableObject {
 
         var results: [EnvImportResult] = []
         for account in accounts {
+            let accountId: String?
             let error: String?
             var identityOnly = false
             switch (account.provider, account.token) {
             case (.anthropic, let token?):
-                (_, error) = await addAccountWithToken(token, email: account.email)
+                (accountId, error) = await addAccountWithToken(token, email: account.email)
             case (.openai, let token?):
-                (_, error) = await addOpenAIAccount(
+                (accountId, error) = await addOpenAIAccount(
                     accessToken: token,
                     refreshToken: account.refreshToken,
                     expiresAt: account.tokenExpiresAt
                 )
             case (.zai, let token?):
-                (_, error) = await addZaiAccount(
+                (accountId, error) = await addZaiAccount(
                     apiKey: token, email: account.email,
                     label: account.homeLabel ?? account.email
                 )
             case (.zai, nil):
                 // Identity-only declarations are a Codex concept (#135); a z.ai
                 // entry without its key has nothing to register.
+                accountId = nil
                 error = "z.ai entry carries no API key"
             case (_, nil):
                 // A declared identity: no credential to validate, so nothing
                 // is fetched or authenticated — a placeholder row is created
                 // and `codex provision` fills it in later (#135).
                 identityOnly = true
-                (_, error) = declareCodexIdentity(email: account.email, homeLabel: account.homeLabel)
+                (accountId, error) = declareCodexIdentity(email: account.email, homeLabel: account.homeLabel)
             }
             results.append(EnvImportResult(
                 email: account.email,
                 success: error == nil,
                 error: error,
+                accountId: accountId,
                 provider: account.provider,
                 identityOnly: identityOnly
             ))

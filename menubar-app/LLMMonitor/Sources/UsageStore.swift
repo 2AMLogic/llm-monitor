@@ -663,6 +663,22 @@ class UsageStore: ObservableObject {
             );
         """)
 
+        // Older releases could leave these references behind when a seat was
+        // removed. Clean up on deletion and on first insertion under a vacant
+        // ID, including a rekey destination. SQLite's AFTER INSERT does not
+        // fire for an upsert that updates an existing seat.
+        for (event, row) in [("DELETE", "OLD"), ("INSERT", "NEW")] {
+            try db.execute("""
+                CREATE TRIGGER IF NOT EXISTS clear_retired_seat_after_\(event)
+                AFTER \(event) ON accounts BEGIN
+                    DELETE FROM claude_reset_readings WHERE account_id = \(row).id;
+                    DELETE FROM quota_calibration_daily WHERE account_id = \(row).id;
+                    UPDATE token_sessions SET inferred_account_id = NULL WHERE inferred_account_id = \(row).id;
+                    UPDATE token_sessions SET override_account_id = NULL WHERE override_account_id = \(row).id;
+                END;
+                """)
+        }
+
         // Migration: add token_rolled_at to older DBs. `updated_at` can't serve
         // this — it's bumped on every poll — so we track token changes separately.
         // ADD COLUMN throws if it already exists; that's the expected no-op path.

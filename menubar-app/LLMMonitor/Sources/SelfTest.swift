@@ -93,6 +93,8 @@ enum SelfTest {
         ("ClaudeTokenTargetAndAccountsEnv", { testClaudeTokenTargetAndAccountsEnv() }),
         ("ClaudeTokenSeatImports", { runClaudeSeatFixture(verifyClaudeSeatImports) }),
         ("ClaudeTokenClipboardSeats", { runClaudeSeatFixture(verifyClaudeClipboardSeats) }),
+        ("ClaudeTokenPasteReplacement", { runClaudeSeatFixture(verifyClaudePasteReplacement) }),
+        ("ClaudeTokenRetiredSeatData", { runClaudeSeatFixture(verifyRetiredSeatData) }),
         ("ClaudeTokenMembershipRotation", { runClaudeSeatFixture(verifyClaudeMembershipRotation) }),
         ("ClaudeTokenEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeEnvKeyOwnership) }),
         ("ClaudeTokenColdEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeColdEnvKeyOwnership) }),
@@ -2619,6 +2621,129 @@ enum SelfTest {
         UsageStore(dbPath: dir.appendingPathComponent("destination.db").path).ensureDatabase()
         expectEqual(try db.scalar("SELECT COUNT(*) FROM accounts") as? Int64, 2,
                     "opening a legacy database cannot merge seats by a placeholder address")
+    }
+
+    private static func verifyClaudePasteReplacement(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        let store = UsageStore(dbPath: path)
+        store.ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let a = ClaudeSeatFixtureProtocol.token("a")
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        let email = "b@example.test"
+        _ = await poller.addAccountWithToken(a, email: "a@example.test")
+        guard let seatB = await poller.addAccountWithToken(b, email: email).orgId else {
+            expect(false, "B has a stored credential before Paste")
+            return
+        }
+        _ = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("other-org"), email: email)
+
+        func paste(_ emailForB: String) async -> [EnvImportResult] {
+            await poller.importFromEnvString("""
+                ACCOUNT_EMAIL_1=a@example.test
+                ACCOUNT_KEY_1=\(a)
+                ACCOUNT_EMAIL_2=\(emailForB)
+                ACCOUNT_KEY_2=\(b)
+                """)
+        }
+        let conflict = await paste("outdated@example.test")
+        expectEqual(conflict.map(\.success), [true, false], "the outdated email conflicts with B's stored token")
+        expectEqual(PasteReplacement.removeOmittedAccounts(from: store, results: conflict), 0,
+                    "a partial paste defers Claude deletions")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = ?", seatB) as? String,
+                    b, "B retains its credential after a conflicting paste")
+        func history() throws -> [Double] {
+            try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ? ORDER BY id")
+                .bind(seatB).compactMap { $0[0] as? Double }
+        }
+        expectEqual(try history(), [80], "B retains its history after a conflicting paste")
+
+        let valid = await paste(email)
+        expectEqual(valid.compactMap(\.accountId), ["org-team", seatB], "Paste returns the two local seat IDs")
+        expectEqual(PasteReplacement.removeOmittedAccounts(from: store, results: valid), 1,
+                    "only the unlisted membership is removed")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = 'org-other'") as? Int64, 0,
+                    "sharing B's email does not protect a different membership")
+        expectEqual(try history(), [80, 80], "the listed B seat retains both readings")
+    }
+
+    private static func verifyRetiredSeatData(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        let store = UsageStore(dbPath: path)
+        store.ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let org = "org-team"
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        _ = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("a"), email: "a@example.test")
+        try db.execute("""
+            INSERT INTO accounts (id) VALUES ('sibling');
+            INSERT INTO token_sessions (session_id, first_message_ts, inferred_account_id)
+                VALUES ('a', '2026-06-01', 'sibling');
+            INSERT INTO token_sessions (session_id, first_message_ts, override_account_id)
+                VALUES ('b', '2026-06-01', 'sibling');
+            INSERT INTO quota_calibration_daily (day, scope, weights_version, computed_at)
+                VALUES ('2026-06-01', 'pool', 'test', 'now');
+            """)
+        func seedRetiredData() throws {
+            try db.execute("""
+                INSERT INTO claude_reset_readings VALUES ('org-team', '2026-06-02T00:00:00Z', '[{"resets_left":7}]');
+                INSERT INTO quota_calibration_daily (day, scope, account_id, points_consumed, weights_version, computed_at)
+                    VALUES ('2026-06-01', 'account', 'org-team', 7, 'test', 'now');
+                UPDATE token_sessions SET override_account_id = 'org-team' WHERE session_id = 'a';
+                UPDATE token_sessions SET inferred_account_id = 'org-team' WHERE session_id = 'b';
+                """)
+        }
+        func attributions() throws -> [[String?]] {
+            try db.prepare("""
+                SELECT session_id, inferred_account_id, override_account_id FROM token_sessions ORDER BY session_id
+                """).map { $0.map { $0 as? String } }
+        }
+        func checkRetiredDataCleared(_ operation: String) throws {
+            expectEqual(try db.scalar("SELECT COUNT(*) FROM claude_reset_readings WHERE account_id = ?", org) as? Int64,
+                        0, "\(operation) clears the retired reset reading")
+            expectEqual(try db.scalar("SELECT COUNT(*) FROM quota_calibration_daily WHERE account_id = ?", org) as? Int64,
+                        0, "\(operation) clears the retired calibration")
+            expectEqual(try attributions(), [["a", "sibling", nil], ["b", nil, "sibling"]],
+                        "\(operation) detaches both retired references while preserving each session and its other owner")
+        }
+        try seedRetiredData()
+        expectEqual(UsageStore.loadClaudeResets(db: db, accountId: org)?.grants, [.init(resetsLeft: 7)],
+                    "A starts with seven readable reset credits")
+        expect(store.deleteAccount(accountId: org), "remove the first seat")
+        try checkRetiredDataCleared("deletion")
+
+        // Recreate the dangling references that an older deletion left on disk.
+        try seedRetiredData()
+        try UsageStore.applySchema(db)
+        let replacement = await poller.addAccountWithToken(b, email: "b@example.test")
+        expectEqual(replacement.orgId, org, "B acquires the vacant org ID")
+        try checkRetiredDataCleared("allocation")
+
+        expect(UsageStore.rekeyAccount(db, from: org, to: "wrong-id"), "seed a misidentified B")
+        try seedRetiredData()
+        let grants = [ClaudeResetCredits.Grant(resetsLeft: 2)]
+        try store.saveClaudeResets(matching: "wrong-id", grants: grants, observedAt: Date(timeIntervalSince1970: 0))
+        try db.execute("""
+            INSERT INTO quota_calibration_daily (day, scope, account_id, points_consumed, weights_version, computed_at)
+                VALUES ('2026-06-01', 'account', 'wrong-id', 2, 'test', 'now');
+            UPDATE token_sessions SET override_account_id = 'wrong-id' WHERE session_id = 'b';
+            """)
+        // A rotated file prompts sync to verify B's old token and repair its row.
+        try ClaudeSeatFixtureProtocol.token("rotated-b").write(
+            to: dir.appendingPathComponent("bob.token"), atomically: true, encoding: .utf8)
+        try #"{"accounts":[{"file":"bob.token","email":"b@example.test"}]}"#.write(
+            to: dir.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+        let repaired = await poller.syncClaudeTokenFiles(directories: [dir.path])
+        expectEqual(repaired.map(\.success), [true], "token-file sync repairs the misidentified seat")
+        expectEqual(UsageStore.loadClaudeResets(db: db, accountId: org)?.grants, grants,
+                    "repair keeps B's own older reset reading")
+        expectEqual(try db.scalar("SELECT points_consumed FROM quota_calibration_daily WHERE account_id = ?", org) as? Double,
+                    2, "repair keeps B's calibration on the conflicting day")
+        expectEqual(try attributions(), [["a", "sibling", nil], ["b", nil, org]], "only B's actual transcript attribution moves")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM quota_calibration_daily WHERE account_id IS NULL") as? Int64,
+                    1, "pool calibration survives deletion, allocation and repair")
     }
 
     private static func verifyClaudeMembershipRotation(in dir: URL, session: URLSession) async throws {
@@ -13031,7 +13156,7 @@ enum SelfTest {
             account("home", "home@example.test", .personal),
             account("zai-home", "zai@example.test", .personal, .zai),
         ]
-        let results = [EnvImportResult(email: "work@example.test", success: true, error: nil)]
+        let results = [EnvImportResult(email: "work@example.test", success: true, error: nil, accountId: "work-kept")]
         let removed = PasteReplacement.accountsToRemove(from: accounts, results: results).map { $0.id }
         expectEqual(removed, ["work-omitted"], "paste removes only the omitted work account of the same provider")
         let unnamed = EnvImportResult(email: "", success: false, error: "seat email required")
@@ -13059,7 +13184,7 @@ enum SelfTest {
                     INSERT INTO usage_history (account_id, timestamp) VALUES ('home', '2026-06-01T00:00:00Z');
                     """)
                 store.loadFromDatabase()
-                let results = [EnvImportResult(email: "work@example.test", success: true, error: nil)]
+                let results = [EnvImportResult(email: "work@example.test", success: true, error: nil, accountId: "work-kept")]
                 let candidates = PasteReplacement.accountsToRemove(from: store.accounts, results: results)
                 expectEqual(candidates.map { $0.id }.sorted(), ["gone", "home", "old-work"],
                             "all three omitted work accounts are initially eligible")

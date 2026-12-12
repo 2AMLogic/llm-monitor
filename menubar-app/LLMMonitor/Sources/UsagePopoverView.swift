@@ -1063,42 +1063,7 @@ struct UsagePopoverView: View {
                     return
                 }
 
-                store.loadFromDatabase()
-
-                // Replace semantics: the pasted list is now the full set — but
-                // only for the provider(s) the paste actually described (#67).
-                // Emails come from the paste even for entries whose token
-                // failed to import, so a transient failure won't delete an
-                // account that's listed.
-                //
-                // A pre-#67, Anthropic-only paste carries no OpenAI entries,
-                // so `providersInPaste` is just {.anthropic} and OpenAI
-                // accounts are left untouched exactly as before — the
-                // provider-scoping this replaced was doing the same job less
-                // generally. Only when the paste actually carries an entry
-                // for a given provider does that provider's absent accounts
-                // get removed.
-                //
-                // **Identity-only entries (#135) do not arm replace
-                // semantics.** A declaration says "this host should have this
-                // identity"; it is not a statement that every other Codex
-                // identity here is unwanted. Letting it delete would mean a
-                // paste from a host that happens to have fewer Codex accounts
-                // silently unregisters a working, provisioned home — a
-                // destructive act the operator never asked for, to undo work
-                // (`codex provision`) that can only be redone interactively.
-                //
-                // **Personal accounts (#338) are never removed**: Copy omits
-                // them, so their absence from a paste is not a request to
-                // delete them (see `PasteReplacement`).
-                let candidates = PasteReplacement.accountsToRemove(from: store.accounts, results: results)
-                var removed = 0
-                for account in candidates {
-                    if store.deleteAccount(accountId: account.id, preservingPersonal: true) {
-                        removed += 1
-                    }
-                }
-
+                let removed = PasteReplacement.removeOmittedAccounts(from: store, results: results)
                 let removedNote = removed == 0 ? "" : " · removed \(removed)"
                 flashTransferStatus("Imported \(ok) of \(results.count)\(removedNote)")
             }
