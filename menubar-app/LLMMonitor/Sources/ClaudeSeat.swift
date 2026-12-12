@@ -32,6 +32,30 @@ enum ClaudeSeat {
         return value
     }
 
+    /// Roll Token names a row before it validates the new token over the network.
+    /// Capture the selection even for a seat that has no credential yet.
+    struct SelectedCredential: Equatable {
+        let email: String?
+        let id: Int64?
+        let token: String?
+    }
+
+    static func selection(in db: Connection, accountId: String) throws -> [SelectedCredential] {
+        let rows = try db.prepare("""
+            SELECT a.email, c.id, c.access_token FROM accounts a
+            LEFT JOIN oauth_credentials c ON c.account_id = a.id
+            WHERE a.id = ? AND COALESCE(a.provider, 'anthropic') = 'anthropic'
+            ORDER BY c.id
+            """).bind(accountId)
+        var selection: [SelectedCredential] = []
+        while let row = try rows.stepRow() {
+            selection.append(SelectedCredential(email: normalizedEmail(row[0] as? String),
+                                                id: row[1] as? Int64, token: row[2] as? String))
+        }
+        guard !selection.isEmpty else { throw IdentityError.conflictingIdentity }
+        return selection
+    }
+
     /// Local Claude seats, optionally restricted to those holding a particular credential.
     static func stored(in db: Connection, matchingToken token: String? = nil) throws -> [String: String?] {
         let query = "SELECT id, email FROM accounts WHERE COALESCE(provider, 'anthropic') = 'anthropic'"

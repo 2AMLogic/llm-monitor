@@ -240,15 +240,26 @@ class OAuthPoller: ObservableObject {
 
     // MARK: - Add Account with Token
 
-    /// Resolve the seat and upsert its credential under the same write lock.
-    /// Terminal CLI imports can run while the app is syncing its token files.
-    private func saveClaudeImport(
-        token: String, email: String?, source: String,
-        resolve: (Connection, [String: String?], Set<String>) throws -> String
-    ) throws -> String {
+    private func withWriteTransaction<T>(_ write: (Connection) throws -> T) throws -> T {
         let db = try openDatabase(dbPath)
         try db.execute("BEGIN IMMEDIATE")
         do {
+            let result = try write(db)
+            try db.execute("COMMIT")
+            return result
+        } catch {
+            try? db.execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    /// Resolve the seat, upsert its credential and record the validation ping
+    /// under the same lock. Another process can delete or rotate this seat.
+    private func saveClaudeImport(
+        token: String, email: String?, source: String, ping: PingResponse?,
+        resolve: (Connection, [String: String?], Set<String>) throws -> String
+    ) throws -> String {
+        try withWriteTransaction { db in
             let accounts = try ClaudeSeat.stored(in: db)
             let tokenMatches = Set(try ClaudeSeat.stored(in: db, matchingToken: token).keys)
 
@@ -258,11 +269,8 @@ class OAuthPoller: ObservableObject {
                 in: db, accountId: id, email: seatEmail, orgName: nil, plan: "Max",
                 accessToken: token, source: source, provider: .anthropic,
                 refreshToken: nil, tokenExpiresAt: nil)
-            try db.execute("COMMIT")
+            if let ping { try writePing(in: db, accountId: id, ping: ping) }
             return id
-        } catch {
-            try? db.execute("ROLLBACK")
-            throw error
         }
     }
 
@@ -275,6 +283,15 @@ class OAuthPoller: ObservableObject {
         // OAuth tokens cannot contain whitespace. Strip line wrapping on paste.
         let token = token.filter { !$0.isWhitespace }
         guard !token.isEmpty else { return (nil, "Token is empty") }
+
+        let selection: [ClaudeSeat.SelectedCredential]?
+        do {
+            selection = try selectedAccountId.map { id in
+                try ClaudeSeat.selection(in: openDatabase(dbPath, readonly: true), accountId: id)
+            }
+        } catch {
+            return (nil, error.localizedDescription)
+        }
 
         let ping: PingResponse?
         let orgId: String
@@ -295,12 +312,14 @@ class OAuthPoller: ObservableObject {
 
         guard !orgId.isEmpty else { return (nil, "Could not identify account from token") }
         do {
-            let accountId = try saveClaudeImport(token: token, email: email, source: "token") { _, accounts, tokenMatches in
+            let accountId = try saveClaudeImport(token: token, email: email, source: "token", ping: ping) { db, accounts, tokenMatches in
+                if let selectedAccountId, try ClaudeSeat.selection(in: db, accountId: selectedAccountId) != selection {
+                    throw ClaudeSeat.IdentityError.conflictingIdentity
+                }
                 return try ClaudeSeat.accountId(
                     org: orgId, email: email, existing: accounts,
                     tokenMatches: tokenMatches, selectedId: selectedAccountId)
             }
-            if let ping { writePingToDB(accountId: accountId, ping: ping) }
             return (accountId, nil)
         } catch let error as ClaudeSeat.IdentityError {
             return (nil, error.localizedDescription)
@@ -913,7 +932,7 @@ class OAuthPoller: ObservableObject {
             var previousKey: String?
             do {
                 let source = try await verifiedRekeySource(for: file, org: org)
-                accountId = try saveClaudeImport(token: file.token, email: file.email, source: "token-file") { db, accounts, tokenMatches in
+                accountId = try saveClaudeImport(token: file.token, email: file.email, source: "token-file", ping: ping) { db, accounts, tokenMatches in
                     if let source, try uniqueActiveClaudeToken(in: db, for: source.id) != source.token {
                         throw ClaudeSeat.IdentityError.conflictingIdentity
                     }
@@ -947,7 +966,6 @@ class OAuthPoller: ObservableObject {
                 results.append(EnvImportResult(email: label, success: false, error: error.localizedDescription))
                 continue
             }
-            writePingToDB(accountId: accountId, ping: ping)
             let emailSharedInBatch = ClaudeSeat.normalizedEmail(file.email)
                 .map { (keysByEmail[$0]?.count ?? 0) > 1 } ?? false
             let warning = updateAccountsEnvFiles(for: file, accountId: accountId, previousKey: previousKey,
@@ -2608,17 +2626,19 @@ class OAuthPoller: ObservableObject {
         guard FileManager.default.fileExists(atPath: dbPath) else { return }
         do {
             let db = try openDatabase(dbPath)
-            let now = ISO8601DateFormatter().string(from: Date())
-            let marker = ProviderAPIError.unauthorizedMessage
-            try db.run("""
-                UPDATE oauth_credentials SET last_error = ?, updated_at = ?
-                WHERE id = ? AND last_error IS NOT ? AND (? = ? OR last_error IS NOT ?)
-                """,
-                error, now, id, error, error, marker, marker
-            )
+            try persistCredentialError(in: db, id: id, error: error)
         } catch {
             flog.error("Failed to record credential diagnostic: \(error.localizedDescription)", category: fcat)
         }
+    }
+
+    private func persistCredentialError(in db: Connection, id: Int64?, error: String) throws {
+        let now = ISO8601DateFormatter().string(from: Date())
+        let marker = ProviderAPIError.unauthorizedMessage
+        try db.run("""
+            UPDATE oauth_credentials SET last_error = ?, updated_at = ?
+            WHERE id = ? AND last_error IS NOT ? AND (? = ? OR last_error IS NOT ?)
+            """, error, now, id, error, error, marker, marker)
     }
 
     // MARK: - Token Rolling Support
@@ -2700,7 +2720,7 @@ class OAuthPoller: ObservableObject {
     /// without spending meaningful Fable quota.
     private let fableProbeInterval: TimeInterval = 1200  // 20 minutes → ~3×/hour
     private let fableProbeModel = "claude-fable-5"
-    private var lastFableProbeTimes: [String: Date] = [:]
+    private var lastFableProbeTimes: [Int64: Date] = [:]
 
     /// Poll all accounts (startup and manual refresh). Staggers next-poll times
     /// by spacing sequential calls so they naturally spread out.
@@ -2779,18 +2799,26 @@ class OAuthPoller: ObservableObject {
             // Fable is an Anthropic premium tier; other providers expose their
             // per-model sub-limits in the usage response itself.
             guard credential.provider == .anthropic else { continue }
-            guard let accountId = credential.accountId,
+            guard let id = credential.id, let accountId = credential.accountId,
                   let token = credential.accessToken else { continue }
-            let last = lastFableProbeTimes[accountId]
+            let last = lastFableProbeTimes[id]
             guard last == nil || now.timeIntervalSince(last!) >= fableProbeInterval else { continue }
 
+            probed += 1
             let (status, headers) = await apiClient.rawProbe(accessToken: token, model: fableProbeModel)
             if status > 0 {
-                archiveSnapshot(accountId: accountId, probeModel: "fable", httpStatus: status, headers: headers)
-                flog.info("Fable probe \(status) — org: \(accountId.prefix(8))... (\(headers.count) header(s))", category: fcat)
+                do {
+                    let archived = try withCurrentClaudeCredential(credential) { db in
+                        try archiveSnapshot(in: db, accountId: accountId, probeModel: "fable",
+                                            httpStatus: status, headers: headers)
+                    }
+                    guard archived else { continue }
+                    flog.info("Fable probe \(status) — org: \(accountId.prefix(8))... (\(headers.count) header(s))", category: fcat)
+                } catch {
+                    flog.error("Failed to archive Fable snapshot: \(error.localizedDescription)", category: fcat)
+                }
             }
-            lastFableProbeTimes[accountId] = Date()
-            probed += 1
+            lastFableProbeTimes[id] = Date()
         }
 
         return probed
@@ -3014,30 +3042,35 @@ class OAuthPoller: ObservableObject {
     /// as does rolling the token. Synchronous and internal (not private) so
     /// `selftest` can drive every branch without a network round-trip.
     func recordPollFailure(_ credential: OAuthCredential, error: Error) {
-        switch error {
-        case is CredentialExpiredError:
-            // The refresh path already recorded `.expired` plus an actionable
-            // message; downgrading it to the generic "revoked" would bury the
-            // reason.
-            return
-        case let missing as CredentialMissingError:
+        // The refresh path already recorded the expired credential's status.
+        if error is CredentialExpiredError { return }
+        let missing = error as? CredentialMissingError
+        let message = missing?.reason ?? error.localizedDescription
+        if credential.provider == .anthropic {
+            do {
+                let current = try withCurrentClaudeCredential(credential) { db in
+                    try persistCredentialError(in: db, id: credential.id, error: message)
+                }
+                guard current else { return }
+            } catch {
+                flog.error("Failed to record Claude poll failure: \(error.localizedDescription)", category: fcat)
+                return
+            }
+        } else if let id = credential.id {
+            persistCredentialError(id: id, error: message)
+        }
+
+        if let missing {
             // The throwing site already set `.missing` and its message in
             // memory; persist that message, never the 401 marker.
             if loggedMissingCredential.insert("\(credential.id ?? -1):\(missing.reason)").inserted {
                 flog.warning("Cannot poll \(credential.label): \(missing.reason)", category: fcat)
             }
-            if let id = credential.id {
-                persistCredentialError(id: id, error: missing.reason)
-            }
-        default:
+        } else {
             let status: TokenStatus
             if case ProviderAPIError.unauthorized = error { status = .revoked } else { status = .error }
-            let message = error.localizedDescription
             flog.error("Poll failed for \(credential.label): \(message)", category: fcat)
             updateCredentialStatus(credential, status: status, error: message)
-            if let id = credential.id {
-                persistCredentialError(id: id, error: message)
-            }
         }
     }
 
@@ -3072,6 +3105,21 @@ class OAuthPoller: ObservableObject {
         lastError = nil
     }
 
+    /// Account IDs can be reused after deletion, and a rotation keeps the
+    /// credential row ID. Check both identities and the token under the write lock.
+    private func withCurrentClaudeCredential(
+        _ credential: OAuthCredential, _ write: (Connection) throws -> Void
+    ) throws -> Bool {
+        try withWriteTransaction { db in
+            guard try db.scalar("""
+                SELECT 1 FROM oauth_credentials c JOIN accounts a ON a.id = c.account_id
+                WHERE c.id = ? AND c.account_id = ? AND c.access_token = ? AND c.is_active = 1
+                """, credential.id, credential.accountId, credential.accessToken) != nil else { return false }
+            try write(db)
+            return true
+        }
+    }
+
     private func pollAnthropic(_ credential: OAuthCredential) async throws {
         guard let token = credential.accessToken else {
             updateCredentialStatus(credential, status: .missing, error: "No access token")
@@ -3089,23 +3137,27 @@ class OAuthPoller: ObservableObject {
         // either the row's id is wrong or the token belongs to another account;
         // both used to be written here silently under the row's id (agent-18
         // in the 2026-09-26 roll). Flag it instead of attributing the reading.
-        if let message = Self.claudeOrgDriftMessage(rowId: accountId, reportedOrg: ping.organizationId) {
+        let drift = Self.claudeOrgDriftMessage(rowId: accountId, reportedOrg: ping.organizationId)
+        let current = try withCurrentClaudeCredential(credential) { db in
+            if let drift {
+                try persistCredentialError(in: db, id: credential.id, error: drift)
+            } else {
+                try writePing(in: db, accountId: accountId, ping: ping)
+                try updateCredentialLastPoll(in: db, credential: credential, error: nil)
+            }
+        }
+        guard current else { return }
+        if let message = drift {
             if claudeDriftReported.insert(accountId).inserted {
                 flog.warning("\(credential.label): \(message)", category: fcat)
-                if let id = credential.id { persistCredentialError(id: id, error: message) }
             }
             updateCredentialStatus(credential, status: .drifted, error: message)
             return
         }
         claudeDriftReported.remove(accountId)
 
-        writePingToDB(accountId: accountId, ping: ping)
-        updateCredentialLastPoll(credential, error: nil)
         updateCredentialStatus(credential, status: .valid, error: nil)
-
-        await MainActor.run {
-            self.lastError = nil
-        }
+        lastError = nil
     }
 
     /// Read one OpenAI/Codex account, preferring the transport that touches the
@@ -3866,23 +3918,24 @@ class OAuthPoller: ObservableObject {
 
     // MARK: - Write Usage Data to DB
 
-    private func writePingToDB(accountId: String, ping: PingResponse) {
+    private func writePing(in db: Connection, accountId: String, ping: PingResponse) throws {
         // `?? 0` preserves the long-standing Anthropic behavior of storing 0 for
         // an absent header. Anthropic always reports both windows in practice,
         // and existing history rows are all 0-filled, so keeping the coercion
         // here avoids introducing NULLs into a series that has never had them.
         let windows = ping.rateLimit
-        writeUsageToDB(
+        _ = try insertUsage(
+            in: db,
             accountId: accountId,
             sessionPercent: windows.session?.usedPercent ?? 0,
             weeklyPercent: windows.weekly?.usedPercent ?? 0,
             sessionReset: windows.session?.resetAtISO,
             weeklyReset: windows.weekly?.resetAtISO,
             rawFields: ping.rawHeaders,
-            probeModel: "haiku",
-            httpStatus: ping.httpStatus,
             namedLimits: windows.named
         )
+        try archiveSnapshot(in: db, accountId: accountId, probeModel: "haiku",
+                            httpStatus: ping.httpStatus, headers: ping.rawHeaders)
     }
 
     /// Persist a provider-agnostic usage reading.
@@ -3913,8 +3966,8 @@ class OAuthPoller: ObservableObject {
         )
     }
 
-    /// The single write path for both providers: one `usage_history` row plus a
-    /// verbatim `probe_snapshots` archive entry.
+    /// Store a provider snapshot as a usage reading and a raw archive entry.
+    /// Claude imports and polls call the same inserts inside their seat transaction.
     ///
     /// `namedLimits` additionally writes one `named_limits` row per entry
     /// (OpenAI's `additional_rate_limits[]`), stamped with the same timestamp
@@ -3940,152 +3993,168 @@ class OAuthPoller: ObservableObject {
 
         do {
             let db = try openDatabase(dbPath)
-            // `observedAt` is set when the reading was *recorded* earlier than
-            // it is being read (a Codex rollout snapshot): the row, and
-            // `last_updated`, carry that instant so the staleness backstop sees
-            // the reading's real age. Re-reading the same snapshot is a no-op.
-            // One clock read for the whole write (#310): the reset-bracketing
-            // timestamps below derive from the same `Date`, so the synthetic
-            // zero row can never be *newer* than the real row — at worst they
-            // tie on a whole second, and the real row (inserted last) wins the
-            // `rowid DESC` tiebreak every "newest row" read now carries.
-            let nowDate = observedAt ?? Date()
-            // Preserve subsecond observations across every source participating
-            // in the comparison. Whole-second rows keep their canonical `...Z`
-            // spelling via `UsageRecord.preciseISO`.
-            let now = observedAt.map { rawFields["observed_at"] ?? UsageRecord.preciseISO($0) }
-                ?? ISO8601DateFormatter().string(from: nowDate)
-            var supersedesAtSameInstant = false
-            if observedAt != nil {
-                // Repeated polls of the same winner are idempotent, and a peer
-                // never displaces a usable local row at the same instant. A
-                // local winner supersedes a mirrored `peer:*` row at `now`, and
-                // any usable reading supersedes rows at `now` whose windows have
-                // all rolled over so display, ranking, and CLI all see it.
-                func hasUsableWindow(
-                    sessionPercent: Double?, weeklyPercent: Double?,
-                    sessionReset: String?, weeklyReset: String?
-                ) -> Bool {
-                    let session = sessionPercent.map {
-                        RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(sessionReset))
-                    }
-                    let weekly = weeklyPercent.map {
-                        RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(weeklyReset))
-                    }
-                    return !RateLimitSnapshot(session: session, weekly: weekly).current(at: evaluationNow).isEmpty
-                }
+            do {
+                let inserted = try insertUsage(
+                    in: db, accountId: accountId, sessionPercent: sessionPercent, weeklyPercent: weeklyPercent,
+                    sessionReset: sessionReset, weeklyReset: weeklyReset, rawFields: rawFields,
+                    namedLimits: namedLimits, observedAt: observedAt, evaluationNow: evaluationNow)
+                guard inserted else { return }
+            } catch {
+                // Other providers still archive a raw capture if the curated write fails.
+                flog.error("Failed to write usage to DB: \(error.localizedDescription)", category: fcat)
+            }
+            try archiveSnapshot(in: db, accountId: accountId, probeModel: probeModel,
+                                httpStatus: httpStatus, headers: rawFields)
+        } catch {
+            flog.error("Failed to archive \(probeModel) snapshot: \(error.localizedDescription)", category: fcat)
+        }
+    }
 
-                let incomingIsPeer = rawFields["source"]?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true
-                let incomingUsable = hasUsableWindow(
-                    sessionPercent: sessionPercent, weeklyPercent: weeklyPercent,
-                    sessionReset: sessionReset, weeklyReset: weeklyReset
-                )
-                let existingStmt = try db.prepare("""
-                    SELECT session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
-                    FROM usage_history
-                    WHERE account_id = ? AND timestamp = ? AND is_synthetic = 0
-                """)
-                var hasAny = false
-                var hasUsablePeer = false
-                var hasUsableNonPeer = false
-                for row in existingStmt.bind(accountId, now) {
-                    hasAny = true
-                    guard hasUsableWindow(
-                        sessionPercent: row[0] as? Double, weeklyPercent: row[1] as? Double,
-                        sessionReset: row[2] as? String, weeklyReset: row[3] as? String
-                    ) else { continue }
-                    let source = OpenAIUsageResponse.storedReadingSource(row[4] as? String)
-                    if source?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true {
-                        hasUsablePeer = true
-                    } else {
-                        hasUsableNonPeer = true
-                        break
-                    }
+    /// Returns false when a repeated observation should also skip the raw archive.
+    private func insertUsage(
+        in db: Connection, accountId: String, sessionPercent: Double?, weeklyPercent: Double?,
+        sessionReset: String?, weeklyReset: String?, rawFields: [String: String],
+        namedLimits: [String: RateLimitWindow], observedAt: Date? = nil, evaluationNow: Date = Date()
+    ) throws -> Bool {
+        // `observedAt` is set when the reading was *recorded* earlier than
+        // it is being read (a Codex rollout snapshot): the row, and
+        // `last_updated`, carry that instant so the staleness backstop sees
+        // the reading's real age. Re-reading the same snapshot is a no-op.
+        // One clock read for the whole write (#310): the reset-bracketing
+        // timestamps below derive from the same `Date`, so the synthetic
+        // zero row can never be *newer* than the real row — at worst they
+        // tie on a whole second, and the real row (inserted last) wins the
+        // `rowid DESC` tiebreak every "newest row" read now carries.
+        let nowDate = observedAt ?? Date()
+        // Preserve subsecond observations across every source participating
+        // in the comparison. Whole-second rows keep their canonical `...Z`
+        // spelling via `UsageRecord.preciseISO`.
+        let now = observedAt.map { rawFields["observed_at"] ?? UsageRecord.preciseISO($0) }
+            ?? ISO8601DateFormatter().string(from: nowDate)
+        var supersedesAtSameInstant = false
+        if observedAt != nil {
+            // Repeated polls of the same winner are idempotent, and a peer
+            // never displaces a usable local row at the same instant. A
+            // local winner supersedes a mirrored `peer:*` row at `now`, and
+            // any usable reading supersedes rows at `now` whose windows have
+            // all rolled over so display, ranking, and CLI all see it.
+            func hasUsableWindow(
+                sessionPercent: Double?, weeklyPercent: Double?,
+                sessionReset: String?, weeklyReset: String?
+            ) -> Bool {
+                let session = sessionPercent.map {
+                    RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(sessionReset))
                 }
-                if hasAny {
-                    if !incomingUsable { return }
-                    if hasUsableNonPeer || (incomingIsPeer && hasUsablePeer) { return }
-                    supersedesAtSameInstant = true
+                let weekly = weeklyPercent.map {
+                    RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(weeklyReset))
                 }
+                return !RateLimitSnapshot(session: session, weekly: weekly).current(at: evaluationNow).isEmpty
             }
 
-            let primaryPercent = [sessionPercent, weeklyPercent].compactMap { $0 }.max()
-
-            // Reset detection: a large drop in the weekly figure means the
-            // window rolled over. Only meaningful when this provider actually
-            // reports a weekly window and we are advancing in time (not
-            // superseding a same-instant row or backfilling an older fallback
-            // observation after a newer expired row).
-            if let weeklyPercent = weeklyPercent, !supersedesAtSameInstant {
-                let prevStmt = try db.prepare(
-                    "SELECT primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, timestamp FROM usage_history WHERE account_id = ? ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
-                )
-                for prev in prevStmt.bind(accountId) {
-                    if let prevDate = UsageRecord.parseISO(prev[4] as? String), prevDate > nowDate {
-                        break
-                    }
-                    let prevWeekly = (prev[2] as? Double) ?? 0
-                    if prevWeekly - weeklyPercent > 5 {
-                        // Bracket the real row, which carries `observedAt`
-                        // when the reading predates this write. Derived from
-                        // `nowDate`, never a second clock read (#310).
-                        let midpointDate = nowDate
-                        let midpointISO = ISO8601DateFormatter().string(from: midpointDate.addingTimeInterval(-1))
-
-                        try db.run(
-                            "INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1)",
-                            accountId, midpointISO,
-                            (prev[0] as? Double) ?? 0, (prev[1] as? Double) ?? 0,
-                            prevWeekly, (prev[3] as? Double) ?? 0
-                        )
-
-                        try db.run(
-                            "INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic) VALUES (?, ?, 0, 0, 0, 0, NULL, NULL, NULL, 1)",
-                            accountId, now
-                        )
-                    }
+            let incomingIsPeer = rawFields["source"]?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true
+            let incomingUsable = hasUsableWindow(
+                sessionPercent: sessionPercent, weeklyPercent: weeklyPercent,
+                sessionReset: sessionReset, weeklyReset: weeklyReset
+            )
+            let existingStmt = try db.prepare("""
+                SELECT session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
+                FROM usage_history
+                WHERE account_id = ? AND timestamp = ? AND is_synthetic = 0
+            """)
+            var hasAny = false
+            var hasUsablePeer = false
+            var hasUsableNonPeer = false
+            for row in existingStmt.bind(accountId, now) {
+                hasAny = true
+                guard hasUsableWindow(
+                    sessionPercent: row[0] as? Double, weeklyPercent: row[1] as? Double,
+                    sessionReset: row[2] as? String, weeklyReset: row[3] as? String
+                ) else { continue }
+                let source = OpenAIUsageResponse.storedReadingSource(row[4] as? String)
+                if source?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true {
+                    hasUsablePeer = true
+                } else {
+                    hasUsableNonPeer = true
                     break
                 }
             }
-
-            // Store the full captured field set (not a hand-picked subset) so
-            // the archive keeps up with new fields the provider adds.
-            let rawData = headersJSON(rawFields)
-
-            // `weekly_sonnet_percent` is dead (noticed during #196's research,
-            // cleaned up here as #199's last phase): the ping-based wire this
-            // poller reads from (see the project-level "Ping-based polling"
-            // note) carries no per-model sub-limit, so this literal `0.0` is
-            // the only value ever written here, and nothing downstream reads
-            // the column back as a real percentage — `UsageStore`'s own
-            // full-history SELECT keeps it only to preserve column order, and
-            // this file's own reset-detection read-back above (`prev[3]`)
-            // only ever carries that same `0.0` forward into the synthetic
-            // rows. The column itself stays: `applySchema` only ever adds
-            // columns (never drops one, see `addColumnIfMissing`), an older
-            // host's rows genuinely hold pre-ping-era per-model percentages,
-            // and `DROP COLUMN` is a schema migration with its own
-            // blast-radius review, not a one-line cleanup bundled into an
-            // unrelated feature's PR.
-            try db.run("""
-                INSERT INTO usage_history (
-                    account_id, timestamp, primary_percent, session_percent,
-                    weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-            """, accountId, now, primaryPercent, sessionPercent,
-               weeklyPercent, 0.0, sessionReset, weeklyReset, rawData)
-
-            UsageStore.insertNamedLimits(db, accountId: accountId, timestamp: now, named: namedLimits)
-
-            try db.run("UPDATE accounts SET last_updated = ? WHERE id = ?", now, accountId)
-
-        } catch {
-            flog.error("Failed to write usage to DB: \(error.localizedDescription)", category: fcat)
+            if hasAny {
+                if !incomingUsable { return false }
+                if hasUsableNonPeer || (incomingIsPeer && hasUsablePeer) { return false }
+                supersedesAtSameInstant = true
+            }
         }
 
-        // Archive the raw capture regardless of the curated write above.
-        archiveSnapshot(accountId: accountId, probeModel: probeModel,
-                        httpStatus: httpStatus, headers: rawFields)
+        let primaryPercent = [sessionPercent, weeklyPercent].compactMap { $0 }.max()
+
+        // Reset detection: a large drop in the weekly figure means the
+        // window rolled over. Only meaningful when this provider actually
+        // reports a weekly window and we are advancing in time (not
+        // superseding a same-instant row or backfilling an older fallback
+        // observation after a newer expired row).
+        if let weeklyPercent = weeklyPercent, !supersedesAtSameInstant {
+            let prevStmt = try db.prepare(
+                "SELECT primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, timestamp FROM usage_history WHERE account_id = ? ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
+            )
+            for prev in prevStmt.bind(accountId) {
+                if let prevDate = UsageRecord.parseISO(prev[4] as? String), prevDate > nowDate {
+                    break
+                }
+                let prevWeekly = (prev[2] as? Double) ?? 0
+                if prevWeekly - weeklyPercent > 5 {
+                    // Bracket the real row, which carries `observedAt`
+                    // when the reading predates this write. Derived from
+                    // `nowDate`, never a second clock read (#310).
+                    let midpointDate = nowDate
+                    let midpointISO = ISO8601DateFormatter().string(from: midpointDate.addingTimeInterval(-1))
+
+                    try db.run(
+                        "INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1)",
+                        accountId, midpointISO,
+                        (prev[0] as? Double) ?? 0, (prev[1] as? Double) ?? 0,
+                        prevWeekly, (prev[3] as? Double) ?? 0
+                    )
+
+                    try db.run(
+                        "INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic) VALUES (?, ?, 0, 0, 0, 0, NULL, NULL, NULL, 1)",
+                        accountId, now
+                    )
+                }
+                break
+            }
+        }
+
+        // Store the full captured field set (not a hand-picked subset) so
+        // the archive keeps up with new fields the provider adds.
+        let rawData = headersJSON(rawFields)
+
+        // `weekly_sonnet_percent` is dead (noticed during #196's research,
+        // cleaned up here as #199's last phase): the ping-based wire this
+        // poller reads from (see the project-level "Ping-based polling"
+        // note) carries no per-model sub-limit, so this literal `0.0` is
+        // the only value ever written here, and nothing downstream reads
+        // the column back as a real percentage — `UsageStore`'s own
+        // full-history SELECT keeps it only to preserve column order, and
+        // this file's own reset-detection read-back above (`prev[3]`)
+        // only ever carries that same `0.0` forward into the synthetic
+        // rows. The column itself stays: `applySchema` only ever adds
+        // columns (never drops one, see `addColumnIfMissing`), an older
+        // host's rows genuinely hold pre-ping-era per-model percentages,
+        // and `DROP COLUMN` is a schema migration with its own
+        // blast-radius review, not a one-line cleanup bundled into an
+        // unrelated feature's PR.
+        try db.run("""
+            INSERT INTO usage_history (
+                account_id, timestamp, primary_percent, session_percent,
+                weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        """, accountId, now, primaryPercent, sessionPercent,
+           weeklyPercent, 0.0, sessionReset, weeklyReset, rawData)
+
+        UsageStore.insertNamedLimits(db, accountId: accountId, timestamp: now, named: namedLimits)
+
+        try db.run("UPDATE accounts SET last_updated = ? WHERE id = ?", now, accountId)
+        return true
     }
 
     // MARK: - Raw Snapshot Archive
@@ -4101,18 +4170,14 @@ class OAuthPoller: ObservableObject {
 
     /// Append one raw probe result to `probe_snapshots`. This is the "store
     /// everything" archive — every field, understood or not, per poll per model.
-    func archiveSnapshot(accountId: String, probeModel: String, httpStatus: Int, headers: [String: String]) {
-        guard FileManager.default.fileExists(atPath: dbPath) else { return }
-        do {
-            let db = try openDatabase(dbPath)
-            let now = ISO8601DateFormatter().string(from: Date())
-            try db.run("""
-                INSERT INTO probe_snapshots (account_id, timestamp, probe_model, http_status, headers)
-                VALUES (?, ?, ?, ?, ?)
-            """, accountId, now, probeModel, httpStatus, headersJSON(headers))
-        } catch {
-            flog.error("Failed to archive \(probeModel) snapshot: \(error.localizedDescription)", category: fcat)
-        }
+    private func archiveSnapshot(
+        in db: Connection, accountId: String, probeModel: String, httpStatus: Int, headers: [String: String]
+    ) throws {
+        let now = ISO8601DateFormatter().string(from: Date())
+        try db.run("""
+            INSERT INTO probe_snapshots (account_id, timestamp, probe_model, http_status, headers)
+            VALUES (?, ?, ?, ?, ?)
+        """, accountId, now, probeModel, httpStatus, headersJSON(headers))
     }
 
     // MARK: - Credential Status Tracking
@@ -4145,17 +4210,20 @@ class OAuthPoller: ObservableObject {
     }
 
     private func updateCredentialLastPoll(_ credential: OAuthCredential, error: String?) {
-        guard let credId = credential.id,
-              FileManager.default.fileExists(atPath: dbPath) else { return }
+        guard credential.id != nil, FileManager.default.fileExists(atPath: dbPath) else { return }
         do {
             let db = try openDatabase(dbPath)
-            let now = ISO8601DateFormatter().string(from: Date())
-            try db.run(
-                "UPDATE oauth_credentials SET last_poll_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
-                now, error, now, credId
-            )
+            try updateCredentialLastPoll(in: db, credential: credential, error: error)
         } catch {
             flog.error("Failed to update credential poll time: \(error.localizedDescription)", category: fcat)
         }
+    }
+
+    private func updateCredentialLastPoll(in db: Connection, credential: OAuthCredential, error: String?) throws {
+        let now = ISO8601DateFormatter().string(from: Date())
+        try db.run(
+            "UPDATE oauth_credentials SET last_poll_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+            now, error, now, credential.id
+        )
     }
 }

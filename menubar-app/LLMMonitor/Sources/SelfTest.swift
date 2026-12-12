@@ -95,6 +95,7 @@ enum SelfTest {
         ("ClaudeTokenClipboardSeats", { runClaudeSeatFixture(verifyClaudeClipboardSeats) }),
         ("ClaudeTokenPasteReplacement", { runClaudeSeatFixture(verifyClaudePasteReplacement) }),
         ("ClaudeTokenRetiredSeatData", { runClaudeSeatFixture(verifyRetiredSeatData) }),
+        ("ClaudeTokenDelayedResponses", { runClaudeSeatFixture(verifyDelayedClaudeResponses) }),
         ("ClaudeTokenMembershipRotation", { runClaudeSeatFixture(verifyClaudeMembershipRotation) }),
         ("ClaudeTokenEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeEnvKeyOwnership) }),
         ("ClaudeTokenColdEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeColdEnvKeyOwnership) }),
@@ -2436,7 +2437,7 @@ enum SelfTest {
         expect(matchingLabel.distinctClaudeSeatEmail == nil, "an equivalent label already identifies the seat")
     }
 
-    private final class ClaudeSeatFixtureProtocol: URLProtocol, @unchecked Sendable {
+    private class ClaudeSeatFixtureProtocol: URLProtocol, @unchecked Sendable {
         static func token(_ seat: String) -> String {
             "sk-ant-oat01-" + String(repeating: "fixture-", count: 4) + seat
         }
@@ -2463,6 +2464,73 @@ enum SelfTest {
         }
 
         override func stopLoading() {}
+    }
+
+    private final class DelayedClaudeSeatProtocol: ClaudeSeatFixtureProtocol, @unchecked Sendable {
+        @MainActor static var beforeResponse: (() async -> Void)?
+
+        override func startLoading() {
+            Task { @MainActor in
+                await Self.beforeResponse?()
+                super.startLoading()
+            }
+        }
+    }
+
+    private static func verifyDelayedClaudeResponses(in dir: URL, session: URLSession) async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DelayedClaudeSeatProtocol.self]
+        let delayed = URLSession(configuration: config)
+        defer {
+            DelayedClaudeSeatProtocol.beforeResponse = nil
+            delayed.invalidateAndCancel()
+        }
+
+        for model in ["haiku", "fable", "roll"] {
+            let path = dir.appendingPathComponent("\(model).db").path
+            let store = UsageStore(dbPath: path)
+            store.ensureDatabase()
+            let db = try openDatabase(path)
+            let importer = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: delayed))
+            let org = "org-team"
+            let first = await importer.addAccountWithToken(ClaudeSeatFixtureProtocol.token("a"), email: "a@example.test")
+            expectEqual(first.orgId, org, "\(model): A owns the bare org ID when the request starts")
+            DelayedClaudeSeatProtocol.beforeResponse = {
+                expect(store.deleteAccount(accountId: org), "\(model): delete A while its request is in flight")
+                let added = await importer.addAccountWithToken(ClaudeSeatFixtureProtocol.token("b"), email: "b@example.test")
+                expectEqual(added.orgId, org, "\(model): B reuses A's ID before A's response arrives")
+            }
+            if model == "haiku" {
+                await poller.pollAll()
+            } else if model == "fable" {
+                _ = await poller.probeFableDue()
+            } else {
+                let rolled = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("new-a"), selectedAccountId: org)
+                expect(rolled.error != nil, "Roll Token rejects the superseded seat selection")
+            }
+            DelayedClaudeSeatProtocol.beforeResponse = nil
+
+            let history = try db.prepare("""
+                SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
+                """).bind(org).map { $0.compactMap { $0 as? Double } }
+            expectEqual(history, [[80, 90]], "\(model): only B's reading belongs to the reused ID")
+            expectEqual(importer.currentToken(for: org), ClaudeSeatFixtureProtocol.token("b"),
+                        "\(model): B keeps its credential")
+            let archives = try db.prepare("""
+                SELECT probe_model, headers FROM probe_snapshots WHERE account_id = ? ORDER BY id
+                """).bind(org).map { ($0[0] as? String, UsageStore.parseHeaders($0[1] as? String ?? "")) }
+            expectEqual(archives.compactMap { $0.0 }, ["haiku"], "\(model): only B's initial snapshot is archived")
+            expectEqual(archives.first?.1?["anthropic-ratelimit-unified-5h-utilization"], "0.8",
+                        "\(model): the archived headers belong to B")
+            if model == "fable" {
+                let probed = await poller.probeFableDue()
+                expectEqual(probed, 1, "B is immediately eligible for its own Fable probe")
+                let raw = try db.scalar("SELECT headers FROM probe_snapshots WHERE account_id = ? AND probe_model = 'fable'", org)
+                expectEqual(UsageStore.parseHeaders(raw as? String ?? "")?["anthropic-ratelimit-unified-5h-utilization"],
+                            "0.8", "the current credential's Fable response is archived")
+            }
+        }
     }
 
     private static func runClaudeSeatFixture(_ verify: @escaping @MainActor (URL, URLSession) async throws -> Void) {
@@ -2515,6 +2583,16 @@ enum SelfTest {
                 """).bind(id).map { $0.compactMap { $0 as? Double } }
         }
 
+        try db.execute("""
+            CREATE TRIGGER reject_snapshot BEFORE INSERT ON probe_snapshots
+            BEGIN SELECT RAISE(ABORT, 'fixture rejects snapshot'); END
+            """)
+        let rejected = await poller.addAccountWithToken(a, email: emailA)
+        expect(rejected.error != nil, "Add Token reports a failed snapshot")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM oauth_credentials") as? Int64, 0,
+                    "a failed Add Token snapshot rolls back its credential")
+        expectEqual(try readings(for: org), [], "a failed Add Token snapshot rolls back its usage")
+        try db.execute("DROP TRIGGER reject_snapshot")
         let added = await poller.addAccountWithToken(a, email: emailA)
         expectEqual(added.orgId, org, "the original seat uses the bare org id")
         let originalHistory = try readings(for: org)
@@ -2544,6 +2622,18 @@ enum SelfTest {
         expectEqual(try String(contentsOf: env, encoding: .utf8), originalEnv,
                     "a failed credential write leaves accounts.env alone")
         try db.execute("DROP TRIGGER reject_new_credential")
+
+        try db.execute("""
+            CREATE TRIGGER reject_snapshot BEFORE INSERT ON probe_snapshots
+            BEGIN SELECT RAISE(ABORT, 'fixture rejects snapshot'); END
+            """)
+        let rejectedFile = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+        expectEqual(rejectedFile.first?.success, false, "token-file sync reports a failed snapshot")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM accounts") as? Int64, 1,
+                    "a failed token-file snapshot rolls back the new seat")
+        expectEqual(try String(contentsOf: env, encoding: .utf8), originalEnv,
+                    "a failed token-file snapshot preserves accounts.env")
+        try db.execute("DROP TRIGGER reject_snapshot")
 
         let imported = await poller.syncClaudeTokenFiles(directories: [tokens.path])
         expectEqual(imported.first?.success, true, "token-file sync imports a previously unknown named seat")
@@ -15316,6 +15406,12 @@ enum SelfTest {
 
                 // The other roll path: `accounts import` from a peer.
                 poller.recordPollFailure(dead, error: ProviderAPIError.unauthorized)
+                expect(stored("org-dead").error == nil, "a delayed 401 for the old token cannot block its replacement")
+                guard let rotated = poller.loadActiveCredentials().first(where: { $0.accountId == dead.accountId }) else {
+                    expect(false, "the rotated credential can be polled")
+                    return
+                }
+                poller.recordPollFailure(rotated, error: ProviderAPIError.unauthorized)
                 func bundle(token: String, at stamp: String) -> AccountSync.ExportBundle {
                     AccountSync.ExportBundle(
                         formatVersion: AccountSync.formatVersion,
