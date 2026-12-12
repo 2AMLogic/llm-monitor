@@ -126,19 +126,24 @@ enum ClaudeTokenFiles {
     }
 
     static func rekeyCandidate(reportedOrg: String, fileEmail: String?, existing: [String: String?]) -> String? {
-        guard let email = ClaudeSeat.normalizedEmail(fileEmail),
-              !existing.keys.contains(where: { ClaudeSeat.org(of: $0) == reportedOrg }) else { return nil }
+        guard let email = ClaudeSeat.normalizedEmail(fileEmail) else { return nil }
         let matches = existing.filter { ClaudeSeat.normalizedEmail($0.value) == email }
-        return matches.count == 1 ? matches.first?.key : nil
+        guard matches.count == 1, let id = matches.first?.key,
+              ClaudeSeat.org(of: id) != reportedOrg else { return nil }
+        return id
     }
 
     static func resolveTarget(
         reportedOrg: String, fileEmail: String?, existing: [String: String?],
         tokenMatches: Set<String> = [], verifiedOldId: String? = nil
     ) throws -> Target {
-        if let oldId = verifiedOldId, tokenMatches.isEmpty || tokenMatches == [oldId],
-           rekeyCandidate(reportedOrg: reportedOrg, fileEmail: fileEmail, existing: existing) == oldId {
-            return .rekey(from: oldId, to: reportedOrg)
+        if let oldId = verifiedOldId {
+            guard tokenMatches.isEmpty || tokenMatches == [oldId],
+                  rekeyCandidate(reportedOrg: reportedOrg, fileEmail: fileEmail, existing: existing) == oldId else {
+                throw ClaudeSeat.IdentityError.conflictingIdentity
+            }
+            let id = try ClaudeSeat.accountId(org: reportedOrg, email: fileEmail, existing: existing)
+            return .rekey(from: oldId, to: id)
         }
         let id = try ClaudeSeat.accountId(
             org: reportedOrg, email: fileEmail, existing: existing, tokenMatches: tokenMatches)
@@ -150,7 +155,8 @@ enum ClaudeTokenFiles {
     // MARK: - accounts.env
 
     /// A previous key identifies the membership even when two orgs use the
-    /// same email. Email alone is sufficient only when unique in both stores.
+    /// same email. Email alone is sufficient only when unique in both stores
+    /// and the env key does not belong to another account.
     ///
     /// Exists because loom-daemon's `tokens bootstrap` ranks this app's
     /// `accounts.env` first on a Mac: a file still holding revoked tokens would
@@ -160,6 +166,7 @@ enum ClaudeTokenFiles {
         let previousKey: String?
         let key: String
         let uniqueEmail: Bool
+        let otherSeatKeys: Set<String>
     }
 
     static func rewriteAccountsEnv(_ content: String, rotation: Rotation) -> (content: String, replaced: Int, ambiguous: [String]) {
@@ -183,7 +190,10 @@ enum ClaudeTokenFiles {
                AccountProvider(stored: f.value) != .anthropic { nonAnthropic.insert(f.index) }
         }
         let matching = Set(emailByIndex.keys.filter { emailByIndex[$0] == rotation.email }).subtracting(nonAnthropic)
-        let previousIndices = matching.filter { keyByIndex[$0] != nil && keyByIndex[$0] == rotation.previousKey }
+        let previousIndices = matching.filter { index in
+            guard let key = keyByIndex[index], key == rotation.previousKey else { return false }
+            return !rotation.otherSeatKeys.contains(key)
+        }
         let oldIndex = previousIndices.count == 1 ? previousIndices.first : nil
         let alreadyPresent = matching.contains { keyByIndex[$0] == rotation.key }
         var replaced = 0
@@ -195,7 +205,8 @@ enum ClaudeTokenFiles {
             guard matching.contains(idx) else { return line }
             let current = String(t[t.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
             guard current != rotation.key else { return line }
-            guard (idx == oldIndex && current == rotation.previousKey) || (rotation.uniqueEmail && matching.count == 1) else {
+            guard !rotation.otherSeatKeys.contains(current),
+                  (idx == oldIndex && current == rotation.previousKey) || (rotation.uniqueEmail && matching.count == 1) else {
                 if oldIndex == nil && !alreadyPresent { ambiguous.append(idx) }
                 return line
             }

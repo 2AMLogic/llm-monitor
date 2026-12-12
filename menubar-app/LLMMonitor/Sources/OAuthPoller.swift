@@ -889,14 +889,13 @@ class OAuthPoller: ObservableObject {
             do {
                 let source = try await verifiedRekeySource(for: file, org: org)
                 accountId = try saveClaudeImport(token: file.token, email: file.email, source: "token-file") { db, accounts, tokenMatches in
-                    var verifiedId: String?
-                    if let source, try uniqueActiveClaudeToken(in: db, for: source.id) == source.token {
-                        verifiedId = source.id
+                    if let source, try uniqueActiveClaudeToken(in: db, for: source.id) != source.token {
+                        throw ClaudeSeat.IdentityError.conflictingIdentity
                     }
                     let id: String
                     switch try ClaudeTokenFiles.resolveTarget(
                         reportedOrg: org, fileEmail: file.email, existing: accounts,
-                        tokenMatches: tokenMatches, verifiedOldId: verifiedId
+                        tokenMatches: tokenMatches, verifiedOldId: source?.id
                     ) {
                     case .rekey(let from, let to):
                         guard UsageStore.rekeyAccount(db, from: from, to: to, inTransaction: true) else {
@@ -947,7 +946,15 @@ class OAuthPoller: ObservableObject {
             let seats = try ClaudeSeat.stored(in: db)
             guard ClaudeSeat.normalizedEmail(seats[accountId] ?? nil) == email else { return nil }
             let shared = seats.contains { $0.key != accountId && ClaudeSeat.normalizedEmail($0.value) == email }
-            let rotation = ClaudeTokenFiles.Rotation(email: email, previousKey: previousKey, key: file.token, uniqueEmail: !shared)
+            let otherKeys = try db.prepare("SELECT DISTINCT access_token FROM oauth_credentials WHERE account_id != ?")
+                .bind(accountId)
+            var otherSeatKeys = Set<String>()
+            while let row = try otherKeys.stepRow() {
+                if let key = row[0] as? String { otherSeatKeys.insert(key) }
+            }
+            let rotation = ClaudeTokenFiles.Rotation(
+                email: email, previousKey: previousKey, key: file.token,
+                uniqueEmail: !shared, otherSeatKeys: otherSeatKeys)
             for path in [masterAccountsPath, localAccountsPath] where FileManager.default.fileExists(atPath: path) {
                 do {
                     let content = try String(contentsOfFile: path, encoding: .utf8)
