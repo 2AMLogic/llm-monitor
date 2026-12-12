@@ -43,6 +43,14 @@ struct ClaudeTokenFile: Equatable {
 }
 
 enum ClaudeTokenFiles {
+    struct ChangedDuringSync: LocalizedError {
+        let name: String
+
+        var errorDescription: String? {
+            "Token file \(name) or its Claude seat changed during sync. Sync again to use the current token."
+        }
+    }
+
     static func directories(environment: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
         func expand(_ p: String) -> String { (p as NSString).expandingTildeInPath }
         if let raw = AppPaths.environment("CLAUDE_TOKEN_DIRS", in: environment) {
@@ -67,6 +75,18 @@ enum ClaudeTokenFiles {
         let token = content.filter { !$0.isWhitespace }
         guard token.hasPrefix("sk-ant-"), token.count >= 40 else { return nil }
         return token
+    }
+
+    private static func readToken(named name: String, in directory: String) -> String? {
+        let path = (directory as NSString).appendingPathComponent(name + ".token")
+        return (try? String(contentsOfFile: path, encoding: .utf8)).flatMap(parseToken)
+    }
+
+    static func checkCurrent(_ file: ClaudeTokenFile, directories: [String]) throws {
+        let token = directories.lazy.compactMap { readToken(named: file.name, in: $0) }.first
+        guard token == file.token, emailIndex(directories: directories)[file.name] == file.email else {
+            throw ChangedDuringSync(name: file.name)
+        }
     }
 
     /// `name → email` from every directory's `index.json` (Loom pool shape:
@@ -105,9 +125,7 @@ enum ClaudeTokenFiles {
             for entry in names.sorted() where entry.hasSuffix(".token") && !entry.hasPrefix(".") {
                 let name = String(entry.dropLast(".token".count))
                 guard !name.isEmpty, !seen.contains(name) else { continue }
-                let path = (dir as NSString).appendingPathComponent(entry)
-                guard let content = try? String(contentsOfFile: path, encoding: .utf8),
-                      let token = parseToken(content) else { continue }
+                guard let token = readToken(named: name, in: dir) else { continue }
                 seen.insert(name)
                 files.append(ClaudeTokenFile(name: name, email: emails[name], token: token))
             }

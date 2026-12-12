@@ -10,12 +10,13 @@ import SwiftUI
 /// dead. See `TokenRoller` for why it works this way.
 struct RollTokenView: View {
     let account: Account
+    let selection: ClaudeSeat.Selection?
     @ObservedObject var oauthPoller: OAuthPoller
     var onClose: () -> Void
 
     /// The token stored when the wizard opened — pinged at the end to confirm the
     /// revoke actually took effect (Anthropic's revoke is known to be unreliable).
-    @State private var oldToken: String?
+    private var oldToken: String? { selection?.activeToken }
     @State private var rolledAt: Date?
     @State private var newToken = ""
     @State private var importStatus: ImportStatus = .idle
@@ -106,7 +107,6 @@ struct RollTokenView: View {
         }
         .frame(width: 380)
         .onAppear {
-            oldToken = oauthPoller.currentToken(for: account.id)
             rolledAt = oauthPoller.tokenRolledAt(for: account.id)
         }
     }
@@ -205,10 +205,14 @@ struct RollTokenView: View {
 
     private func importNewToken() {
         let token = newToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty else { return }
+        guard !token.isEmpty, importStatus != .working else { return }
+        guard let selection else {
+            importStatus = .failure(ClaudeSeat.IdentityError.selectionChanged.localizedDescription)
+            return
+        }
         importStatus = .working
         Task {
-            let (_, error) = await oauthPoller.addAccountWithToken(token, selectedAccountId: account.id)
+            let (_, error) = await oauthPoller.addAccountWithToken(token, selection: selection)
             await MainActor.run {
                 if let error = error {
                     importStatus = .failure(error)
@@ -248,6 +252,8 @@ enum RollTokenWindowController {
     static var windows: [String: NSWindow] = [:]
 
     static func show(for account: Account, oauthPoller: OAuthPoller) {
+        let current = oauthPoller.claudeRollSelection(for: account.id)
+        let selection = current?.email == ClaudeSeat.normalizedEmail(account.email) ? current : nil
         // Dismiss the menu-bar popover first so the wizard doesn't open behind the
         // semitransient token table, then build the window after a short delay to
         // avoid the AppKit layout crash during popover dismissal (same guard the
@@ -259,11 +265,11 @@ enum RollTokenWindowController {
         let delay: TimeInterval = hadPopover ? 0.3 : 0
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
             NSApp.activate(ignoringOtherApps: true)
-            present(for: account, oauthPoller: oauthPoller)
+            present(for: account, selection: selection, oauthPoller: oauthPoller)
         }
     }
 
-    private static func present(for account: Account, oauthPoller: OAuthPoller) {
+    private static func present(for account: Account, selection: ClaudeSeat.Selection?, oauthPoller: OAuthPoller) {
         if let existing = windows[account.id] {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -271,7 +277,7 @@ enum RollTokenWindowController {
         }
 
         var window: NSWindow!
-        let view = RollTokenView(account: account, oauthPoller: oauthPoller, onClose: {
+        let view = RollTokenView(account: account, selection: selection, oauthPoller: oauthPoller, onClose: {
             window?.close()
         })
         let hostingController = NSHostingController(rootView: view)

@@ -278,19 +278,14 @@ class OAuthPoller: ObservableObject {
     /// an explicit account selection. Env imports and Add Account can name
     /// the seat by email.
     func addAccountWithToken(
-        _ token: String, email: String? = nil, selectedAccountId: String? = nil
+        _ token: String, email: String? = nil, selection: ClaudeSeat.Selection? = nil
     ) async -> (orgId: String?, error: String?) {
         // OAuth tokens cannot contain whitespace. Strip line wrapping on paste.
         let token = token.filter { !$0.isWhitespace }
         guard !token.isEmpty else { return (nil, "Token is empty") }
 
-        let selection: [ClaudeSeat.SelectedCredential]?
-        do {
-            selection = try selectedAccountId.map { id in
-                try ClaudeSeat.selection(in: openDatabase(dbPath, readonly: true), accountId: id)
-            }
-        } catch {
-            return (nil, error.localizedDescription)
+        if let selection, claudeRollSelection(for: selection.accountId) != selection {
+            return (nil, ClaudeSeat.IdentityError.selectionChanged.localizedDescription)
         }
 
         let ping: PingResponse?
@@ -313,12 +308,13 @@ class OAuthPoller: ObservableObject {
         guard !orgId.isEmpty else { return (nil, "Could not identify account from token") }
         do {
             let accountId = try saveClaudeImport(token: token, email: email, source: "token", ping: ping) { db, accounts, tokenMatches in
-                if let selectedAccountId, try ClaudeSeat.selection(in: db, accountId: selectedAccountId) != selection {
-                    throw ClaudeSeat.IdentityError.conflictingIdentity
+                if let selection,
+                   try ClaudeSeat.selections(in: db, accountId: selection.accountId)[selection.accountId] != selection {
+                    throw ClaudeSeat.IdentityError.selectionChanged
                 }
                 return try ClaudeSeat.accountId(
                     org: orgId, email: email, existing: accounts,
-                    tokenMatches: tokenMatches, selectedId: selectedAccountId)
+                    tokenMatches: tokenMatches, selectedId: selection?.accountId)
             }
             return (accountId, nil)
         } catch let error as ClaudeSeat.IdentityError {
@@ -837,7 +833,7 @@ class OAuthPoller: ObservableObject {
 
     /// An unchanged file can acquire an indexed email between polls. Bind it
     /// while the credential still identifies the row, before the next rotation.
-    private func reconcileStoredClaudeToken(_ file: ClaudeTokenFile) throws -> Bool {
+    private func reconcileStoredClaudeToken(_ file: ClaudeTokenFile, directories: [String]) throws -> Bool {
         guard FileManager.default.fileExists(atPath: dbPath) else { return false }
         let db = try openDatabase(dbPath)
         // Keep the common read-only path free of a write lock. Closing this
@@ -858,6 +854,7 @@ class OAuthPoller: ObservableObject {
         }
         let id = try ClaudeSeat.accountId(org: ClaudeSeat.org(of: seat.key), email: email,
                                          existing: ClaudeSeat.stored(in: db), tokenMatches: [seat.key])
+        try ClaudeTokenFiles.checkCurrent(file, directories: directories)
         try db.run("UPDATE accounts SET email = ?, last_updated = ? WHERE id = ?",
                    email, ISO8601DateFormatter().string(from: Date()), id)
         try db.execute("COMMIT")
@@ -897,19 +894,14 @@ class OAuthPoller: ObservableObject {
     @discardableResult
     func syncClaudeTokenFiles(directories: [String] = ClaudeTokenFiles.directories()) async -> [EnvImportResult] {
         let files = ClaudeTokenFiles.scan(directories: directories)
-        let batchKeys = Set(files.map(\.token))
-        var keysByEmail: [String: Set<String>] = [:]
-        for file in files {
-            if let email = ClaudeSeat.normalizedEmail(file.email) {
-                keysByEmail[email, default: []].insert(file.token)
-            }
-        }
         var results: [EnvImportResult] = []
         for file in files {
             let label = file.email ?? file.name
             let ping: PingResponse
+            let initialSeats: [String: ClaudeSeat.Selection]
             do {
-                if try reconcileStoredClaudeToken(file) { continue }
+                if try reconcileStoredClaudeToken(file, directories: directories) { continue }
+                initialSeats = try ClaudeSeat.selections(in: openDatabase(dbPath, readonly: true))
                 ping = try await apiClient.pingToken(accessToken: file.token)
             } catch {
                 let why: String
@@ -933,21 +925,39 @@ class OAuthPoller: ObservableObject {
             do {
                 let source = try await verifiedRekeySource(for: file, org: org)
                 accountId = try saveClaudeImport(token: file.token, email: file.email, source: "token-file", ping: ping) { db, accounts, tokenMatches in
+                    try ClaudeTokenFiles.checkCurrent(file, directories: directories)
                     if let source, try uniqueActiveClaudeToken(in: db, for: source.id) != source.token {
-                        throw ClaudeSeat.IdentityError.conflictingIdentity
+                        throw ClaudeTokenFiles.ChangedDuringSync(name: file.name)
                     }
-                    let id: String
-                    switch try ClaudeTokenFiles.resolveTarget(
+                    let target = try ClaudeTokenFiles.resolveTarget(
                         reportedOrg: org, fileEmail: file.email, existing: accounts,
                         tokenMatches: tokenMatches, verifiedOldId: source?.id
-                    ) {
+                    )
+                    let initialMatches = initialSeats.values.filter { seat in
+                        seat.credentials.contains { $0.token == file.token }
+                    }.map(\.accountId)
+                    let initialTarget = try? ClaudeTokenFiles.resolveTarget(
+                        reportedOrg: org, fileEmail: file.email, existing: initialSeats.mapValues(\.email),
+                        tokenMatches: Set(initialMatches), verifiedOldId: source?.id
+                    )
+                    guard target == initialTarget else { throw ClaudeTokenFiles.ChangedDuringSync(name: file.name) }
+
+                    let id: String
+                    let currentSeats = try ClaudeSeat.selections(in: db)
+                    switch target {
                     case .rekey(let from, let to):
+                        guard currentSeats[from] == initialSeats[from], currentSeats[to] == initialSeats[to] else {
+                            throw ClaudeTokenFiles.ChangedDuringSync(name: file.name)
+                        }
                         guard UsageStore.rekeyAccount(db, from: from, to: to, inTransaction: true) else {
                             throw ClaudeSeat.IdentityError.conflictingIdentity
                         }
                         id = to
-                    case .roll(let target), .create(let target):
-                        id = target
+                    case .roll(let account), .create(let account):
+                        guard currentSeats[account] == initialSeats[account] else {
+                            throw ClaudeTokenFiles.ChangedDuringSync(name: file.name)
+                        }
+                        id = account
                     }
                     previousKey = try uniqueActiveClaudeToken(in: db, for: id)
                     if !tokenMatches.isEmpty {
@@ -966,10 +976,8 @@ class OAuthPoller: ObservableObject {
                 results.append(EnvImportResult(email: label, success: false, error: error.localizedDescription))
                 continue
             }
-            let emailSharedInBatch = ClaudeSeat.normalizedEmail(file.email)
-                .map { (keysByEmail[$0]?.count ?? 0) > 1 } ?? false
             let warning = updateAccountsEnvFiles(for: file, accountId: accountId, previousKey: previousKey,
-                                                 batchKeys: batchKeys, emailSharedInBatch: emailSharedInBatch)
+                                                 directories: directories)
             flog.info("syncClaudeTokenFiles: \(file.name) → org \(org.prefix(8))…", category: fcat)
             results.append(EnvImportResult(email: label, success: true, error: nil, warning: warning))
         }
@@ -980,26 +988,28 @@ class OAuthPoller: ObservableObject {
     /// `accounts.env` (only lines for those emails change; the file stays
     /// `0600`, written atomically). Logs counts, never keys.
     private func updateAccountsEnvFiles(
-        for file: ClaudeTokenFile, accountId: String, previousKey: String?,
-        batchKeys: Set<String>, emailSharedInBatch: Bool
+        for file: ClaudeTokenFile, accountId: String, previousKey: String?, directories: [String]
     ) -> String? {
         guard let email = ClaudeSeat.normalizedEmail(file.email) else { return nil }
         var warnings: [String] = []
         do {
             // CLI and app syncs share this lock. Recheck the committed key
-            // before rewriting either file in case another rotation won.
+            // and its source before rewriting either file.
             let db = try openDatabase(dbPath)
             try db.execute("BEGIN IMMEDIATE")
             defer { try? db.execute("ROLLBACK") }
             guard try uniqueActiveClaudeToken(in: db, for: accountId) == file.token else { return nil }
             let seats = try ClaudeSeat.stored(in: db)
             guard ClaudeSeat.normalizedEmail(seats[accountId] ?? nil) == email else { return nil }
+            let files = ClaudeTokenFiles.scan(directories: directories)
+            guard files.contains(file) else { return nil }
+            let emailKeys = Set(files.filter { ClaudeSeat.normalizedEmail($0.email) == email }.map(\.token))
             let shared = seats.contains { $0.key != accountId && ClaudeSeat.normalizedEmail($0.value) == email }
             let otherKeys = try db.prepare("SELECT DISTINCT access_token FROM oauth_credentials WHERE account_id != ?")
                 .bind(accountId)
             // Protect files that have yet to be processed, including unindexed
             // ones. The batch alone cannot override a verified previous key.
-            var otherSeatKeys = batchKeys
+            var otherSeatKeys = Set(files.map(\.token))
             otherSeatKeys.remove(file.token)
             if let previousKey { otherSeatKeys.remove(previousKey) }
             while let row = try otherKeys.stepRow() {
@@ -1007,7 +1017,7 @@ class OAuthPoller: ObservableObject {
             }
             let rotation = ClaudeTokenFiles.Rotation(
                 email: email, previousKey: previousKey, key: file.token,
-                uniqueEmail: !shared && !emailSharedInBatch, otherSeatKeys: otherSeatKeys)
+                uniqueEmail: !shared && emailKeys.count == 1, otherSeatKeys: otherSeatKeys)
             for path in [masterAccountsPath, localAccountsPath] where FileManager.default.fileExists(atPath: path) {
                 do {
                     let content = try String(contentsOfFile: path, encoding: .utf8)
@@ -2642,6 +2652,11 @@ class OAuthPoller: ObservableObject {
     }
 
     // MARK: - Token Rolling Support
+
+    func claudeRollSelection(for accountId: String) -> ClaudeSeat.Selection? {
+        guard let db = try? openDatabase(dbPath, readonly: true) else { return nil }
+        return try? ClaudeSeat.selections(in: db, accountId: accountId)[accountId]
+    }
 
     /// The active access token currently stored for an account, if any.
     func currentToken(for accountId: String) -> String? {

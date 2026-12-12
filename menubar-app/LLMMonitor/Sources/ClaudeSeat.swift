@@ -9,6 +9,7 @@ enum ClaudeSeat {
     enum IdentityError: LocalizedError {
         case emailRequired
         case conflictingIdentity
+        case selectionChanged
 
         var errorDescription: String? {
             switch self {
@@ -16,6 +17,8 @@ enum ClaudeSeat {
                 return "This organization already has an account. Enter the seat’s email, or use Roll Token for the existing account."
             case .conflictingIdentity:
                 return "This token or email conflicts with an existing Claude seat. Check the seat and its email before importing."
+            case .selectionChanged:
+                return "This Claude seat or its credential changed. Close Roll Token and reopen it for the current seat."
             }
         }
     }
@@ -32,28 +35,41 @@ enum ClaudeSeat {
         return value
     }
 
-    /// Roll Token names a row before it validates the new token over the network.
-    /// Capture the selection even for a seat that has no credential yet.
-    struct SelectedCredential: Equatable {
+    /// Seat and credential identity at the start of a rotation.
+    struct Selection: Equatable {
+        struct Credential: Equatable {
+            let id: Int64
+            let token: String?
+            let active: Bool
+        }
+
+        let accountId: String
         let email: String?
-        let id: Int64?
-        let token: String?
+        var credentials: [Credential] = []
+
+        var activeToken: String? { credentials.first(where: \.active)?.token }
     }
 
-    static func selection(in db: Connection, accountId: String) throws -> [SelectedCredential] {
+    /// Read the entire selection in one SQLite snapshot, including tokenless rows.
+    static func selections(in db: Connection, accountId: String? = nil) throws -> [String: Selection] {
         let rows = try db.prepare("""
-            SELECT a.email, c.id, c.access_token FROM accounts a
+            SELECT a.id, a.email, c.id, c.access_token, c.is_active FROM accounts a
             LEFT JOIN oauth_credentials c ON c.account_id = a.id
-            WHERE a.id = ? AND COALESCE(a.provider, 'anthropic') = 'anthropic'
+            WHERE COALESCE(a.provider, 'anthropic') = 'anthropic' AND (? IS NULL OR a.id = ?)
             ORDER BY c.id
-            """).bind(accountId)
-        var selection: [SelectedCredential] = []
+            """).bind(accountId, accountId)
+        var selections: [String: Selection] = [:]
         while let row = try rows.stepRow() {
-            selection.append(SelectedCredential(email: normalizedEmail(row[0] as? String),
-                                                id: row[1] as? Int64, token: row[2] as? String))
+            guard let id = row[0] as? String else { continue }
+            let seat = Selection(accountId: id, email: normalizedEmail(row[1] as? String))
+            if let credentialId = row[2] as? Int64 {
+                selections[id, default: seat].credentials.append(
+                    Selection.Credential(id: credentialId, token: row[3] as? String, active: row[4] as? Int64 == 1))
+            } else {
+                selections[id] = seat
+            }
         }
-        guard !selection.isEmpty else { throw IdentityError.conflictingIdentity }
-        return selection
+        return selections
     }
 
     /// Local Claude seats, optionally restricted to those holding a particular credential.

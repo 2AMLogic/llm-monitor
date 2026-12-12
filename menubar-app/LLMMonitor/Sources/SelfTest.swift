@@ -96,6 +96,7 @@ enum SelfTest {
         ("ClaudeTokenPasteReplacement", { runClaudeSeatFixture(verifyClaudePasteReplacement) }),
         ("ClaudeTokenRetiredSeatData", { runClaudeSeatFixture(verifyRetiredSeatData) }),
         ("ClaudeTokenDelayedResponses", { runClaudeSeatFixture(verifyDelayedClaudeResponses) }),
+        ("ClaudeTokenOverlappingSyncs", { runClaudeSeatFixture(verifyOverlappingClaudeSyncs) }),
         ("ClaudeTokenMembershipRotation", { runClaudeSeatFixture(verifyClaudeMembershipRotation) }),
         ("ClaudeTokenEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeEnvKeyOwnership) }),
         ("ClaudeTokenColdEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeColdEnvKeyOwnership) }),
@@ -2486,7 +2487,7 @@ enum SelfTest {
             delayed.invalidateAndCancel()
         }
 
-        for model in ["haiku", "fable", "roll"] {
+        for model in ["haiku", "fable", "roll-before-submit", "roll-during-validation"] {
             let path = dir.appendingPathComponent("\(model).db").path
             let store = UsageStore(dbPath: path)
             store.ensureDatabase()
@@ -2496,18 +2497,31 @@ enum SelfTest {
             let org = "org-team"
             let first = await importer.addAccountWithToken(ClaudeSeatFixtureProtocol.token("a"), email: "a@example.test")
             expectEqual(first.orgId, org, "\(model): A owns the bare org ID when the request starts")
-            DelayedClaudeSeatProtocol.beforeResponse = {
-                expect(store.deleteAccount(accountId: org), "\(model): delete A while its request is in flight")
+            guard let selection = poller.claudeRollSelection(for: org) else {
+                expect(false, "\(model): capture A's selection before replacing it")
+                return
+            }
+            let replaceSeat: @MainActor () async -> Void = {
+                expect(store.deleteAccount(accountId: org), "\(model): delete A")
                 let added = await importer.addAccountWithToken(ClaudeSeatFixtureProtocol.token("b"), email: "b@example.test")
-                expectEqual(added.orgId, org, "\(model): B reuses A's ID before A's response arrives")
+                expectEqual(added.orgId, org, "\(model): B reuses A's ID")
+            }
+            if model == "roll-before-submit" {
+                await replaceSeat()
+                DelayedClaudeSeatProtocol.beforeResponse = {
+                    expect(false, "Roll Token rejects a stale selection before starting validation")
+                }
+            } else {
+                DelayedClaudeSeatProtocol.beforeResponse = replaceSeat
             }
             if model == "haiku" {
                 await poller.pollAll()
             } else if model == "fable" {
                 _ = await poller.probeFableDue()
             } else {
-                let rolled = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("new-a"), selectedAccountId: org)
-                expect(rolled.error != nil, "Roll Token rejects the superseded seat selection")
+                let rolled = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("new-a"), selection: selection)
+                expectEqual(rolled.error, ClaudeSeat.IdentityError.selectionChanged.localizedDescription,
+                            "\(model): Roll Token rejects the superseded seat selection")
             }
             DelayedClaudeSeatProtocol.beforeResponse = nil
 
@@ -2530,6 +2544,77 @@ enum SelfTest {
                 expectEqual(UsageStore.parseHeaders(raw as? String ?? "")?["anthropic-ratelimit-unified-5h-utilization"],
                             "0.8", "the current credential's Fable response is archived")
             }
+        }
+    }
+
+    private static func verifyOverlappingClaudeSyncs(in dir: URL, session: URLSession) async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DelayedClaudeSeatProtocol.self]
+        let delayed = URLSession(configuration: config)
+        defer {
+            DelayedClaudeSeatProtocol.beforeResponse = nil
+            delayed.invalidateAndCancel()
+        }
+        let seed = ClaudeSeatFixtureProtocol.token("seed")
+        let old = ClaudeSeatFixtureProtocol.token("a")
+        let new = ClaudeSeatFixtureProtocol.token("b")
+        let org = "org-team"
+        let email = "seat@example.test"
+
+        for change in ["overlap", "file", "index", "seat"] {
+            let fixture = dir.appendingPathComponent(change)
+            let tokens = fixture.appendingPathComponent("tokens")
+            try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: true)
+            let tokenFile = tokens.appendingPathComponent("seat.token")
+            let index = tokens.appendingPathComponent("index.json")
+            try #"{"accounts":[{"file":"seat.token","email":"seat@example.test"}]}"#.write(
+                to: index, atomically: true, encoding: .utf8)
+            try old.write(to: tokenFile, atomically: true, encoding: .utf8)
+            let env = fixture.appendingPathComponent("accounts.env")
+            let originalEnv = "ACCOUNT_EMAIL_1=\(email)\nACCOUNT_KEY_1=\(seed)\n"
+            try originalEnv.write(to: env, atomically: true, encoding: .utf8)
+            let path = fixture.appendingPathComponent("usage.db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let cli = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: delayed))
+            let app = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let added = await app.addAccountWithToken(seed, email: email)
+            expectEqual(added.orgId, org, "\(change): seed the existing seat")
+            DelayedClaudeSeatProtocol.beforeResponse = {
+                do {
+                    switch change {
+                    case "index":
+                        try #"{"accounts":[{"file":"seat.token","email":"other@example.test"}]}"#.write(
+                            to: index, atomically: true, encoding: .utf8)
+                    case "seat":
+                        let rolled = await app.addAccountWithToken(new, email: email)
+                        expectEqual(rolled.orgId, org, "rotate the same seat during file validation")
+                    default:
+                        try new.write(to: tokenFile, atomically: true, encoding: .utf8)
+                        if change == "overlap" {
+                            let result = await app.syncClaudeTokenFiles(directories: [tokens.path])
+                            expectEqual(result.first?.success, true, "app commits the newer file while CLI validation waits")
+                        }
+                    }
+                } catch {
+                    expect(false, "\(change): could not update rotation fixture: \(error)")
+                }
+            }
+            let stale = await cli.syncClaudeTokenFiles(directories: [tokens.path])
+            DelayedClaudeSeatProtocol.beforeResponse = nil
+            expect(stale.first?.success == false && stale.first?.error?.contains("changed during sync") == true,
+                   "\(change): stale file validation is reported without committing")
+            let newCredential = change == "overlap" || change == "seat"
+            expectEqual(app.currentToken(for: org), newCredential ? new : seed,
+                        "\(change): stale sync preserves the current credential")
+            expectEqual(try String(contentsOf: env, encoding: .utf8),
+                        change == "overlap" ? originalEnv.replacingOccurrences(of: seed, with: new) : originalEnv,
+                        "\(change): accounts.env keeps the current key")
+            let db = try openDatabase(path)
+            let history = try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ? ORDER BY id")
+                .bind(org).compactMap { $0[0] as? Double }
+            expectEqual(history, newCredential ? [80, 80] : [80], "\(change): discarded responses add no usage")
+            expectEqual(try db.scalar("SELECT COUNT(*) FROM probe_snapshots") as? Int64,
+                        newCredential ? 2 : 1, "\(change): discarded responses add no snapshots")
         }
     }
 
@@ -2658,10 +2743,14 @@ enum SelfTest {
         let unknownResult = await poller.addAccountWithToken(unknown)
         expect(unknownResult.orgId == nil && unknownResult.error?.contains("email") == true,
                "Add Token asks for an email when a new token reports an existing org")
+        guard let selection = poller.claudeRollSelection(for: seatB) else {
+            expect(false, "Roll Token captures B's seat and credential")
+            return
+        }
         let wrongOrg = await poller.addAccountWithToken(
-            ClaudeSeatFixtureProtocol.token("other-org"), selectedAccountId: seatB)
+            ClaudeSeatFixtureProtocol.token("other-org"), selection: selection)
         expect(wrongOrg.orgId == nil, "Roll Token rejects a token for another org before saving")
-        let selected = await poller.addAccountWithToken(unknown, selectedAccountId: seatB)
+        let selected = await poller.addAccountWithToken(unknown, selection: selection)
         expectEqual(selected.orgId, seatB, "explicit seat selection permits a rotation without email")
         let fallbackResult = await poller.addAccountWithToken(fallback, email: " B@EXAMPLE.TEST ")
         expectEqual(fallbackResult.orgId, seatB, "count_tokens fallback uses the same named seat")
