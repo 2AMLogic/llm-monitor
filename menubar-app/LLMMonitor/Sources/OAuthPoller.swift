@@ -228,17 +228,8 @@ class OAuthPoller: ObservableObject {
         let db = try openDatabase(dbPath)
         try db.execute("BEGIN IMMEDIATE")
         do {
-            let accounts = try claudeAccounts(in: db)
-            let matches = try db.prepare("""
-                SELECT account_id FROM oauth_credentials
-                WHERE access_token = ? AND COALESCE(provider, 'anthropic') = 'anthropic'
-                """).bind(token)
-            var tokenMatches = Set<String>()
-            while let row = try matches.stepRow() {
-                if let id = row[0] as? String, accounts.keys.contains(id) {
-                    tokenMatches.insert(id)
-                }
-            }
+            let accounts = try ClaudeSeat.stored(in: db)
+            let tokenMatches = Set(try ClaudeSeat.stored(in: db, matchingToken: token).keys)
 
             let id = try resolve(db, accounts, tokenMatches)
             let seatEmail = ClaudeSeat.normalizedEmail(email) ?? accounts[id] ?? nil
@@ -252,16 +243,6 @@ class OAuthPoller: ObservableObject {
             try? db.execute("ROLLBACK")
             throw error
         }
-    }
-
-    private func claudeAccounts(in db: Connection) throws -> [String: String?] {
-        var accounts: [String: String?] = [:]
-        let rows = try db.prepare(
-            "SELECT id, email FROM accounts WHERE COALESCE(provider, 'anthropic') = 'anthropic'")
-        while let row = try rows.stepRow() {
-            if let id = row[0] as? String { accounts[id] = row[1] as? String }
-        }
-        return accounts
     }
 
     /// Validate a token and return its resolved seat id. Roll Token supplies
@@ -811,12 +792,28 @@ class OAuthPoller: ObservableObject {
 
     // MARK: - Claude token files (chezmoi / Loom pool)
 
-    /// Whether any credential row already holds exactly `token` — the cheap
-    /// check that keeps an unchanged token file from being re-pinged.
-    private func isClaudeTokenStored(_ token: String) -> Bool {
-        guard FileManager.default.fileExists(atPath: dbPath),
-              let db = try? openDatabase(dbPath, readonly: true) else { return false }
-        return ((try? db.scalar("SELECT COUNT(*) FROM oauth_credentials WHERE access_token = ?", token)) as? Int64 ?? 0) > 0
+    /// An unchanged file can acquire an indexed email between polls. Bind it
+    /// while the credential still identifies the row, before the next rotation.
+    private func reconcileStoredClaudeToken(_ file: ClaudeTokenFile) throws -> Bool {
+        guard FileManager.default.fileExists(atPath: dbPath) else { return false }
+        let db = try openDatabase(dbPath)
+        // Keep the common read-only path free of a write lock. Closing this
+        // connection ends the snapshot on early return or error.
+        try db.execute("BEGIN")
+        let matches = try ClaudeSeat.stored(in: db, matchingToken: file.token)
+        guard !matches.isEmpty else { return false }
+        guard let email = ClaudeSeat.normalizedEmail(file.email) else { return true }
+        guard matches.count == 1, let seat = matches.first else { throw ClaudeSeat.IdentityError.conflictingIdentity }
+        if let saved = ClaudeSeat.normalizedEmail(seat.value) {
+            guard saved == email else { throw ClaudeSeat.IdentityError.conflictingIdentity }
+            return true
+        }
+        let id = try ClaudeSeat.accountId(org: ClaudeSeat.org(of: seat.key), email: email,
+                                         existing: ClaudeSeat.stored(in: db), tokenMatches: [seat.key])
+        try db.run("UPDATE accounts SET email = ?, last_updated = ? WHERE id = ?",
+                   email, ISO8601DateFormatter().string(from: Date()), id)
+        try db.execute("COMMIT")
+        return true
     }
 
     /// Sync new and rotated tokens onto the seats named by their org and
@@ -826,10 +823,11 @@ class OAuthPoller: ObservableObject {
     func syncClaudeTokenFiles(directories: [String] = ClaudeTokenFiles.directories()) async -> [EnvImportResult] {
         var results: [EnvImportResult] = []
         var rolledByEmail: [String: String] = [:]
-        for file in ClaudeTokenFiles.scan(directories: directories) where !isClaudeTokenStored(file.token) {
+        for file in ClaudeTokenFiles.scan(directories: directories) {
             let label = file.email ?? file.name
             let ping: PingResponse
             do {
+                if try reconcileStoredClaudeToken(file) { continue }
                 ping = try await apiClient.pingToken(accessToken: file.token)
             } catch {
                 let why: String

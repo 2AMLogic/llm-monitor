@@ -2535,6 +2535,9 @@ enum SelfTest {
                     originalEnv.replacingOccurrences(of: "old-b", with: b),
                     "token-file sync changes B's key only")
 
+        try await verifyClaudeBundleSeatImport(from: dbPath, in: dir, session: session)
+        try await verifyClaudeIndexedRotation(in: dir, session: session)
+
         let known = await poller.addAccountWithToken(b)
         expectEqual(known.orgId, seatB, "Add Token without email reuses the stored second seat")
         let unknownResult = await poller.addAccountWithToken(unknown)
@@ -2554,6 +2557,87 @@ enum SelfTest {
                     "both seats retain one credential each")
         let historyB = try readings(for: seatB)
         expect(historyB.allSatisfy { $0 == [80, 90] }, "all of B's readings stay attributed to B")
+    }
+
+    private static func verifyClaudeBundleSeatImport(from sourcePath: String, in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("peer.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        let original = await poller.addAccountWithToken(b, email: "b@example.test")
+        guard let id = original.orgId else {
+            expect(false, "created B on the peer")
+            return
+        }
+        try db.run("UPDATE accounts SET email = ' B@EXAMPLE.TEST ', last_updated = '2000-01-01T00:00:00Z' WHERE id = ?", id)
+        let otherToken = ClaudeSeatFixtureProtocol.token("other-org")
+        let otherOrg = await poller.addAccountWithToken(otherToken, email: "b@example.test")
+        expectEqual(otherOrg.orgId, "org-other", "B also holds a seat in a separate org")
+
+        var bundle = try AccountSync.exportBundle(dbPath: sourcePath)
+        let imported = try AccountSync.importBundle(bundle, dbPath: path)
+        expectEqual(imported.created, 1, "bundle creates the peer's missing seat A")
+        expectEqual(imported.updated, 1, "bundle updates B on its original peer row")
+        expectEqual(try db.scalar("SELECT email FROM accounts WHERE id = ?", id) as? String, "b@example.test",
+                    "a bare org ID on the source cannot rename the peer's first seat")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = ?", id) as? String,
+                    b, "B retains its credential under the original ID")
+        expectEqual(try db.scalar("SELECT session_percent FROM usage_history WHERE account_id = ?", id) as? Double,
+                    80, "B retains its historical reading")
+        let a = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("a"))
+        expect(a.orgId != nil && a.orgId != id, "A's credential resolves to a separate peer seat")
+        let history = try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ? AND is_synthetic = 0 ORDER BY rowid")
+        expectEqual(history.bind(a.orgId).compactMap { $0[0] as? Double }, [10], "A never inherits B's reading")
+        bundle.accounts.reverse()
+        let repeated = try AccountSync.importBundle(bundle, dbPath: path)
+        expectEqual(repeated.skipped, 2, "reverse-order reimport finds both existing seats")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = 'org-other'") as? String,
+                    otherToken, "reimport preserves the same email's independent seat in another org")
+
+        guard let bIndex = bundle.accounts.firstIndex(where: { $0.email == "b@example.test" }) else {
+            expect(false, "source bundle includes B")
+            return
+        }
+        let rotated = ClaudeSeatFixtureProtocol.token("bundle-rotation")
+        bundle.accounts[bIndex].email = " B@EXAMPLE.TEST "
+        bundle.accounts[bIndex].credentials[0].accessToken = rotated
+        bundle.accounts[bIndex].lastUpdated = "2099-01-01T00:00:00Z"
+        let rotation = try AccountSync.importBundle(bundle, dbPath: path)
+        expectEqual(rotation.updated, 1, "a new credential matches B by org and normalized email")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = ?", id) as? String,
+                    rotated, "bundle rotation updates the original B row")
+    }
+
+    private static func verifyClaudeIndexedRotation(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("rotation.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let tokens = dir.appendingPathComponent("rotation-tokens")
+        try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: false)
+        let file = tokens.appendingPathComponent("bob.token")
+        try ClaudeSeatFixtureProtocol.token("b").write(to: file, atomically: true, encoding: .utf8)
+        let first = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+        expectEqual(first.first?.success, true, "the unindexed file creates the original seat")
+        guard let id = try db.scalar("SELECT id FROM accounts") as? String else { return }
+
+        try #"{"accounts":[{"file":"bob.token","email":" Bob@Example.Test "}]}"#.write(
+            to: tokens.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+        let indexed = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+        expect(indexed.isEmpty, "learning the indexed email skips the ping and credential roll")
+        expectEqual(try db.scalar("SELECT email FROM accounts WHERE id = ?", id) as? String, "bob@example.test",
+                    "the unchanged credential identifies the newly named seat")
+        let rotated = ClaudeSeatFixtureProtocol.token("rotated-b")
+        try rotated.write(to: file, atomically: true, encoding: .utf8)
+        let result = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+        expectEqual(result.first?.success, true, "the indexed file can rotate its token")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM oauth_credentials WHERE is_active = 1") as? Int64,
+                    1, "rotation leaves exactly one active credential")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = ?", id) as? String,
+                    rotated, "the rotated credential belongs to the original row")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 0", id) as? Int64,
+                    2, "both token-file readings belong to the same seat")
     }
 
     private static func testClaudeAccountRekey() {
@@ -12299,14 +12383,8 @@ enum SelfTest {
 
     // MARK: - AccountSync export invariants + ssh fan-out (#188)
 
-    /// The bundle `import` upserts **by email**, so two records sharing an
-    /// email inside one bundle would silently collide — the second landing on
-    /// the row the first just created. A build from 2026-08-03 still emitted
-    /// the host-local Codex rows, and a Codex account routinely shares its
-    /// operator's Anthropic email, so that build produced exactly such a
-    /// bundle. This pins the invariant so the regression cannot return: the
-    /// fixture below *is* the colliding pair, and the export must still come
-    /// out with unique emails and no `openai` record.
+    /// A Codex account can share its operator's Claude email. Only the
+    /// Claude record in each of these pairs should travel to another host.
     private static func testAccountSyncExportHasUniqueEmailsAndNoOpenAI() {
         withSelfTestTempDir { dir in
             do {
@@ -12348,7 +12426,7 @@ enum SelfTest {
 
                 let emails = bundle.accounts.compactMap { $0.email?.lowercased() }
                 expectEqual(emails.count, Set(emails).count,
-                            "no two exported records share an email — import upserts by email, so a duplicate would collide")
+                            "each Claude/Codex pair exports its shared email once")
                 expectEqual(bundle.accounts.first(where: { $0.id == "legacy-row" })?.provider, "anthropic",
                             "a row written without an explicit provider exports as anthropic rather than being dropped")
             } catch {

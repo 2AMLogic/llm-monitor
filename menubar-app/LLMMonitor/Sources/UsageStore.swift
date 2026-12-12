@@ -968,11 +968,8 @@ class UsageStore: ObservableObject {
     }
 
     /// One-time-per-launch healing pass (#45): merges account rows that
-    /// share the same `(email, provider)` pair. Matching is provider-scoped
-    /// so a Claude and a ChatGPT account under one address never merge —
-    /// same guard `resolveOpenAIAccountId` and `AccountSync.importAccount`
-    /// already apply. Idempotent: once only one row remains per (email,
-    /// provider), the grouping query below finds nothing to merge.
+    /// share an email within one provider. Claude seats must also share an
+    /// organization, as the same email may hold a seat in more than one.
     // Pure function of its argument — touches no instance/class main-actor
     // state.
     private nonisolated static func mergeDuplicateAccountsSharingEmail(_ db: Connection) {
@@ -996,10 +993,12 @@ class UsageStore: ObservableObject {
                 candidates.append(Candidate(id: id, provider: provider, email: email, lastUpdated: row[3] as? String))
             }
 
-            // Group key uses a separator that cannot appear in either field
-            // (both come from the accounts table, never user-typed free
-            // text) so an email/provider pair can't collide with another.
-            let groups = Dictionary(grouping: candidates) { "\($0.email)\u{0}\($0.provider)" }
+            let groups = Dictionary(grouping: candidates) { candidate in
+                if AccountProvider(stored: candidate.provider) == .anthropic {
+                    return [candidate.provider, candidate.email, ClaudeSeat.org(of: candidate.id)]
+                }
+                return [candidate.provider, candidate.email]
+            }
             for (_, group) in groups where group.count > 1 {
                 let survivorId = pickMergeSurvivor(group.map { (id: $0.id, lastUpdated: $0.lastUpdated) })
                 for candidate in group where candidate.id != survivorId {

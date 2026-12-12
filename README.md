@@ -1245,12 +1245,12 @@ llm-monitor accounts import accounts.json
   provision <label>`. To carry across *which identities a host should have*
   (names only, still no credentials), use the popover's Copy/Paste — see
   [Declaring which identities a host should have](#declaring-which-identities-a-host-should-have).
-- **Idempotent, upsert-by-email:** `import` matches accounts by email
-  (falling back to id when email is absent), creates any account it doesn't
-  find locally, and updates the rest — except it **never regresses a newer
-  local record**: if the local `last_updated` is at least as recent as the
-  imported one, that account is left untouched. Safe to re-run against the
-  same file, and safe to import an older export after newer local polls.
+- **Repeat imports preserve local history.** For Claude, `import` matches
+  seats within their organization by normalized email or a known credential.
+  The first seat can differ between hosts. Each keeps its local account ID
+  and readings when it receives the other's bundle. For z.ai, import matches
+  by email and falls back to the account ID. An account is updated only
+  when the imported record is newer.
   `--dry-run` previews the account count without writing anything, and `-` as
   the path reads the export from stdin.
 - **A fresh host needs no prior store:** `import` creates

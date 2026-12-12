@@ -32,12 +32,31 @@ enum ClaudeSeat {
         return value
     }
 
+    /// Local Claude seats, optionally restricted to those holding a particular credential.
+    static func stored(in db: Connection, matchingToken token: String? = nil) throws -> [String: String?] {
+        let query = "SELECT id, email FROM accounts WHERE COALESCE(provider, 'anthropic') = 'anthropic'"
+        let rows: Statement
+        if let token {
+            rows = try db.prepare(query + """
+                 AND id IN (SELECT account_id FROM oauth_credentials
+                            WHERE access_token = ? AND COALESCE(provider, 'anthropic') = 'anthropic')
+                """).bind(token)
+        } else {
+            rows = try db.prepare(query)
+        }
+        var seats: [String: String?] = [:]
+        while let row = try rows.stepRow() {
+            if let id = row[0] as? String { seats.updateValue(row[1] as? String, forKey: id) }
+        }
+        return seats
+    }
+
     /// Resolve a single destination before writing credentials or usage. An
     /// exact credential match or an explicit seat selection can identify a
     /// seat without an email. A new token alone identifies only its org.
     static func accountId(
         org: String, email: String?, existing: [String: String?],
-        tokenMatches: Set<String> = [], selectedId: String? = nil
+        tokenMatches: Set<String> = [], selectedId: String? = nil, importedId: String? = nil
     ) throws -> String {
         let seats = existing.filter { Self.org(of: $0.key) == org }
         if let selectedId {
@@ -62,13 +81,21 @@ enum ClaudeSeat {
             return id
         }
 
+        if namedSeats.count == 1, let id = namedSeats.first { return id }
+        guard namedSeats.isEmpty else { throw IdentityError.conflictingIdentity }
+
+        // Bundles carry the source host's ID. Keep it when available. An
+        // occupied bare org ID can belong to a different first seat on this host.
+        if let importedId {
+            if !seats.keys.contains(importedId) { return importedId }
+            if email == nil, importedId != org { return importedId }
+        }
         if seats.isEmpty { return org }
         guard let email else { throw IdentityError.emailRequired }
-        if namedSeats.count == 1, let id = namedSeats.first { return id }
 
         // Keep an unnamed legacy seat's history with its current credential.
         let id = "\(org)\(separator)seat-\(SHA256.hex(Data(email.utf8)))"
-        guard namedSeats.isEmpty, existing[id] == nil else { throw IdentityError.conflictingIdentity }
+        guard !seats.keys.contains(id) else { throw IdentityError.conflictingIdentity }
         return id
     }
 }
