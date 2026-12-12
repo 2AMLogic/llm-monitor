@@ -1040,12 +1040,13 @@ class UsageStore: ObservableObject {
     // state.
     @discardableResult
     private nonisolated static func mergeAccountRow(
-        _ db: Connection, from loserId: String, into survivorId: String, prepareSurvivor: () throws -> Bool
+        _ db: Connection, from loserId: String, into survivorId: String,
+        inTransaction: Bool = false, prepareSurvivor: () throws -> Bool
     ) -> Bool {
         do {
-            try db.execute("BEGIN IMMEDIATE")
+            if !inTransaction { try db.execute("BEGIN IMMEDIATE") }
             guard try prepareSurvivor() else {
-                try db.execute("ROLLBACK")
+                if !inTransaction { try db.execute("ROLLBACK") }
                 return false
             }
             try db.run("UPDATE usage_history SET account_id = ? WHERE account_id = ?", survivorId, loserId)
@@ -1096,14 +1097,14 @@ class UsageStore: ObservableObject {
                        survivorId, primaryAccountSettingKey, loserId)
 
             try db.run("DELETE FROM accounts WHERE id = ?", loserId)
-            try db.execute("COMMIT")
+            if !inTransaction { try db.execute("COMMIT") }
             FileLogger.shared.info(
                 "mergeAccountRow: merged \(loserId.prefix(8))… into \(survivorId.prefix(8))…",
                 category: "DB"
             )
             return true
         } catch {
-            try? db.execute("ROLLBACK")
+            if !inTransaction { try? db.execute("ROLLBACK") }
             FileLogger.shared.error(
                 "mergeAccountRow: merge of \(loserId.prefix(8))… into \(survivorId.prefix(8))… failed: \(error)",
                 category: "DB"
@@ -1120,11 +1121,14 @@ class UsageStore: ObservableObject {
     /// only its key is wrong. Copies the row under `newId`, then merges `oldId`
     /// into it with `mergeAccountRow`, so every account-keyed table moves in
     /// one transaction. Refuses if `newId` already exists (that is a merge of
-    /// two real accounts, not a re-key).
+    /// two real accounts, not a re-key). When the caller owns the transaction,
+    /// it must roll back if this returns false.
     @discardableResult
-    nonisolated static func rekeyAccount(_ db: Connection, from oldId: String, to newId: String) -> Bool {
+    nonisolated static func rekeyAccount(
+        _ db: Connection, from oldId: String, to newId: String, inTransaction: Bool = false
+    ) -> Bool {
         guard oldId != newId else { return false }
-        return mergeAccountRow(db, from: oldId, into: newId) {
+        return mergeAccountRow(db, from: oldId, into: newId, inTransaction: inTransaction) {
             guard (try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", newId)) as? Int64 == 0,
                   (try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", oldId)) as? Int64 == 1 else { return false }
             let others = tableColumns(db, "accounts").subtracting(["id"]).sorted()

@@ -208,13 +208,10 @@ struct RollTokenView: View {
         guard !token.isEmpty else { return }
         importStatus = .working
         Task {
-            let (orgId, error) = await oauthPoller.addAccountWithToken(token, email: account.email)
+            let (_, error) = await oauthPoller.addAccountWithToken(token, selectedAccountId: account.id)
             await MainActor.run {
                 if let error = error {
                     importStatus = .failure(error)
-                } else if orgId != account.id {
-                    // Guard against pasting a different account's token into this roll.
-                    importStatus = .failure("That token belongs to a different account (\(orgId ?? "unknown")).")
                 } else {
                     importStatus = .success("New token imported and verified.")
                     revokeCheck = .unchecked

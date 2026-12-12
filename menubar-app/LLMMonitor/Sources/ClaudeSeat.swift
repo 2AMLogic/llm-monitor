@@ -1,37 +1,74 @@
 import Foundation
 
-/// Claude account ids for seats that share an organization.
-///
-/// A Claude account's id is the `anthropic-organization-id` its token reports.
-/// Two members of one Team report the same organization, so keyed by org alone
-/// the second seat's token lands on the first seat's row and their readings mix,
-/// though each seat has its own limits.
-///
-/// The first seat of an org keeps the bare org id (every existing database stays
-/// valid, no history moves). A further seat with another email gets
-/// `<org>:<email>`. `org(of:)` recovers the organization from either form.
+/// Claude tokens identify their organization, which can contain several
+/// seats with independent quotas. Keep the first seat's legacy org id and
+/// give additional seats stable ids derived from their configured emails.
 enum ClaudeSeat {
-    static let separator: Character = ":"
+    private static let separator: Character = ":"
 
-    /// The organization part of an account id: the id itself, or what precedes `:`.
+    enum IdentityError: LocalizedError {
+        case emailRequired
+        case conflictingIdentity
+
+        var errorDescription: String? {
+            switch self {
+            case .emailRequired:
+                return "This organization already has an account. Enter the seat’s email, or use Roll Token for the existing account."
+            case .conflictingIdentity:
+                return "This token or email conflicts with an existing Claude seat. Check the seat and its email before importing."
+            }
+        }
+    }
+
+    /// The organization part of either a bare or a compound account id.
     static func org(of accountId: String) -> String {
         guard let i = accountId.firstIndex(of: separator) else { return accountId }
         return String(accountId[..<i])
     }
 
-    /// The account id for a token that reports `org`, given the email it was
-    /// declared with and the Claude rows already stored (id → lowercased email,
-    /// nil when unknown). Pure, for the self-test.
-    ///
-    /// - A row of this org with the same email: that row (keeps its id, bare or not).
-    /// - No email, or the bare org row has no email or does not exist: the bare org.
-    /// - The bare org row belongs to another email: `<org>:<email>`.
-    static func accountId(org: String, email: String?, existing: [String: String?]) -> String {
-        guard let email = email?.lowercased().trimmingCharacters(in: .whitespaces), !email.isEmpty else { return org }
-        if let hit = existing.first(where: { Self.org(of: $0.key) == org && $0.value == email }) {
-            return hit.key
+    static func normalizedEmail(_ email: String?) -> String? {
+        guard let value = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    /// Resolve a single destination before writing credentials or usage. An
+    /// exact credential match or an explicit seat selection can identify a
+    /// seat without an email. A new token alone identifies only its org.
+    static func accountId(
+        org: String, email: String?, existing: [String: String?],
+        tokenMatches: Set<String> = [], selectedId: String? = nil
+    ) throws -> String {
+        let seats = existing.filter { Self.org(of: $0.key) == org }
+        if let selectedId {
+            guard seats.keys.contains(selectedId),
+                  tokenMatches.isEmpty || tokenMatches.contains(selectedId) else {
+                throw IdentityError.conflictingIdentity
+            }
+            return selectedId
         }
-        guard let bare = existing[org], let bareEmail = bare, bareEmail != email else { return org }
-        return "\(org)\(separator)\(email)"
+
+        let email = normalizedEmail(email)
+        let namedSeats = email.map { email in
+            seats.keys.filter { normalizedEmail(seats[$0] ?? nil) == email }
+        } ?? []
+        if !tokenMatches.isEmpty {
+            let namedMatches = namedSeats.filter { tokenMatches.contains($0) }
+            if namedMatches.count == 1, let id = namedMatches.first { return id }
+            guard tokenMatches.count == 1, let id = tokenMatches.first, seats.keys.contains(id),
+                  email == nil || (namedSeats.isEmpty && normalizedEmail(seats[id] ?? nil) == nil) else {
+                throw IdentityError.conflictingIdentity
+            }
+            return id
+        }
+
+        if seats.isEmpty { return org }
+        guard let email else { throw IdentityError.emailRequired }
+        if namedSeats.count == 1, let id = namedSeats.first { return id }
+
+        // Keep an unnamed legacy seat's history with its current credential.
+        let id = "\(org)\(separator)seat-\(SHA256.hex(Data(email.utf8)))"
+        guard namedSeats.isEmpty, existing[id] == nil else { throw IdentityError.conflictingIdentity }
+        return id
     }
 }

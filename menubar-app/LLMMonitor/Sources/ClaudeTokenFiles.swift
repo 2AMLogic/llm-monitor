@@ -26,12 +26,9 @@ import Foundation
 ///
 /// ### Identity
 ///
-/// A token file does not name its account. **The account is always the org id
-/// the token itself reports** when pinged; that is the only identity this app
-/// keys Claude rows on. The email, when known, comes from the Loom pool's
-/// `index.json` (`accounts[].file` → `accounts[].email`) and is used only as a
-/// fallback to find an existing row whose stored id is wrong (see
-/// `ClaudeTokenFiles.resolveTarget`).
+/// The token reports its organization. The pool’s `index.json`
+/// (`accounts[].file` → `accounts[].email`) names the seat and can identify
+/// an existing row whose stored org is wrong.
 ///
 /// **No token is ever logged or printed** — only file names and org-id
 /// prefixes.
@@ -121,33 +118,29 @@ enum ClaudeTokenFiles {
     // MARK: - Mapping a token onto an account
 
     enum Target: Equatable {
-        /// The reported org already has a row: roll its credential in place
-        /// (history is keyed on the id, so it is kept automatically).
+        /// Replace the credential of the resolved seat and keep its history.
         case roll(accountId: String)
-        /// No row has the reported org, but the file's email names an existing
-        /// Claude row stored under a different id: that stored id is wrong.
-        /// Move the row, and all its history, to the id the token reports.
+        /// A matching email has a row under an old org id. Move its history.
         case rekey(from: String, to: String)
-        /// A new account.
         case create(accountId: String)
     }
 
-    /// Where a token that reports `reportedOrg` belongs. Pure, so the one rule
-    /// that decides whether history is kept is testable offline.
     static func resolveTarget(
-        reportedOrg: String, fileEmail: String?,
-        existingIds: Set<String>, claudeIdByEmail: [String: String]
-    ) -> Target {
-        // A further seat of this org, stored under the file's email (ClaudeSeat).
-        if let email = fileEmail?.lowercased(), let stored = claudeIdByEmail[email],
-           stored != reportedOrg, ClaudeSeat.org(of: stored) == reportedOrg, existingIds.contains(stored) {
-            return .roll(accountId: stored)
+        reportedOrg: String, fileEmail: String?, existing: [String: String?], tokenMatches: Set<String> = []
+    ) throws -> Target {
+        let id = try ClaudeSeat.accountId(
+            org: reportedOrg, email: fileEmail, existing: existing, tokenMatches: tokenMatches)
+        if existing.keys.contains(id) { return .roll(accountId: id) }
+
+        // Preserve the wrong-org recovery for a single matching row when the
+        // reported org is new. An existing org's siblings stay independent.
+        if id == reportedOrg, let email = ClaudeSeat.normalizedEmail(fileEmail) {
+            let matches = existing.keys.filter { ClaudeSeat.normalizedEmail(existing[$0] ?? nil) == email }
+            if matches.count == 1, let oldId = matches.first {
+                return .rekey(from: oldId, to: id)
+            }
         }
-        if existingIds.contains(reportedOrg) { return .roll(accountId: reportedOrg) }
-        if let email = fileEmail?.lowercased(), let stored = claudeIdByEmail[email], stored != reportedOrg {
-            return .rekey(from: stored, to: reportedOrg)
-        }
-        return .create(accountId: reportedOrg)
+        return .create(accountId: id)
     }
 
     // MARK: - accounts.env
