@@ -115,6 +115,7 @@ enum SelfTest {
         ("CodexAdoptionIgnoresAnthropicRowsForEmailMatch", { testCodexAdoptionIgnoresAnthropicRowsForEmailMatch() }),
         ("CodexAdoptionConvertsPlaceholderRowWithoutDuplicating", { testCodexAdoptionConvertsPlaceholderRowWithoutDuplicating() }),
         ("CodexListDiscoversUnregisteredHomes", { testCodexListDiscoversUnregisteredHomes() }),
+        ("RankingFableIsTheWeeklyBucket", { testRankingFableIsTheWeeklyBucket() }),
         ("CodexAppServerSpawnAgainstStub", { testCodexAppServerSpawnAgainstStub() }),
         ("CodexPerAccountHomeReachesChild", { testCodexPerAccountHomeReachesChild() }),
         ("SchemaMigrationFromPreMigrationDatabase", { testSchemaMigrationFromPreMigrationDatabase() }),
@@ -8096,6 +8097,23 @@ enum SelfTest {
                 failures.append("codex adoption (placeholder conversion) test threw: \(error)")
             }
         }
+    }
+
+    /// ranking.json's `models.fable` is the Fable weekly bucket (`7d_oi`), not the
+    /// account-wide 5h utilization the same probe response also carries.
+    private static func testRankingFableIsTheWeeklyBucket() {
+        let headers: [String: Any] = [
+            "anthropic-ratelimit-unified-5h-utilization": "0.17",
+            "anthropic-ratelimit-unified-7d-utilization": "0.58",
+            "anthropic-ratelimit-unified-7d_oi-utilization": "0.51",
+            "anthropic-ratelimit-unified-7d_oi-reset": "1797328800",
+        ]
+        let fable = RankingExporter.fableModels(headers: headers)?["fable"] as? [String: Any]
+        expectEqual(fable?["utilization"] as? Double, 0.51, "fable utilization comes from 7d_oi, not 5h")
+        expectEqual(fable?["resets"] as? String, "2026-12-15T10:00:00Z", "fable reset comes from 7d_oi-reset")
+        var no7dOi = headers
+        no7dOi.removeValue(forKey: "anthropic-ratelimit-unified-7d_oi-utilization")
+        expect(RankingExporter.fableModels(headers: no7dOi) == nil, "no 7d_oi bucket: no fable entry, never the 5h value")
     }
 
     /// `codex list`'s disk-discovery step (#132): `~/.codex*` homes that
