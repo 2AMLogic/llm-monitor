@@ -165,11 +165,8 @@ enum AccountSyncCLI {
 
         do {
             let summary = try AccountSync.importBundle(bundle, dbPath: dbPath)
-            for outcome in summary.outcomes {
-                print("\(outcome.email ?? outcome.id): \(outcome.action.rawValue)")
-            }
-            print("Done: \(summary.created) created, \(summary.updated) updated, \(summary.skipped) skipped (local record was newer or equal), \(summary.excluded) excluded (host-local Codex/OpenAI account).")
-            exit(0)
+            summary.report { print($0) }
+            exit(summary.rejected == 0 ? 0 : 1)
         } catch {
             CLIArgs.fail("Import failed: \(error.localizedDescription)")
         }
@@ -507,9 +504,10 @@ enum AccountSyncCLI {
             host-local and are never included — register one on each host
             with `llm-monitor codex add --home <path>` instead.
 
-            import upserts accounts by email (falling back to id when email
-            is absent), skipping any account whose local last_updated is
-            newer than or equal to the imported record — safe to re-run.
+            import resolves Claude seats within their organization and skips
+            accounts whose local last_updated is newer than or equal to
+            the imported record. If an identity cannot be resolved, import
+            reports that record, commits the other accounts, and exits 1.
             A Codex/OpenAI account present in a bundle from an older version
             is skipped (not an error); it never round-tripped safely.
             Reads from stdin when the path is '-'. Creates

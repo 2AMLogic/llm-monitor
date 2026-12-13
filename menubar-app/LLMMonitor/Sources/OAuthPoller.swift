@@ -4025,6 +4025,8 @@ class OAuthPoller: ObservableObject {
     }
 
     /// Store a provider snapshot as a usage reading and a raw archive entry.
+    /// Re-reading the same Codex observation skips both writes, so an idle
+    /// rollout contributes only one raw capture.
     /// Claude imports and polls call the same inserts inside their seat transaction.
     ///
     /// `namedLimits` additionally writes one `named_limits` row per entry

@@ -1247,10 +1247,15 @@ llm-monitor accounts import accounts.json
   [Declaring which identities a host should have](#declaring-which-identities-a-host-should-have).
 - **Repeat imports preserve local history.** For Claude, `import` matches
   seats within their organization by normalized email or a known credential.
-  The first seat can differ between hosts. Each keeps its local account ID
-  and readings when it receives the other's bundle. For z.ai, import matches
+  When adding seats locally, the first keeps the organization ID. Additional
+  seats use `<org>:seat-<sha256(normalized email)>`. The first seat can differ
+  between hosts. Each host keeps its local IDs and readings on import.
+  For z.ai, import matches
   by email and falls back to the account ID. An account is updated only
-  when the imported record is newer.
+  when the imported record is newer. If an account's identity is ambiguous
+  or conflicts with a local account, import reports its ID, email when
+  available, and reason. The other records commit. Exit status 1 signals
+  that a record still needs attention.
   `--dry-run` previews the account count without writing anything, and `-` as
   the path reads the export from stdin.
 - **A fresh host needs no prior store:** `import` creates

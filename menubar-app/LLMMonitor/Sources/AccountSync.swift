@@ -204,11 +204,25 @@ enum AccountSync {
         let id: String
         let action: Action
 
-        enum Action: String {
+        enum Action: Equatable {
             case created
             case updated
             case skippedNewer  // local record's last_updated is >= the imported one
             case excludedProvider  // provider (e.g. openai/Codex) is host-local; never imported (#104)
+            case rejectedIdentity(String)
+        }
+
+        var report: String {
+            let name = email ?? id
+            switch action {
+            case .created: return "\(name): created"
+            case .updated: return "\(name): updated"
+            case .skippedNewer: return "\(name): skippedNewer"
+            case .excludedProvider: return "\(name): excludedProvider"
+            case .rejectedIdentity(let reason):
+                let record = email.map { "\(id) (\($0))" } ?? id
+                return "\(record): rejected — \(reason)"
+            }
         }
     }
 
@@ -218,6 +232,22 @@ enum AccountSync {
         var updated: Int { outcomes.filter { $0.action == .updated }.count }
         var skipped: Int { outcomes.filter { $0.action == .skippedNewer }.count }
         var excluded: Int { outcomes.filter { $0.action == .excludedProvider }.count }
+        var rejected: Int {
+            outcomes.filter { outcome in
+                if case .rejectedIdentity = outcome.action { return true }
+                return false
+            }.count
+        }
+
+        func report(_ writeLine: (String) -> Void) {
+            for outcome in outcomes { writeLine(outcome.report) }
+            let rejections = rejected == 0 ? "" : ", \(rejected) rejected (unresolved identity)"
+            writeLine("""
+                Done: \(created) created, \(updated) updated, \
+                \(skipped) skipped (local record was newer or equal), \
+                \(excluded) excluded (host-local Codex/OpenAI account)\(rejections).
+                """)
+        }
     }
 
     /// Upserts each account on its local row, skipping a local record newer
@@ -305,15 +335,15 @@ enum AccountSync {
                 do {
                     targetId = try ClaudeSeat.accountId(
                         org: org, email: email, existing: seats, tokenMatches: matches, importedId: account.id)
-                } catch ClaudeSeat.IdentityError.emailRequired {
+                } catch let error as ClaudeSeat.IdentityError {
                     // Skipping a stale source record requires no credential assignment,
                     // including when the destination has since learned the seat's email.
-                    guard account.id == org, seats.keys.contains(org),
-                          isLocalAuthoritative(try db.scalar("SELECT last_updated FROM accounts WHERE id = ?", org) as? String,
-                                               incoming: account.lastUpdated) else {
-                        throw ClaudeSeat.IdentityError.emailRequired
+                    if case .emailRequired = error, account.id == org, seats.keys.contains(org),
+                       isLocalAuthoritative(try db.scalar("SELECT last_updated FROM accounts WHERE id = ?", org) as? String,
+                                            incoming: account.lastUpdated) {
+                        return ImportOutcome(email: email, id: org, action: .skippedNewer)
                     }
-                    return ImportOutcome(email: email, id: org, action: .skippedNewer)
+                    return ImportOutcome(email: account.email, id: account.id, action: .rejectedIdentity(error.localizedDescription))
                 }
             }
         } else if let email, !email.isEmpty {
@@ -324,8 +354,10 @@ enum AccountSync {
 
         let existing = try db.prepare("SELECT provider, last_updated FROM accounts WHERE id = ?").bind(targetId).stepRow()
         if let existing {
-            guard AccountProvider(stored: existing[0] as? String) == resolvedProvider else {
-                throw ClaudeSeat.IdentityError.conflictingIdentity
+            let localProvider = AccountProvider(stored: existing[0] as? String)
+            guard localProvider == resolvedProvider else {
+                return ImportOutcome(email: account.email, id: account.id, action: .rejectedIdentity(
+                    "The local account belongs to \(localProvider.rawValue). The imported record specifies \(provider)."))
             }
             if isLocalAuthoritative(existing[1] as? String, incoming: account.lastUpdated) {
                 return ImportOutcome(email: email, id: targetId, action: .skippedNewer)

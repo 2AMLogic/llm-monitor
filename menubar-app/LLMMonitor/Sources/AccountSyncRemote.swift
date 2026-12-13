@@ -540,14 +540,8 @@ enum AccountSyncRemote {
 
         do {
             let summary = try AccountSync.importBundle(bundle, dbPath: options.dbPath)
-            for outcome in summary.outcomes {
-                output.info("\(outcome.email ?? outcome.id): \(outcome.action.rawValue)")
-            }
-            output.info("""
-                Done: \(summary.created) created, \(summary.updated) updated, \
-                \(summary.skipped) skipped (local record was newer or equal), \
-                \(summary.excluded) excluded (host-local Codex/OpenAI account).
-                """)
+            summary.report(output.info)
+            if summary.rejected > 0 { return 1 }
         } catch {
             output.error("Error: import failed: \(error.localizedDescription)")
             return 1

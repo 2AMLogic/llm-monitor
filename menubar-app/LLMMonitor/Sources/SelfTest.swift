@@ -99,6 +99,7 @@ enum SelfTest {
         ("ClaudeTokenOverlappingSyncs", { runClaudeSeatFixture(verifyOverlappingClaudeSyncs) }),
         ("ClaudeTokenConcurrentEnvImport", { runClaudeSeatFixture(verifyConcurrentClaudeEnvImport) }),
         ("AccountSyncSkipsStaleUnnamedClaudeSeat", { runClaudeSeatFixture(verifyStaleUnnamedClaudeBundle) }),
+        ("AccountSyncRejectsConflictingRecords", { runClaudeSeatFixture(verifyConflictingBundleRecords) }),
         ("ClaudeTokenMembershipRotation", { runClaudeSeatFixture(verifyClaudeMembershipRotation) }),
         ("ClaudeTokenEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeEnvKeyOwnership) }),
         ("ClaudeTokenEnvOnlyMembership", { runClaudeSeatFixture(verifyClaudeEnvOnlyMembership) }),
@@ -2783,15 +2784,49 @@ enum SelfTest {
             expectEqual(history, email == nil ? [10, 80] : [10, 10, 80], "the original seat retains its history")
 
             try db.run("UPDATE accounts SET last_updated = '2026-11-30T00:00:00Z' WHERE id = ?", id)
-            do {
-                _ = try AccountSync.importBundle(backup, dbPath: path)
-                expect(false, "a newer unnamed record needs the seat's identity before writing")
-            } catch {
-                expect(error.localizedDescription.contains(ClaudeSeat.IdentityError.emailRequired.localizedDescription),
-                       "the newer bundle reports the missing seat email")
-            }
+            let newer = try AccountSync.importBundle(backup, dbPath: path)
+            expectEqual(newer.rejected, 1, "the newer unnamed record needs the seat's identity before writing")
+            expectEqual(newer.outcomes.last?.action, .rejectedIdentity(ClaudeSeat.IdentityError.emailRequired.localizedDescription),
+                        "the newer bundle reports the missing seat email")
             expectEqual(poller.currentToken(for: id), rotated, "the newer ambiguous record leaves the credential intact")
         }
+    }
+
+    private static func verifyConflictingBundleRecords(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("mixed.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let token = ClaudeSeatFixtureProtocol.token("b")
+        _ = await poller.addAccountWithToken(token, email: "b@example.test")
+        var bundle = try AccountSync.exportBundle(dbPath: path)
+        guard var conflict = bundle.accounts.first, !conflict.credentials.isEmpty else {
+            expect(false, "the seed exports a seat and credential")
+            return
+        }
+        conflict.email = "a@example.test"
+        var good = conflict
+        good.id = "org-other"
+        good.email = "other@example.test"
+        good.credentials[0].accessToken = ClaudeSeatFixtureProtocol.token("other-org")
+        var wrongProvider = conflict
+        wrongProvider.provider = "zai"
+        bundle.accounts = [good, conflict, wrongProvider]
+
+        let result = try AccountSync.importBundle(bundle, dbPath: path)
+        expectEqual(result.created, 1, "a valid record commits alongside rejected records")
+        expectEqual(result.rejected, 2, "both the token conflict and the provider mismatch are counted")
+        expectEqual(result.outcomes.map(\.id), ["org-other", "org-team", "org-team"], "each source record gets an outcome")
+        var report: [String] = []
+        result.report { report.append($0) }
+        expect(report.contains { $0.contains("org-team (a@example.test)") && $0.contains("conflicts") },
+               "the rejection identifies the source record and explains the conflicting identity")
+        expect(report.contains { $0.contains("org-team (a@example.test)") && $0.contains("zai") && $0.contains("anthropic") },
+               "the provider mismatch identifies the record and both providers")
+        expectEqual(poller.currentToken(for: good.id), good.credentials[0].accessToken, "the valid credential survives commit")
+        let db = try openDatabase(path)
+        expectEqual(try db.scalar("SELECT email FROM accounts WHERE id = 'org-team'") as? String, "b@example.test",
+                    "a rejected record cannot rename the seat")
+        expectEqual(poller.currentToken(for: "org-team"), token, "the existing seat retains its credential")
     }
 
     private static func runClaudeSeatFixture(_ verify: @escaping @MainActor (URL, URLSession) async throws -> Void) {
