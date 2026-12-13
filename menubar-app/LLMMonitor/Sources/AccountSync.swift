@@ -306,9 +306,9 @@ enum AccountSync {
                     targetId = try ClaudeSeat.accountId(
                         org: org, email: email, existing: seats, tokenMatches: matches, importedId: account.id)
                 } catch ClaudeSeat.IdentityError.emailRequired {
-                    // An older unnamed record can be ignored without trusting
-                    // a host-local org ID enough to assign its credential.
-                    guard account.id == org, let localEmail = seats[org], ClaudeSeat.normalizedEmail(localEmail) == nil,
+                    // Skipping a stale source record requires no credential assignment,
+                    // including when the destination has since learned the seat's email.
+                    guard account.id == org, seats.keys.contains(org),
                           isLocalAuthoritative(try db.scalar("SELECT last_updated FROM accounts WHERE id = ?", org) as? String,
                                                incoming: account.lastUpdated) else {
                         throw ClaudeSeat.IdentityError.emailRequired

@@ -1462,13 +1462,15 @@ organization, sync keeps a separate history unless the previous credential
 also reports the new organization. In that case, the original history moves
 with the seat.
 
-For memberships sharing an email, sync uses the previous key to identify the
-entry to rotate in `accounts.env`. If the entry is ambiguous, `claude sync`
-reports its index so you can update the file. Copy Accounts leaves an unknown
-Claude email empty. To paste a new token for an existing organization, fill
-in `ACCOUNT_EMAIL_N` with the seat's email. When Paste Accounts resolves all
-Claude entries, it removes omitted Claude work seats by their local account
-IDs. If any Claude entry fails to resolve, Paste keeps the existing Claude seats.
+Sync rotates an env entry when its email matches and its key matches the seat’s
+previously stored credential at a single index in that file. If sync cannot
+verify an entry’s key, it preserves the key and reports the index.
+
+Copy Accounts leaves an unknown Claude email empty. To paste a new token for an
+existing organization, fill in `ACCOUNT_EMAIL_N` with the seat's email. When
+Paste Accounts resolves all Claude entries, it removes omitted Claude work seats
+by their local account IDs. If any Claude entry fails to resolve, Paste keeps
+the existing Claude seats.
 
 **On demand.**
 

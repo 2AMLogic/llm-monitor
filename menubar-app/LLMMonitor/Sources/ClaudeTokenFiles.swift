@@ -172,9 +172,8 @@ enum ClaudeTokenFiles {
 
     // MARK: - accounts.env
 
-    /// A previous key identifies the membership even when two orgs use the
-    /// same email. Email alone is sufficient only when unique across the env
-    /// file, database, and sync batch, and the env key has no other owner.
+    /// Rotate only the env entry holding the seat's verified previous key.
+    /// The same email can belong to another org known only to the env file.
     ///
     /// Exists because loom-daemon's `tokens bootstrap` ranks this app's
     /// `accounts.env` first on a Mac: a file still holding revoked tokens would
@@ -183,7 +182,6 @@ enum ClaudeTokenFiles {
         let email: String
         let previousKey: String?
         let key: String
-        let uniqueEmail: Bool
         let otherSeatKeys: Set<String>
     }
 
@@ -223,9 +221,10 @@ enum ClaudeTokenFiles {
             guard matching.contains(idx) else { return line }
             let current = String(t[t.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
             guard current != rotation.key else { return line }
-            guard !rotation.otherSeatKeys.contains(current),
-                  (idx == oldIndex && current == rotation.previousKey) || (rotation.uniqueEmail && matching.count == 1) else {
-                if oldIndex == nil && !alreadyPresent { ambiguous.append(idx) }
+            guard idx == oldIndex, current == rotation.previousKey else {
+                if !rotation.otherSeatKeys.contains(current) || (oldIndex == nil && !alreadyPresent) {
+                    ambiguous.append(idx)
+                }
                 return line
             }
             replaced += 1

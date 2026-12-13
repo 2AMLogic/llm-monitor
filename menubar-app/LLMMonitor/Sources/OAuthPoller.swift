@@ -1048,8 +1048,6 @@ class OAuthPoller: ObservableObject {
             guard ClaudeSeat.normalizedEmail(seats[accountId] ?? nil) == email else { return nil }
             let files = ClaudeTokenFiles.scan(directories: directories)
             guard files.contains(file) else { return nil }
-            let emailKeys = Set(files.filter { ClaudeSeat.normalizedEmail($0.email) == email }.map(\.token))
-            let shared = seats.contains { $0.key != accountId && ClaudeSeat.normalizedEmail($0.value) == email }
             let otherKeys = try db.prepare("SELECT DISTINCT access_token FROM oauth_credentials WHERE account_id != ?")
                 .bind(accountId)
             // Protect files that have yet to be processed, including unindexed
@@ -1061,8 +1059,7 @@ class OAuthPoller: ObservableObject {
                 if let key = row[0] as? String { otherSeatKeys.insert(key) }
             }
             let rotation = ClaudeTokenFiles.Rotation(
-                email: email, previousKey: previousKey, key: file.token,
-                uniqueEmail: !shared && emailKeys.count == 1, otherSeatKeys: otherSeatKeys)
+                email: email, previousKey: previousKey, key: file.token, otherSeatKeys: otherSeatKeys)
             for path in [masterAccountsPath, localAccountsPath] where FileManager.default.fileExists(atPath: path) {
                 do {
                     let content = try String(contentsOfFile: path, encoding: .utf8)
