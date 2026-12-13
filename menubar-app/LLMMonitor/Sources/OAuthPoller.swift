@@ -310,11 +310,14 @@ class OAuthPoller: ObservableObject {
     }
 
     private func importClaudeToken(
-        _ token: String, email: String?, selection: ClaudeSeat.Selection? = nil, batch: ClaudeImportBatch?
+        _ token: String, email: String?, selection: ClaudeSeat.Selection? = nil, batch: ClaudeImportBatch?,
+        conflicts: Set<String> = []
     ) async -> (orgId: String?, error: String?) {
-        // OAuth tokens cannot contain whitespace. Strip line wrapping on paste.
-        let token = token.filter { !$0.isWhitespace }
+        let token = ClaudeSeat.normalizedToken(token)
         guard !token.isEmpty else { return (nil, "Token is empty") }
+        guard !conflicts.contains(token) else {
+            return (nil, ClaudeSeat.IdentityError.conflictingBatchClaims.localizedDescription)
+        }
 
         // The API identifies the org after validation. Use the seat state
         // from when the batch began to detect changes to this entry.
@@ -842,11 +845,7 @@ class OAuthPoller: ObservableObject {
             var identityOnly = false
             switch (account.provider, account.token) {
             case (.anthropic, let token?):
-                if conflicts.contains(token) {
-                    (accountId, error) = (nil, ClaudeSeat.IdentityError.conflictingBatchClaims.localizedDescription)
-                } else {
-                    (accountId, error) = await importClaudeToken(token, email: account.email, batch: batch)
-                }
+                (accountId, error) = await importClaudeToken(token, email: account.email, batch: batch, conflicts: conflicts)
             case (.openai, let token?):
                 (accountId, error) = await addOpenAIAccount(
                     accessToken: token,
@@ -884,11 +883,11 @@ class OAuthPoller: ObservableObject {
     }
 
     private static func conflictingClaudeTokens(
-        in accounts: [ParsedAccountEntry] = [], files: [ClaudeTokenFile] = []
+        in accounts: [ParsedAccountEntry], files: [ClaudeTokenFile] = []
     ) -> Set<String> {
         let envClaims = accounts.compactMap { account -> (String, String)? in
             guard let token = account.token, let email = ClaudeSeat.normalizedEmail(account.email) else { return nil }
-            return (token, email)
+            return (ClaudeSeat.normalizedToken(token), email)
         }
         let fileClaims = files.compactMap { file -> (String, String)? in
             guard let email = ClaudeSeat.normalizedEmail(file.email) else { return nil }
@@ -962,8 +961,9 @@ class OAuthPoller: ObservableObject {
     @discardableResult
     func syncClaudeTokenFiles(directories: [String] = ClaudeTokenFiles.directories()) async -> [EnvImportResult] {
         let files = ClaudeTokenFiles.scan(directories: directories)
-        return await syncClaudeTokenFiles(files, directories: directories,
-                                          conflicts: Self.conflictingClaudeTokens(files: files))
+        guard !files.isEmpty else { return [] }
+        let conflicts = Self.conflictingClaudeTokens(in: accountFileEntries(logCounts: false), files: files)
+        return await syncClaudeTokenFiles(files, directories: directories, conflicts: conflicts)
     }
 
     private func syncClaudeTokenFiles(
@@ -2265,13 +2265,13 @@ class OAuthPoller: ObservableObject {
     }
 
     /// Read the ordered account entries, applying unambiguous local overrides.
-    func accountFileEntries() -> [ParsedAccountEntry] {
+    func accountFileEntries(logCounts: Bool = true) -> [ParsedAccountEntry] {
         let fm = FileManager.default
         func entries(_ path: String, label: String) -> [ParsedAccountEntry] {
             guard fm.fileExists(atPath: path),
                   let content = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
             let pairs = parseAccountPairs(content)
-            flog.info("syncFromAccountFiles: \(label) lists \(pairs.count) account(s)", category: fcat)
+            if logCounts { flog.info("syncFromAccountFiles: \(label) lists \(pairs.count) account(s)", category: fcat) }
             return pairs
         }
 
@@ -2353,12 +2353,7 @@ class OAuthPoller: ObservableObject {
                 ))
                 continue
             }
-            if conflicts.contains(token) {
-                results.append(EnvImportResult(email: pair.email, success: false,
-                                               error: ClaudeSeat.IdentityError.conflictingBatchClaims.localizedDescription))
-                continue
-            }
-            let (_, error) = await importClaudeToken(token, email: pair.email, batch: batch)
+            let (_, error) = await importClaudeToken(token, email: pair.email, batch: batch, conflicts: conflicts)
             results.append(EnvImportResult(email: pair.email, success: error == nil, error: error))
         }
         // Rolled Claude tokens (chezmoi / Loom pool) last, so a revoked key

@@ -2400,7 +2400,7 @@ enum SelfTest {
             ACCOUNT_EMAIL_1=agent-1@x.com
             ACCOUNT_KEY_1=OLD-1
             ACCOUNT_EMAIL_2=robb@x.com
-            ACCOUNT_KEY_2=OLD-CLAUDE
+            ACCOUNT_KEY_2=OLD- CLAUDE
             ACCOUNT_EMAIL_3=robb@x.com
             ACCOUNT_KEY_3=ZAI-KEY
             ACCOUNT_PROVIDER_3=zai
@@ -2424,7 +2424,7 @@ enum SelfTest {
 
         let unverified = env + "\nACCOUNT_EMAIL_4=ROBB@x.com\nACCOUNT_KEY_4=UNKNOWN"
         let mixed = ClaudeTokenFiles.rewriteAccountsEnv(unverified, rotation: rotation)
-        expectEqual(mixed.content, unverified.replacingOccurrences(of: "OLD-CLAUDE", with: "NEW-R"),
+        expectEqual(mixed.content, unverified.replacingOccurrences(of: "OLD- CLAUDE", with: "NEW-R"),
                     "only the entry holding the previous key rotates")
         expectEqual(mixed.ambiguous, ["4"], "an unverified key is reported even alongside a verified rotation")
 
@@ -2771,7 +2771,8 @@ enum SelfTest {
                     expect(false, "\(scenario): seed both seats")
                     continue
                 }
-                let conflict = (email: "a@example.test", token: sharedNewToken ? rotated : b)
+                // A's copy of the shared token contains an internal space.
+                let conflict = (email: "a@example.test", token: sharedNewToken ? ClaudeSeatFixtureProtocol.token("rotated- b") : b)
                 let rotation = (email: "b@example.test", token: rotated)
                 let unrelated = (email: "c@example.test", token: c)
                 let entries = rotationFirst ? [rotation, conflict, unrelated] : [conflict, rotation, unrelated]
@@ -2839,6 +2840,26 @@ enum SelfTest {
                 expectEqual(history.bind(idB).map { $0.compactMap { $0 as? Double } },
                             sharedNewToken ? [[80, 90]] : [[80, 90], [80, 90]],
                             "\(scenario): B has readings only from owned credentials")
+                if mode == .startupSplit {
+                    let environment = ["LLM_MONITOR_CLAUDE_TOKEN_DIRS": tokens.path, "LOOM_CODEX_PROFILE_ROOT": ""]
+                    expectEqual(await poller.pollDue(environment: environment), 3, "\(scenario): all three seats poll")
+                    expectEqual(poller.currentToken(for: idA), a, "\(scenario): polling preserves A's credential")
+                    expectEqual(poller.currentToken(for: idB), b, "\(scenario): polling preserves B's credential")
+                    expectEqual(history.bind(idA).map { $0.compactMap { $0 as? Double } }, [[10, 20], [10, 20]],
+                                "\(scenario): A is polled with its original key")
+                    expectEqual(history.bind(idB).map { $0.compactMap { $0 as? Double } }, [[80, 90], [80, 90]],
+                                "\(scenario): B is polled with its original key")
+
+                    let envSeat = entries[0]
+                    let originalKey = rotationFirst ? b : a
+                    try "ACCOUNT_EMAIL_1=\(envSeat.email)\nACCOUNT_KEY_1=\(originalKey)\n".write(
+                        to: folder.appendingPathComponent("accounts.local.env"), atomically: true, encoding: .utf8)
+                    _ = await poller.pollDue(environment: environment)
+                    expectEqual(poller.currentToken(for: rotationFirst ? idA : idB), rotated,
+                                "\(scenario): the next tick accepts the file when the local override clears the conflict")
+                    expectEqual(poller.currentToken(for: rotationFirst ? idB : idA), originalKey,
+                                "\(scenario): the seat in the effective account list retains its credential")
+                }
             }
         }
     }

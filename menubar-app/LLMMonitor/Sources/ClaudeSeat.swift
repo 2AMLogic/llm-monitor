@@ -41,6 +41,11 @@ enum ClaudeSeat {
         return value
     }
 
+    /// A pasted or wrapped token can contain whitespace around or between its characters.
+    static func normalizedToken(_ token: String) -> String {
+        token.filter { !$0.isWhitespace }
+    }
+
     /// Detect competing assignments before any one entry can claim the token.
     static func conflictingTokens<Seat: Hashable>(in claims: [(token: String, seat: Seat)]) -> Set<String> {
         var claimsByToken: [String: Seat] = [:]

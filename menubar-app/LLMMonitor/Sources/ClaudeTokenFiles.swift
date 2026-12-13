@@ -72,7 +72,7 @@ enum ClaudeTokenFiles {
     /// Whitespace anywhere is stripped (a token never contains any, and a
     /// copy-pasted file may carry a trailing newline or a wrapped line).
     static func parseToken(_ content: String) -> String? {
-        let token = content.filter { !$0.isWhitespace }
+        let token = ClaudeSeat.normalizedToken(content)
         guard token.hasPrefix("sk-ant-"), token.count >= 40 else { return nil }
         return token
     }
@@ -198,7 +198,7 @@ enum ClaudeTokenFiles {
         for line in lines {
             let t = line.trimmingCharacters(in: .whitespaces)
             if let f = field(t, "ACCOUNT_EMAIL_") { emailByIndex[f.index] = f.value.lowercased() }
-            if let f = field(t, "ACCOUNT_KEY_") { keyByIndex[f.index] = f.value }
+            if let f = field(t, "ACCOUNT_KEY_") { keyByIndex[f.index] = ClaudeSeat.normalizedToken(f.value) }
             // One email can be both a Claude account and another provider's
             // entry (robb@ is a z.ai key too): only Anthropic entries — no
             // provider line, or `anthropic` — may receive a Claude token.
@@ -219,7 +219,7 @@ enum ClaudeTokenFiles {
             guard t.hasPrefix("ACCOUNT_KEY_"), let eq = t.firstIndex(of: "=") else { return line }
             let idx = String(t[t.index(t.startIndex, offsetBy: "ACCOUNT_KEY_".count)..<eq])
             guard matching.contains(idx) else { return line }
-            let current = String(t[t.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            let current = ClaudeSeat.normalizedToken(String(t[t.index(after: eq)...]))
             guard current != rotation.key else { return line }
             guard idx == oldIndex, current == rotation.previousKey else {
                 if !rotation.otherSeatKeys.contains(current) || (oldIndex == nil && !alreadyPresent) {
