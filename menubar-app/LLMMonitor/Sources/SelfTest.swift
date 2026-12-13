@@ -3401,6 +3401,20 @@ enum SelfTest {
         try writeIndex([bob], in: bobDirectory)
         try await verifySync([aliceDirectory, bobDirectory], scenario: "alice-directory-first")
         try await verifySync([bobDirectory, aliceDirectory], scenario: "bob-directory-first")
+
+        // A byte-identical copy of Bob's file in an unindexed directory (first), or
+        // beside Alice's alias, must still resolve to Bob via his explicit filename.
+        let copyDirectory = dir.appendingPathComponent("copy")
+        try FileManager.default.createDirectory(at: copyDirectory, withIntermediateDirectories: false)
+        try tokenB.write(to: copyDirectory.appendingPathComponent("blue.token"), atomically: true, encoding: .utf8)
+        try await verifySync([copyDirectory, aliceDirectory, bobDirectory], scenario: "unindexed-copy-first")
+        try await verifySync([aliceDirectory, copyDirectory, bobDirectory], scenario: "unindexed-copy-middle")
+        let besideDirectory = dir.appendingPathComponent("beside")
+        try FileManager.default.createDirectory(at: besideDirectory, withIntermediateDirectories: false)
+        try tokenA.write(to: besideDirectory.appendingPathComponent("alice.token"), atomically: true, encoding: .utf8)
+        try tokenB.write(to: besideDirectory.appendingPathComponent("blue.token"), atomically: true, encoding: .utf8)
+        try writeIndex([alice], in: besideDirectory)
+        try await verifySync([besideDirectory, bobDirectory], scenario: "copy-beside-alias")
     }
 
     private static func verifyClaudeSeatImports(in dir: URL, session: URLSession) async throws {

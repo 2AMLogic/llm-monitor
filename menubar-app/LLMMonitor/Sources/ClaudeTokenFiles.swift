@@ -82,46 +82,71 @@ enum ClaudeTokenFiles {
         return (try? String(contentsOfFile: path, encoding: .utf8)).flatMap(parseToken)
     }
 
-    /// Within a directory's index, explicit filenames take precedence over aliases.
-    private static func emailIndex(in directory: String) -> [String: String] {
+    /// One directory's index. Explicit filenames and name aliases stay apart so
+    /// an alias can never hide the owner of an identically named file.
+    private struct EmailIndex {
+        var files: [String: String] = [:]
+        var aliases: [String: String] = [:]
+
+        /// Ownership established by this index for `name`: filename first, then alias.
+        func email(for name: String) -> String? { files[name] ?? aliases[name] }
+    }
+
+    private static func emailIndex(in directory: String) -> EmailIndex {
         let path = (directory as NSString).appendingPathComponent("index.json")
         guard let data = FileManager.default.contents(atPath: path),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let accounts = root["accounts"] as? [[String: Any]] else { return [:] }
+              let accounts = root["accounts"] as? [[String: Any]] else { return EmailIndex() }
 
-        var emails: [String: String] = [:]
-        var aliases: [String: String] = [:]
+        var index = EmailIndex()
         for entry in accounts {
             guard let email = (entry["email"] as? String)?.trimmingCharacters(in: .whitespaces),
                   email.contains("@") else { continue }
-            if let name = entry["name"] as? String, aliases[name] == nil {
-                aliases[name] = email
+            // A name is an alias for `<name>.token` only when the entry does not
+            // point at some other file: `{name: blue, file: alice.token}` names
+            // alice.token, and says nothing about a file called blue.token.
+            let file = entry["file"] as? String
+            if let name = entry["name"] as? String, index.aliases[name] == nil,
+               file == nil || file == name + ".token" {
+                index.aliases[name] = email
             }
             if let file = entry["file"] as? String, file.hasSuffix(".token") {
                 let stem = String(file.dropLast(".token".count))
-                if emails[stem] == nil { emails[stem] = email }
+                if index.files[stem] == nil { index.files[stem] = email }
             }
         }
-        emails.merge(aliases) { existing, _ in existing }
-        return emails
+        return index
+    }
+
+    /// Email for a token file: an entry in its own directory's index decides.
+    /// An unindexed copy takes the owner named by explicit filenames in any index
+    /// before aliases; owners that disagree resolve to nil (the import is refused). Disagreeing owners
+    /// resolve to nil so the import is refused rather than merging seats.
+    private static func resolveEmail(name: String, directoryIndex: EmailIndex, all: [EmailIndex]) -> String? {
+        if let own = directoryIndex.email(for: name) { return own }
+        for candidates in [all.compactMap { $0.files[name] }, all.compactMap { $0.aliases[name] }] {
+            let distinct = Set(candidates.map { ClaudeSeat.normalizedEmail($0) ?? $0 })
+            if distinct.count == 1 { return candidates.first }
+            if distinct.count > 1 { return nil }
+        }
+        return nil
     }
 
     /// Every usable `<name>.token` across `directories`, first directory
     /// winning per name, sorted by name. Hidden files and unreadable or
-    /// malformed files are skipped. An unindexed copy uses the first matching
-    /// index in directory order.
+    /// malformed files are skipped. An unindexed copy resolves via `resolveEmail`.
     static func scan(directories: [String] = directories()) -> [ClaudeTokenFile] {
         let indexes = directories.map { emailIndex(in: $0) }
         var seen = Set<String>()
         var files: [ClaudeTokenFile] = []
-        for (dir, emails) in zip(directories, indexes) {
+        for (dir, index) in zip(directories, indexes) {
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
             for entry in names.sorted() where entry.hasSuffix(".token") && !entry.hasPrefix(".") {
                 let name = String(entry.dropLast(".token".count))
                 guard !name.isEmpty, !seen.contains(name) else { continue }
                 guard let token = readToken(named: name, in: dir) else { continue }
                 seen.insert(name)
-                let email = emails[name] ?? indexes.lazy.compactMap { $0[name] }.first
+                let email = resolveEmail(name: name, directoryIndex: index, all: indexes)
                 files.append(ClaudeTokenFile(name: name, email: email, token: token))
             }
         }
