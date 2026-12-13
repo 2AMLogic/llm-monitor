@@ -95,6 +95,7 @@ enum SelfTest {
         ("ClaudeTokenClipboardSeats", { runClaudeSeatFixture(verifyClaudeClipboardSeats) }),
         ("ClaudeTokenSeatAwareClipboardFormat", { runClaudeSeatFixture(verifySeatAwareClipboardFormat) }),
         ("ClaudeTokenPasteReplacement", { runClaudeSeatFixture(verifyClaudePasteReplacement) }),
+        ("ClaudeTokenPasteKeepsSeatAtIndex100", { runClaudeSeatFixture(verifyPasteKeepsSeatAtIndex100) }),
         ("ClaudeTokenRetiredSeatData", { runClaudeSeatFixture(verifyRetiredSeatData) }),
         ("ClaudeTokenDelayedResponses", { runClaudeSeatFixture(verifyDelayedClaudeResponses) }),
         ("ClaudeTokenOverlappingSyncs", { runClaudeSeatFixture(verifyOverlappingClaudeSyncs) }),
@@ -198,6 +199,7 @@ enum SelfTest {
         ("ExportAccountsEnvCodexOnlyHostIsNotGenuinelyEmpty", { testExportAccountsEnvCodexOnlyHostIsNotGenuinelyEmpty() }),
         ("ExportAccountsEnvGenuinelyEmptyStoreReturnsNil", { testExportAccountsEnvGenuinelyEmptyStoreReturnsNil() }),
         ("ParseAccountPairsBackwardCompatibleWithOldFormat", { testParseAccountPairsBackwardCompatibleWithOldFormat() }),
+        ("ParseAccountPairsSortsSparseIndices", { testParseAccountPairsSortsSparseIndices() }),
         ("ParseAccountPairsRoundTripsOpenAIFields", { testParseAccountPairsRoundTripsOpenAIFields() }),
         ("ParseAccountPairsAcceptsKeylessCodexIdentity", { testParseAccountPairsAcceptsKeylessCodexIdentity() }),
         ("CodexHomeLabelDerivation", { testCodexHomeLabelDerivation() }),
@@ -2667,7 +2669,7 @@ enum SelfTest {
                 {"accounts":[{"file":"a.token","email":"a@example.test"},{"file":"b.token","email":"b@example.test"}]}
                 """.write(to: tokens.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
             let entryA = "ACCOUNT_EMAIL_1=a@example.test\nACCOUNT_KEY_1=\(disputed)\n"
-            let entryB = "ACCOUNT_EMAIL_2=b@example.test\nACCOUNT_KEY_2=\(disputed)\n"
+            let entryB = "ACCOUNT_SEAT_EMAIL_100=b@example.test\nACCOUNT_KEY_100=\(disputed)\n"
             let indexed = initial == "a.token"
             if indexed {
                 try disputed.write(to: tokens.appendingPathComponent(initial), atomically: true, encoding: .utf8)
@@ -2877,8 +2879,9 @@ enum SelfTest {
                 let unrelated = (email: "c@example.test", token: c)
                 let entries = rotationFirst ? [rotation, conflict, unrelated] : [conflict, rotation, unrelated]
                 let envEntries = mode == .startupSplit ? [entries[0], entries[2]] : entries
-                let content = envEntries.enumerated().map { index, entry in
-                    "ACCOUNT_EMAIL_\(index + 1)=\(entry.email)\nACCOUNT_KEY_\(index + 1)=\(entry.token)\n"
+                let indices = mode == .startup ? [1, 100, 101] : [1, 2, 3]
+                let content = zip(indices, envEntries).map { index, entry in
+                    "ACCOUNT_EMAIL_\(index)=\(entry.email)\nACCOUNT_KEY_\(index)=\(entry.token)\n"
                 }.joined()
                 let env = folder.appendingPathComponent("accounts.env")
                 try content.write(to: env, atomically: true, encoding: .utf8)
@@ -3593,6 +3596,42 @@ enum SelfTest {
         expectEqual(try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = 'org-other'") as? Int64, 0,
                     "sharing B's email does not protect a different membership")
         expectEqual(try history(), [80, 80], "the listed B seat retains both readings")
+    }
+
+    private static func verifyPasteKeepsSeatAtIndex100(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        let store = UsageStore(dbPath: path)
+        store.ensureDatabase()
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let lastEmail = "seat-100@example.test"
+        let lastToken = ClaudeSeatFixtureProtocol.token("seat-100")
+        for i in 1..<100 {
+            let added = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("seat-\(i)"),
+                                                        email: "seat-\(i)@example.test")
+            guard added.orgId != nil else {
+                expect(false, "seed Claude seat \(i)")
+                return
+            }
+        }
+        guard let lastID = await poller.addAccountWithToken(lastToken, email: lastEmail).orgId,
+              let exported = poller.exportAccountsEnv() else {
+            expect(false, "seed seat 100 and copy the account list")
+            return
+        }
+        expectEqual(exported.count, 100, "Copy exports all 100 Claude seats")
+        expect(exported.env.contains("ACCOUNT_SEAT_EMAIL_100=\(lastEmail)\n"), "Copy lists seat 100")
+
+        let pasted = await poller.importFromEnvString(exported.env)
+        expectEqual(pasted.filter(\.success).count, 100, "Paste imports all 100 Claude seats")
+        expectEqual(pasted.last?.accountId, lastID, "Paste resolves seat 100 to its original row")
+        expectEqual(PasteReplacement.removeOmittedAccounts(from: store, results: pasted), 0,
+                    "pasting the full clipboard removes no seats")
+        expectEqual(poller.currentToken(for: lastID), lastToken, "seat 100 retains its credential")
+        let db = try openDatabase(path, readonly: true)
+        let history = try db.prepare("""
+            SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
+            """).bind(lastID).map { $0.compactMap { $0 as? Double } }
+        expectEqual(history, [[80, 90], [80, 90]], "seat 100 retains its original usage reading and adds the new one")
     }
 
     private static func verifyRetiredSeatData(in dir: URL, session: URLSession) async throws {
@@ -12793,6 +12832,28 @@ enum SelfTest {
         }
         expectEqual(parsed[0].email, "one@example.com", "order follows the ACCOUNT_EMAIL_N index")
         expectEqual(parsed[1].email, "two@example.com", "order follows the ACCOUNT_EMAIL_N index")
+    }
+
+    private static func testParseAccountPairsSortsSparseIndices() {
+        let poller = OAuthPoller(dbPath: "/nonexistent/does-not-matter-for-parsing.db")
+        let highIndex = "100000000000000000000"
+        let parsed = poller.parseAccountPairs("""
+            ACCOUNT_SEAT_EMAIL_100=seat@example.test
+            ACCOUNT_EMAIL_100=shadowed@example.test
+            ACCOUNT_KEY_100=token-seat
+            ACCOUNT_EMAIL_\(highIndex)=last@example.test
+            ACCOUNT_KEY_\(highIndex)=token-last
+            ACCOUNT_EMAIL_9=first@example.test
+            ACCOUNT_KEY_9=token-first
+            ACCOUNT_EMAIL_09=padded@example.test
+            ACCOUNT_KEY_09=ignored
+            ACCOUNT_EMAIL_100_extra=invalid@example.test
+            ACCOUNT_KEY_100_extra=ignored
+            """)
+        expectEqual(parsed.map(\.email), ["first@example.test", "seat@example.test", "last@example.test"],
+                    "parse both email prefixes in numeric order and prefer the seat field at a shared index")
+        expectEqual(parsed.compactMap(\.token), ["token-first", "token-seat", "token-last"],
+                    "pair each accepted email index with its own token")
     }
 
     /// A new-format, mixed-provider paste round-trips through

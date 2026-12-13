@@ -2254,10 +2254,19 @@ class OAuthPoller: ObservableObject {
             env[key] = value
         }
 
+        let emailPrefixes = [AccountEnv.emailPrefix, AccountEnv.seatEmailPrefix]
+        let indices = Set(env.keys.compactMap { key -> String? in
+            guard let prefix = emailPrefixes.first(where: key.hasPrefix) else { return nil }
+            let index = key.dropFirst(prefix.count)
+            guard !index.isEmpty, !index.hasPrefix("0"),
+                  index.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            return String(index)
+        }).sorted { NaturalSort.compareDigitRuns($0, $1) == .orderedAscending }
+
         var pairs: [ParsedAccountEntry] = []
-        for i in 1...99 {
+        for i in indices {
             guard let field = env["\(AccountEnv.seatEmailPrefix)\(i)"] ?? env["\(AccountEnv.emailPrefix)\(i)"] else {
-                continue  // Skip gaps — files may have non-consecutive numbering
+                continue
             }
             let provider = AccountProvider(stored: env["ACCOUNT_PROVIDER_\(i)"])
             let email = provider == .anthropic ? ClaudeSeat.normalizedEmail(field) ?? "" : field
