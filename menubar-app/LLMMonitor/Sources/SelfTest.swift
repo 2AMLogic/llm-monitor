@@ -101,6 +101,8 @@ enum SelfTest {
         ("AccountSyncSkipsStaleUnnamedClaudeSeat", { runClaudeSeatFixture(verifyStaleUnnamedClaudeBundle) }),
         ("AccountSyncRejectsConflictingRecords", { runClaudeSeatFixture(verifyConflictingBundleRecords) }),
         ("AccountSyncRejectsMixedSeatCredentials", { runClaudeSeatFixture(verifyMixedSeatCredentials) }),
+        ("AccountSyncKeepsTokenOwnersAcrossRotations", { runClaudeSeatFixture(verifyBundleTokenOwnership) }),
+        ("AccountSyncRejectsUnidentifiedMetadata", { runClaudeSeatFixture(verifyUnidentifiedBundleMetadata) }),
         ("ClaudeTokenMembershipRotation", { runClaudeSeatFixture(verifyClaudeMembershipRotation) }),
         ("ClaudeTokenEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeEnvKeyOwnership) }),
         ("ClaudeTokenEnvOnlyMembership", { runClaudeSeatFixture(verifyClaudeEnvOnlyMembership) }),
@@ -2877,6 +2879,112 @@ enum SelfTest {
             expectEqual(try db.scalar("SELECT last_updated FROM accounts WHERE id = ?", a.id) as? String,
                         a.lastUpdated, "the rejected record leaves A's metadata intact")
         }
+    }
+
+    private static func verifyBundleTokenOwnership(in dir: URL, session: URLSession) async throws {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping bundle ownership CLI checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        let sourcePath = dir.appendingPathComponent("source.db").path
+        UsageStore(dbPath: sourcePath).ensureDatabase()
+        let source = OAuthPoller(dbPath: sourcePath, apiClient: AnthropicAPIClient(session: session))
+        let tokenA = ClaudeSeatFixtureProtocol.token("a")
+        let tokenB = ClaudeSeatFixtureProtocol.token("b")
+        let tokenC = ClaudeSeatFixtureProtocol.token("other-org")
+        _ = await source.addAccountWithToken(tokenA, email: "a@example.test")
+        _ = await source.addAccountWithToken(tokenB, email: "b@example.test")
+        _ = await source.addAccountWithToken(tokenC, email: "c@example.test")
+        let exported = try AccountSync.exportBundle(dbPath: sourcePath)
+        guard let a = exported.accounts.first(where: { $0.email == "a@example.test" }),
+              let b = exported.accounts.first(where: { $0.email == "b@example.test" }),
+              let c = exported.accounts.first(where: { $0.email == "c@example.test" }),
+              let originalCredential = b.credentials.first else {
+            expect(false, "fixture exports A, B and the unrelated account C")
+            return
+        }
+
+        var seed = exported
+        seed.accounts = [a, b]
+        var conflict = a
+        conflict.credentials = [originalCredential]
+        conflict.lastUpdated = "2099-01-01T00:00:00Z"
+        var rotation = b
+        rotation.credentials[0].accessToken = "fixture-b-rotated"
+        rotation.lastUpdated = "2099-01-02T00:00:00Z"
+        var secondRotation = rotation
+        secondRotation.credentials[0].accessToken = "fixture-b-rotated-again"
+        secondRotation.lastUpdated = "2099-01-03T00:00:00Z"
+        var intermediateConflict = conflict
+        intermediateConflict.credentials = rotation.credentials
+
+        let cases = [
+            (records: [conflict, rotation, c], expectedRotation: rotation),
+            (records: [rotation, conflict, c], expectedRotation: rotation),
+            (records: [rotation, secondRotation, intermediateConflict, c], expectedRotation: secondRotation),
+        ]
+        for (index, testCase) in cases.enumerated() {
+            let path = dir.appendingPathComponent("destination-\(index).db").path
+            _ = try AccountSync.importBundle(seed, dbPath: path)
+            var incoming = exported
+            incoming.accounts = testCase.records
+            let result = try AccountSyncRemote.runProcess(
+                executable: "/usr/bin/env",
+                arguments: ["\(reentryGuardEnvKey)=1", cli, "accounts", "import", "-", "--db", path],
+                input: try JSONEncoder().encode(incoming), timeout: 10)
+            expectEqual(result.status, 1, "CLI reports A's conflict in bundle case \(index)")
+            expect(String(decoding: result.stdout, as: UTF8.self).contains("1 rejected (unresolved identity)"),
+                   "only A's record is rejected in bundle case \(index)")
+            let local = OAuthPoller(dbPath: path)
+            expectEqual(local.currentToken(for: a.id), tokenA, "A retains its token in bundle case \(index)")
+            expectEqual(local.currentToken(for: b.id), testCase.expectedRotation.credentials[0].accessToken,
+                        "B's latest rotation commits in bundle case \(index)")
+            expectEqual(local.currentToken(for: c.id), tokenC, "C commits in bundle case \(index)")
+        }
+    }
+
+    private static func verifyUnidentifiedBundleMetadata(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("destination.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let oldToken = ClaudeSeatFixtureProtocol.token("b")
+        let seat = await poller.addAccountWithToken(oldToken, email: "b@example.test")
+        guard let id = seat.orgId else {
+            expect(false, "seed B on the bare organization row")
+            return
+        }
+        let db = try openDatabase(path)
+        let originalDate = "2026-12-01T00:00:00Z"
+        try db.run("UPDATE accounts SET account_name = 'Seat B', last_updated = ? WHERE id = ?", originalDate, id)
+        var backup = try AccountSync.exportBundle(dbPath: path)
+        guard var rotation = backup.accounts.first, !rotation.credentials.isEmpty else {
+            expect(false, "fixture exports B's credential")
+            return
+        }
+        let sourcePath = dir.appendingPathComponent("metadata.db").path
+        UsageStore(dbPath: sourcePath).ensureDatabase()
+        try openDatabase(sourcePath).run("""
+            INSERT INTO accounts (id, account_name, last_updated) VALUES (?, 'Seat A', '2026-12-03T00:00:00Z')
+            """, id)
+        let metadata = try AccountSync.exportBundle(dbPath: sourcePath)
+        let result = try AccountSync.importBundle(metadata, dbPath: path)
+        expectEqual(result.rejected, 1, "metadata with only an occupied bare org ID is rejected")
+        expectEqual(try db.scalar("SELECT account_name FROM accounts WHERE id = ?", id) as? String, "Seat B",
+                    "B retains its display name")
+        expectEqual(try db.scalar("SELECT last_updated FROM accounts WHERE id = ?", id) as? String, originalDate,
+                    "B retains its timestamp")
+
+        rotation.lastUpdated = "2026-12-02T00:00:00Z"
+        rotation.credentials[0].accessToken = "fixture-b-rotated"
+        backup.accounts = [rotation]
+        let rotated = try AccountSync.importBundle(backup, dbPath: path)
+        expectEqual(rotated.updated, 1, "B's rotation wins over B's original timestamp")
+        expectEqual(poller.currentToken(for: id), rotation.credentials[0].accessToken,
+                    "B receives its rotated credential")
+
+        let freshPath = dir.appendingPathComponent("empty.db").path
+        expectEqual(try AccountSync.importBundle(metadata, dbPath: freshPath).created, 1,
+                    "a metadata-only record can restore its unoccupied organization ID")
     }
 
     private static func runClaudeSeatFixture(_ verify: @escaping @MainActor (URL, URLSession) async throws -> Void) {
