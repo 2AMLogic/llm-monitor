@@ -100,6 +100,33 @@ enum ClaudeSeat {
         return seats
     }
 
+    /// Keep a fingerprint when a credential is replaced. The caller holds
+    /// the same write transaction through recording it and changing the row.
+    static func rememberRetiredCredential(_ credentialId: Int64, in db: Connection) throws {
+        let rows = try db.prepare("""
+            SELECT account_id, access_token FROM oauth_credentials
+            WHERE id = ? AND COALESCE(provider, 'anthropic') = 'anthropic'
+            """).bind(credentialId)
+        guard let row = try rows.stepRow(), let id = row[0] as? String,
+              let token = row[1] as? String, !token.isEmpty else { return }
+        try db.run("""
+            INSERT OR IGNORE INTO claude_retired_tokens (fingerprint, account_id) VALUES (?, ?)
+            """, SHA256.hex(Data(token.utf8)), id)
+    }
+
+    /// A retired key can disqualify an otherwise resolved seat. Only a
+    /// current credential can identify a seat when the input has no email.
+    static func checkRetiredTokenOwner(_ token: String, accountId: String, in db: Connection) throws {
+        let rows = try db.prepare("SELECT account_id FROM claude_retired_tokens WHERE fingerprint = ?")
+            .bind(SHA256.hex(Data(token.utf8)))
+        guard let first = try rows.stepRow() else { return }
+        if first[0] as? String == accountId { return }
+        while let row = try rows.stepRow() {
+            if row[0] as? String == accountId { return }
+        }
+        throw IdentityError.conflictingIdentity
+    }
+
     /// Resolve a single destination before writing credentials or usage. An
     /// exact credential match or an explicit seat selection can identify a
     /// seat without an email. A new token alone identifies only its org.

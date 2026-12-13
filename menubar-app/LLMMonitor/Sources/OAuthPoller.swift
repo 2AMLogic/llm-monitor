@@ -283,6 +283,7 @@ class OAuthPoller: ObservableObject {
             let tokenMatches = Set(try ClaudeSeat.stored(in: db, matchingToken: token).keys)
 
             let id = try resolve(db, accounts, tokenMatches)
+            try ClaudeSeat.checkRetiredTokenOwner(token, accountId: id, in: db)
             let seatEmail = ClaudeSeat.normalizedEmail(email) ?? ClaudeSeat.normalizedEmail(accounts[id] ?? nil)
             try saveCredentialForAccount(
                 in: db, accountId: id, email: seatEmail, orgName: nil, plan: "Max",
@@ -2337,11 +2338,12 @@ class OAuthPoller: ObservableObject {
     ) {
         guard FileManager.default.fileExists(atPath: dbPath) else { return }
         do {
-            let db = try openDatabase(dbPath)
-            try saveCredentialForAccount(
-                in: db, accountId: accountId, email: email, orgName: orgName, plan: plan,
-                accessToken: accessToken, source: source, provider: provider,
-                refreshToken: refreshToken, tokenExpiresAt: tokenExpiresAt)
+            try withWriteTransaction { db in
+                try saveCredentialForAccount(
+                    in: db, accountId: accountId, email: email, orgName: orgName, plan: plan,
+                    accessToken: accessToken, source: source, provider: provider,
+                    refreshToken: refreshToken, tokenExpiresAt: tokenExpiresAt)
+            }
         } catch {
             flog.error("Failed to save credential for account: \(error.localizedDescription)", category: fcat)
         }
@@ -2391,6 +2393,7 @@ class OAuthPoller: ObservableObject {
             // so the periodic .env re-sync (same token) doesn't reset the clock.
             let tokenChanged = existingToken != accessToken
             if tokenChanged {
+                try ClaudeSeat.rememberRetiredCredential(credId, in: db)
                 try db.run("""
                     UPDATE oauth_credentials SET
                         access_token = ?, source = ?, provider = ?,

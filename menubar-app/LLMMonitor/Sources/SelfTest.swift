@@ -98,6 +98,7 @@ enum SelfTest {
         ("ClaudeTokenDelayedResponses", { runClaudeSeatFixture(verifyDelayedClaudeResponses) }),
         ("ClaudeTokenOverlappingSyncs", { runClaudeSeatFixture(verifyOverlappingClaudeSyncs) }),
         ("ClaudeTokenConcurrentEnvImport", { runClaudeSeatFixture(verifyConcurrentClaudeEnvImport) }),
+        ("ClaudeTokenOwnershipAcrossImportRotations", { runClaudeSeatFixture(verifyClaudeTokenOwnershipAcrossImports) }),
         ("AccountSyncSkipsStaleUnnamedClaudeSeat", { runClaudeSeatFixture(verifyStaleUnnamedClaudeBundle) }),
         ("AccountSyncRejectsConflictingRecords", { runClaudeSeatFixture(verifyConflictingBundleRecords) }),
         ("AccountSyncRejectsMixedSeatCredentials", { runClaudeSeatFixture(verifyMixedSeatCredentials) }),
@@ -2736,6 +2737,90 @@ enum SelfTest {
         }
     }
 
+    private static func verifyClaudeTokenOwnershipAcrossImports(in dir: URL, session: URLSession) async throws {
+        enum ImportMode: String, CaseIterable {
+            case paste, envFile, startup, tokenFiles
+        }
+
+        let a = ClaudeSeatFixtureProtocol.token("a")
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        let rotated = ClaudeSeatFixtureProtocol.token("rotated-b")
+        let c = ClaudeSeatFixtureProtocol.token("other-org")
+        for mode in ImportMode.allCases {
+            for rotationFirst in [false, true] {
+                let scenario = "\(mode.rawValue)-\(rotationFirst)"
+                let folder = dir.appendingPathComponent(scenario)
+                let tokens = folder.appendingPathComponent("tokens")
+                try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: true)
+                let path = folder.appendingPathComponent("usage.db").path
+                UsageStore(dbPath: path).ensureDatabase()
+                let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+                let seatA = await poller.addAccountWithToken(a, email: "a@example.test")
+                let seatB = await poller.addAccountWithToken(b, email: "b@example.test")
+                guard let idA = seatA.orgId, let idB = seatB.orgId, idA != idB else {
+                    expect(false, "\(scenario): seed both seats")
+                    continue
+                }
+                let conflict = (email: "a@example.test", token: b)
+                let rotation = (email: "b@example.test", token: rotated)
+                let unrelated = (email: "c@example.test", token: c)
+                let entries = rotationFirst ? [rotation, conflict, unrelated] : [conflict, rotation, unrelated]
+                let content = entries.enumerated().map { index, entry in
+                    "ACCOUNT_EMAIL_\(index + 1)=\(entry.email)\nACCOUNT_KEY_\(index + 1)=\(entry.token)\n"
+                }.joined()
+                let env = folder.appendingPathComponent("accounts.env")
+                try content.write(to: env, atomically: true, encoding: .utf8)
+                let results: [EnvImportResult]
+                switch mode {
+                case .paste:
+                    results = await poller.importFromEnvString(content)
+                case .envFile:
+                    results = await poller.importFromEnvFile(url: env)
+                case .startup:
+                    let overrides = [
+                        "LLM_MONITOR_CLAUDE_TOKEN_DIRS": tokens.path,
+                        "LLM_MONITOR_ZAI_DIR": folder.appendingPathComponent("empty-zai").path,
+                    ]
+                    let previous = ProcessInfo.processInfo.environment
+                    for (key, value) in overrides { setenv(key, value, 1) }
+                    defer {
+                        for key in overrides.keys {
+                            if let value = previous[key] { setenv(key, value, 1) }
+                            else { unsetenv(key) }
+                        }
+                    }
+                    results = await poller.syncFromAccountFiles(includeCodexProfiles: false)
+                case .tokenFiles:
+                    let index = try entries.enumerated().map { ordinal, entry in
+                        let file = "\(ordinal).token"
+                        try entry.token.write(to: tokens.appendingPathComponent(file), atomically: true, encoding: .utf8)
+                        return ["file": file, "email": entry.email]
+                    }
+                    try JSONSerialization.data(withJSONObject: ["accounts": index]).write(
+                        to: tokens.appendingPathComponent("index.json"))
+                    results = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+                }
+                expectEqual(results.map(\.email), entries.map(\.email), "\(scenario): imports run in fixture order")
+                expectEqual(results.map(\.success), rotationFirst ? [true, false, true] : [false, true, true],
+                            "\(scenario): reject A's conflict and commit both valid entries")
+                let rejection = results.first(where: { $0.email == conflict.email })?.error
+                expect(rejection?.hasSuffix(ClaudeSeat.IdentityError.conflictingIdentity.localizedDescription) == true,
+                       "\(scenario): A's entry reports a seat conflict")
+                expectEqual(poller.currentToken(for: idA), a, "\(scenario): A keeps its original credential")
+                expectEqual(poller.currentToken(for: idB), rotated, "\(scenario): B's rotation commits")
+                expectEqual(poller.currentToken(for: "org-other"), c, "\(scenario): C's import commits")
+                let db = try openDatabase(path, readonly: true)
+                let history = try db.prepare("""
+                    SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
+                    """)
+                expectEqual(history.bind(idA).map { $0.compactMap { $0 as? Double } }, [[10, 20]],
+                            "\(scenario): A's history contains only A's reading")
+                expectEqual(history.bind(idB).map { $0.compactMap { $0 as? Double } }, [[80, 90], [80, 90]],
+                            "\(scenario): B keeps its original and rotated readings")
+            }
+        }
+    }
+
     private static func verifyStaleUnnamedClaudeBundle(in dir: URL, session: URLSession) async throws {
         let sourcePath = dir.appendingPathComponent("source.db").path
         UsageStore(dbPath: sourcePath).ensureDatabase()
@@ -2928,18 +3013,22 @@ enum SelfTest {
             _ = try AccountSync.importBundle(seed, dbPath: path)
             var incoming = exported
             incoming.accounts = testCase.records
-            let result = try AccountSyncRemote.runProcess(
-                executable: "/usr/bin/env",
-                arguments: ["\(reentryGuardEnvKey)=1", cli, "accounts", "import", "-", "--db", path],
-                input: try JSONEncoder().encode(incoming), timeout: 10)
-            expectEqual(result.status, 1, "CLI reports A's conflict in bundle case \(index)")
-            expect(String(decoding: result.stdout, as: UTF8.self).contains("1 rejected (unresolved identity)"),
-                   "only A's record is rejected in bundle case \(index)")
+            let data = try JSONEncoder().encode(incoming)
             let local = OAuthPoller(dbPath: path)
-            expectEqual(local.currentToken(for: a.id), tokenA, "A retains its token in bundle case \(index)")
-            expectEqual(local.currentToken(for: b.id), testCase.expectedRotation.credentials[0].accessToken,
-                        "B's latest rotation commits in bundle case \(index)")
-            expectEqual(local.currentToken(for: c.id), tokenC, "C commits in bundle case \(index)")
+            for attempt in 1...2 {
+                let context = "bundle case \(index), attempt \(attempt)"
+                let result = try AccountSyncRemote.runProcess(
+                    executable: "/usr/bin/env",
+                    arguments: ["\(reentryGuardEnvKey)=1", cli, "accounts", "import", "-", "--db", path],
+                    input: data, timeout: 10)
+                expectEqual(result.status, 1, "CLI reports A's conflict in \(context)")
+                expect(String(decoding: result.stdout, as: UTF8.self).contains("1 rejected (unresolved identity)"),
+                       "only A's record is rejected in \(context)")
+                expectEqual(local.currentToken(for: a.id), tokenA, "A retains its token in \(context)")
+                expectEqual(local.currentToken(for: b.id), testCase.expectedRotation.credentials[0].accessToken,
+                            "B's latest rotation is preserved in \(context)")
+                expectEqual(local.currentToken(for: c.id), tokenC, "C keeps its token in \(context)")
+            }
         }
     }
 
@@ -3486,6 +3575,9 @@ enum SelfTest {
             let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
             let sibling = await poller.addAccountWithToken(a, email: "a@example.test")
             expectEqual(sibling.orgId, "org-team", "the sibling keeps the bare org ID")
+            let retired = ClaudeSeatFixtureProtocol.token("retired-b")
+            poller.saveCredentialForAccount(accountId: "wrong-id", email: "b@example.test",
+                                            orgName: nil, plan: "Max", accessToken: retired)
             poller.saveCredentialForAccount(accountId: "wrong-id", email: "b@example.test",
                                             orgName: nil, plan: "Max", accessToken: b)
             try db.run("UPDATE oauth_credentials SET last_error = ? WHERE account_id = 'wrong-id'",
@@ -3531,6 +3623,10 @@ enum SelfTest {
                    "the retired ID has no orphaned reset reading")
             let unchanged = await poller.syncClaudeTokenFiles(directories: [folder.path])
             expect(unchanged.isEmpty, "the repaired credential is recognized on the next sync")
+            try ClaudeSeat.checkRetiredTokenOwner(retired, accountId: repairedID, in: db)
+            let conflictingImport = await poller.addAccountWithToken(retired, email: "a@example.test")
+            expectEqual(conflictingImport.error, ClaudeSeat.IdentityError.conflictingIdentity.localizedDescription,
+                        "rekey preserves ownership of the seat's retired credential")
         }
     }
 

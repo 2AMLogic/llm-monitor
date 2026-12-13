@@ -290,12 +290,9 @@ enum AccountSync {
             // database, and the upserts below write the provider columns.
             try UsageStore.applySchema(db)
             try db.execute("BEGIN IMMEDIATE")
-            // Keep ownership evidence for the whole transaction. A rotation
-            // must not let a later record claim a seat's previous token.
-            var tokenOwners = try claudeTokenOwners(in: db)
             var summary = ImportSummary()
             for account in bundle.accounts {
-                summary.outcomes.append(try importAccount(account, db: db, tokenOwners: &tokenOwners))
+                summary.outcomes.append(try importAccount(account, db: db))
             }
             try db.execute("COMMIT")
             return summary
@@ -306,26 +303,7 @@ enum AccountSync {
         }
     }
 
-    private static func claudeTokenOwners(in db: Connection) throws -> [String: Set<String>] {
-        let rows = try db.prepare("""
-            SELECT c.access_token, a.id
-            FROM oauth_credentials c JOIN accounts a ON a.id = c.account_id
-            WHERE COALESCE(a.provider, 'anthropic') = 'anthropic'
-              AND COALESCE(c.provider, 'anthropic') = 'anthropic'
-              AND c.access_token <> ''
-            """)
-        var owners: [String: Set<String>] = [:]
-        while let row = try rows.stepRow() {
-            if let token = row[0] as? String, let id = row[1] as? String {
-                owners[token, default: []].insert(id)
-            }
-        }
-        return owners
-    }
-
-    private static func importAccount(
-        _ account: ExportedAccount, db: Connection, tokenOwners: inout [String: Set<String>]
-    ) throws -> ImportOutcome {
+    private static func importAccount(_ account: ExportedAccount, db: Connection) throws -> ImportOutcome {
         // A bundle exported before multi-provider support carries no provider;
         // it resolves to Anthropic, which is what those hosts were polling.
         let resolvedProvider = AccountProvider(stored: account.provider)
@@ -348,16 +326,22 @@ enum AccountSync {
             let org = ClaudeSeat.org(of: account.id)
             let seats = try ClaudeSeat.stored(in: db)
             do {
-                // Every known token must agree on a possible owner.
+                // Current credentials can identify the seat. Retired keys
+                // still constrain ownership, including on a later retry.
+                let tokens = Set(account.credentials.compactMap(\.accessToken).filter { !$0.isEmpty })
                 var commonOwners: Set<String>?
-                for token in Set(account.credentials.compactMap(\.accessToken)) {
-                    guard let owners = tokenOwners[token] else { continue }
+                for token in tokens {
+                    let owners = Set(try ClaudeSeat.stored(in: db, matchingToken: token).keys)
+                    guard !owners.isEmpty else { continue }
                     let overlap = commonOwners?.intersection(owners) ?? owners
                     guard !overlap.isEmpty else { throw ClaudeSeat.IdentityError.conflictingIdentity }
                     commonOwners = overlap
                 }
                 targetId = try ClaudeSeat.accountId(
                     org: org, email: email, existing: seats, tokenMatches: commonOwners ?? [], importedId: account.id)
+                for token in tokens {
+                    try ClaudeSeat.checkRetiredTokenOwner(token, accountId: targetId, in: db)
+                }
             } catch let error as ClaudeSeat.IdentityError {
                 // Skipping a stale source record requires no writes, even
                 // when its bare organization ID does not identify a seat.
@@ -402,10 +386,6 @@ enum AccountSync {
 
         for credential in account.credentials {
             try importCredential(credential, accountId: targetId, db: db)
-            if resolvedProvider == .anthropic, AccountProvider(stored: credential.provider) == .anthropic,
-               let token = credential.accessToken, !token.isEmpty {
-                tokenOwners[token, default: []].insert(targetId)
-            }
         }
 
         return ImportOutcome(email: email, id: targetId, action: existing == nil ? .created : .updated)
@@ -426,6 +406,9 @@ enum AccountSync {
             // Only bump token_rolled_at when the token value actually changes,
             // mirroring saveCredentialForAccount's roll-clock semantics.
             let tokenChanged = existingToken != credential.accessToken
+            if tokenChanged || provider != AccountProvider.anthropic.rawValue {
+                try ClaudeSeat.rememberRetiredCredential(credId, in: db)
+            }
             try db.run("""
                 UPDATE oauth_credentials SET
                     label = ?, source = ?, provider = ?, access_token = ?, refresh_token = ?,

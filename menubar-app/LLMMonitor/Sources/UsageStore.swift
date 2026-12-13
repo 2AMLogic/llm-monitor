@@ -567,6 +567,12 @@ class UsageStore: ObservableObject {
                 token_expires_at TEXT,
                 FOREIGN KEY (account_id) REFERENCES accounts(id)
             );
+            CREATE TABLE IF NOT EXISTS claude_retired_tokens (
+                fingerprint TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                PRIMARY KEY (fingerprint, account_id),
+                FOREIGN KEY (account_id) REFERENCES accounts(id)
+            );
             -- Token spend read out of Claude Code's own transcripts by
             -- `TranscriptImporter` (#197). These two tables are reproduced
             -- **byte-for-byte** from the pre-v2.0 native host's schema
@@ -1108,6 +1114,7 @@ class UsageStore: ObservableObject {
             // row for either id is discarded rather than merged — a stale
             // token for an account that already has a fresher one is not
             // useful to keep around.
+            let tracksRetiredTokens = !tableColumns(db, "claude_retired_tokens").isEmpty
             var winnerCredentialId: Int64?
             let credStmt = try db.prepare("""
                 SELECT id FROM oauth_credentials
@@ -1119,12 +1126,25 @@ class UsageStore: ObservableObject {
                 winnerCredentialId = row[0] as? Int64
             }
             if let winnerCredentialId {
+                if tracksRetiredTokens {
+                    let retired = try db.prepare("""
+                        SELECT id FROM oauth_credentials WHERE account_id IN (?, ?) AND id != ?
+                        """).bind(survivorId, loserId, winnerCredentialId)
+                    while let row = try retired.stepRow() {
+                        if let id = row[0] as? Int64 { try ClaudeSeat.rememberRetiredCredential(id, in: db) }
+                    }
+                }
                 try db.run("UPDATE oauth_credentials SET account_id = ? WHERE id = ?",
                            survivorId, winnerCredentialId)
                 try db.run("DELETE FROM oauth_credentials WHERE account_id IN (?, ?) AND id != ?",
                            survivorId, loserId, winnerCredentialId)
             } else {
                 try db.run("DELETE FROM oauth_credentials WHERE account_id = ?", loserId)
+            }
+            if tracksRetiredTokens {
+                try db.run("UPDATE OR IGNORE claude_retired_tokens SET account_id = ? WHERE account_id = ?",
+                           survivorId, loserId)
+                try db.run("DELETE FROM claude_retired_tokens WHERE account_id = ?", loserId)
             }
 
             // The user's pinned "primary" account (if it was the row being
@@ -2299,6 +2319,9 @@ class UsageStore: ObservableObject {
             // (what the popover used to do before calling this) leaves the
             // token on disk forever.
             try db.run("DELETE FROM oauth_credentials WHERE account_id = ?", accountId)
+            if !tableColumns(db, "claude_retired_tokens").isEmpty {
+                try db.run("DELETE FROM claude_retired_tokens WHERE account_id = ?", accountId)
+            }
             // Don't leave the user's "primary" pin dangling at a row that no
             // longer exists, mirroring the merge path.
             try db.run("DELETE FROM settings WHERE key = ? AND value = ?",
