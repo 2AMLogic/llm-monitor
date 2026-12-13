@@ -240,6 +240,24 @@ class OAuthPoller: ObservableObject {
 
     // MARK: - Add Account with Token
 
+    private final class ClaudeImportBatch {
+        var seats: [String: ClaudeSeat.Selection]
+
+        init(seats: [String: ClaudeSeat.Selection]) {
+            self.seats = seats
+        }
+    }
+
+    private func beginClaudeImport(accountId: String? = nil) -> ClaudeImportBatch? {
+        do {
+            let db = try openDatabase(dbPath, readonly: true)
+            return ClaudeImportBatch(seats: try ClaudeSeat.selections(in: db, accountId: accountId))
+        } catch {
+            flog.error("Could not read Claude seats for import: \(error.localizedDescription)", category: fcat)
+            return nil
+        }
+    }
+
     private func withWriteTransaction<T>(_ write: (Connection) throws -> T) throws -> T {
         let db = try openDatabase(dbPath)
         try db.execute("BEGIN IMMEDIATE")
@@ -257,9 +275,10 @@ class OAuthPoller: ObservableObject {
     /// under the same lock. Another process can delete or rotate this seat.
     private func saveClaudeImport(
         token: String, email: String?, source: String, ping: PingResponse?,
+        batch: ClaudeImportBatch? = nil,
         resolve: (Connection, [String: String?], Set<String>) throws -> String
     ) throws -> String {
-        try withWriteTransaction { db in
+        let (accountId, savedSeat) = try withWriteTransaction { db in
             let accounts = try ClaudeSeat.stored(in: db)
             let tokenMatches = Set(try ClaudeSeat.stored(in: db, matchingToken: token).keys)
 
@@ -270,8 +289,13 @@ class OAuthPoller: ObservableObject {
                 accessToken: token, source: source, provider: .anthropic,
                 refreshToken: nil, tokenExpiresAt: nil)
             if let ping { try writePing(in: db, accountId: id, ping: ping) }
-            return id
+            let savedSeat = batch == nil ? nil : try ClaudeSeat.selections(in: db, accountId: id)[id]
+            return (id, savedSeat)
         }
+        // Advance only the seat this batch committed. A fresh database snapshot
+        // would also accept other writers' changes to pending entries.
+        if let savedSeat { batch?.seats[accountId] = savedSeat }
+        return accountId
     }
 
     /// Validate a token and return its resolved seat id. Roll Token supplies
@@ -280,20 +304,23 @@ class OAuthPoller: ObservableObject {
     func addAccountWithToken(
         _ token: String, email: String? = nil, selection: ClaudeSeat.Selection? = nil
     ) async -> (orgId: String?, error: String?) {
+        await importClaudeToken(token, email: email, selection: selection,
+                               batch: beginClaudeImport(accountId: selection?.accountId))
+    }
+
+    private func importClaudeToken(
+        _ token: String, email: String?, selection: ClaudeSeat.Selection? = nil, batch: ClaudeImportBatch?
+    ) async -> (orgId: String?, error: String?) {
         // OAuth tokens cannot contain whitespace. Strip line wrapping on paste.
         let token = token.filter { !$0.isWhitespace }
         guard !token.isEmpty else { return (nil, "Token is empty") }
 
-        // The API identifies the org after validation. Capture local seat
-        // ownership first so a concurrent rotation cannot be undone.
-        let initialSeats: [String: ClaudeSeat.Selection]
-        do {
-            let db = try openDatabase(dbPath, readonly: true)
-            initialSeats = try ClaudeSeat.selections(in: db, accountId: selection?.accountId)
-        } catch {
-            flog.error("addAccountWithToken: could not read Claude seats: \(error.localizedDescription)", category: fcat)
+        // The API identifies the org after validation. Use the seat state
+        // from when the batch began to detect changes to this entry.
+        guard let batch else {
             return (nil, "Could not read the Claude accounts")
         }
+        let initialSeats = batch.seats
         if let selection, initialSeats[selection.accountId] != selection {
             return (nil, ClaudeSeat.IdentityError.selectionChanged.localizedDescription)
         }
@@ -321,7 +348,8 @@ class OAuthPoller: ObservableObject {
                 org: orgId, email: email, existing: initialSeats.mapValues(\.email),
                 tokenMatches: ClaudeSeat.matchingToken(token, in: initialSeats))
             let changed: ClaudeSeat.IdentityError = selection == nil ? .importChanged : .selectionChanged
-            let accountId = try saveClaudeImport(token: token, email: email, source: "token", ping: ping) { db, accounts, tokenMatches in
+            let accountId = try saveClaudeImport(token: token, email: email, source: "token", ping: ping,
+                                                 batch: batch) { db, accounts, tokenMatches in
                 guard try ClaudeSeat.selections(in: db, accountId: expectedId)[expectedId] == initialSeats[expectedId] else {
                     throw changed
                 }
@@ -775,6 +803,7 @@ class OAuthPoller: ObservableObject {
 
     /// Parse a .env file for ACCOUNT_EMAIL_N / ACCOUNT_KEY_N pairs and import each.
     func importFromEnvFile(url: URL) async -> [EnvImportResult] {
+        let batch = beginClaudeImport()
         let content: String
         do {
             content = try String(contentsOf: url, encoding: .utf8)
@@ -783,7 +812,7 @@ class OAuthPoller: ObservableObject {
             return [EnvImportResult(email: url.lastPathComponent, success: false, error: "Could not read file")]
         }
 
-        return await importFromEnvString(content)
+        return await importFromEnvString(content, batch: batch)
     }
 
     /// Parse an env string for ACCOUNT_EMAIL_N / ACCOUNT_KEY_N pairs (plus the
@@ -791,6 +820,10 @@ class OAuthPoller: ObservableObject {
     /// keys #67 adds) and import each, dispatching to the provider-appropriate
     /// add-account path.
     func importFromEnvString(_ content: String) async -> [EnvImportResult] {
+        await importFromEnvString(content, batch: beginClaudeImport())
+    }
+
+    private func importFromEnvString(_ content: String, batch: ClaudeImportBatch?) async -> [EnvImportResult] {
         let accounts = parseAccountPairs(content)
 
         if accounts.isEmpty {
@@ -807,7 +840,7 @@ class OAuthPoller: ObservableObject {
             var identityOnly = false
             switch (account.provider, account.token) {
             case (.anthropic, let token?):
-                (accountId, error) = await addAccountWithToken(token, email: account.email)
+                (accountId, error) = await importClaudeToken(token, email: account.email, batch: batch)
             case (.openai, let token?):
                 (accountId, error) = await addOpenAIAccount(
                     accessToken: token,
@@ -2254,6 +2287,7 @@ class OAuthPoller: ObservableObject {
     /// identity has been provisioned for real.
     @discardableResult
     func syncFromAccountFiles(includeCodexProfiles: Bool = true) async -> [EnvImportResult] {
+        let batch = beginClaudeImport()
         let merged = accountFileEntries()
 
         // z.ai keys live in their own chezmoi-managed directory rather than in
@@ -2287,7 +2321,7 @@ class OAuthPoller: ObservableObject {
                 ))
                 continue
             }
-            let (_, error) = await addAccountWithToken(token, email: pair.email)
+            let (_, error) = await importClaudeToken(token, email: pair.email, batch: batch)
             results.append(EnvImportResult(email: pair.email, success: error == nil, error: error))
         }
         // Rolled Claude tokens (chezmoi / Loom pool) last, so a revoked key

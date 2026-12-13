@@ -2621,6 +2621,10 @@ enum SelfTest {
     }
 
     private static func verifyConcurrentClaudeEnvImport(in dir: URL, session: URLSession) async throws {
+        enum ImportMode: String, CaseIterable {
+            case single, file, paste, startup
+        }
+
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [DelayedClaudeSeatProtocol.self]
         let delayed = URLSession(configuration: config)
@@ -2628,53 +2632,97 @@ enum SelfTest {
             DelayedClaudeSeatProtocol.beforeResponse = nil
             delayed.invalidateAndCancel()
         }
-        let path = dir.appendingPathComponent("usage.db").path
-        UsageStore(dbPath: path).ensureDatabase()
-        let app = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
-        let importer = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: delayed))
         let old = ClaudeSeatFixtureProtocol.token("a")
         let rotated = ClaudeSeatFixtureProtocol.token("rotated-a")
-        let siblingToken = ClaudeSeatFixtureProtocol.token("b")
-        let original = await app.addAccountWithToken(old, email: "a@example.test")
-        let sibling = await app.addAccountWithToken(siblingToken, email: "b@example.test")
-        guard let originalId = original.orgId, let siblingId = sibling.orgId, originalId != siblingId else {
-            expect(false, "seed two distinct seats before the env import")
-            return
-        }
+        let sibling = ClaudeSeatFixtureProtocol.token("b")
+        let batch = """
+            ACCOUNT_EMAIL_1=b@example.test
+            ACCOUNT_KEY_1=\(sibling)
+            ACCOUNT_EMAIL_2=a@example.test
+            ACCOUNT_KEY_2=\(old)
+            """
 
-        let env = dir.appendingPathComponent("accounts.env")
-        let originalEnv = "ACCOUNT_EMAIL_1=a@example.test\nACCOUNT_KEY_1=\(old)\n"
-        try originalEnv.write(to: env, atomically: true, encoding: .utf8)
-        let tokens = dir.appendingPathComponent("tokens")
-        try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: true)
-        let tokenFile = tokens.appendingPathComponent("a.token")
-        try rotated.write(to: tokenFile, atomically: true, encoding: .utf8)
-        try #"{"accounts":[{"file":"a.token","email":"a@example.test"}]}"#.write(
-            to: tokens.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+        let coldPath = dir.appendingPathComponent("cold.db").path
+        UsageStore(dbPath: coldPath).ensureDatabase()
+        let cold = OAuthPoller(dbPath: coldPath, apiClient: AnthropicAPIClient(session: session))
+        let fresh = await cold.importFromEnvString(batch)
+        let ids = Set(fresh.compactMap(\.accountId))
+        expectEqual(ids.count, 2, "one batch can create two separate seats in an empty organization")
+        expectEqual(Set(ids.map(ClaudeSeat.org(of:))), ["org-team"], "both new seats belong to the same organization")
 
-        DelayedClaudeSeatProtocol.beforeResponse = {
-            let result = await app.syncClaudeTokenFiles(directories: [tokens.path])
-            expectEqual(result.first?.success, true, "file sync commits the rotation while env validation waits")
+        for mode in ImportMode.allCases {
+            let single = mode == .single
+            let fixture = dir.appendingPathComponent(mode.rawValue)
+            let tokens = fixture.appendingPathComponent("tokens")
+            try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: true)
+            let path = fixture.appendingPathComponent("usage.db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let app = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let importer = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: delayed))
+            let seatA = await app.addAccountWithToken(old, email: "a@example.test")
+            let seatB = await app.addAccountWithToken(sibling, email: "b@example.test")
+            guard let idA = seatA.orgId, let idB = seatB.orgId, idA != idB else {
+                expect(false, "\(mode): seed both seats before importing")
+                continue
+            }
+
+            let env = fixture.appendingPathComponent("accounts.env")
+            let content = single ? "ACCOUNT_EMAIL_1=a@example.test\nACCOUNT_KEY_1=\(old)\n" : batch
+            try content.write(to: env, atomically: true, encoding: .utf8)
+            let tokenFile = tokens.appendingPathComponent("a.token")
+            try rotated.write(to: tokenFile, atomically: true, encoding: .utf8)
+            try #"{"accounts":[{"file":"a.token","email":"a@example.test"}]}"#.write(
+                to: tokens.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+            DelayedClaudeSeatProtocol.beforeResponse = {
+                DelayedClaudeSeatProtocol.beforeResponse = nil
+                let result = await app.syncClaudeTokenFiles(directories: [tokens.path])
+                expectEqual(result.first?.success, true, "\(mode): rotate A while the first request awaits validation")
+                expectEqual(app.currentToken(for: idA), rotated, "\(mode): the newer credential is committed before validation resumes")
+            }
+
+            let results: [EnvImportResult]
+            switch mode {
+            case .single, .file:
+                results = await importer.importFromEnvFile(url: env)
+            case .paste:
+                results = await importer.importFromEnvString(content)
+            case .startup:
+                let overrides = [
+                    "LLM_MONITOR_CLAUDE_TOKEN_DIRS": tokens.path,
+                    "LLM_MONITOR_ZAI_DIR": fixture.appendingPathComponent("empty-zai").path,
+                ]
+                let previous = ProcessInfo.processInfo.environment
+                for (key, value) in overrides { setenv(key, value, 1) }
+                defer {
+                    for key in overrides.keys {
+                        if let value = previous[key] { setenv(key, value, 1) }
+                        else { unsetenv(key) }
+                    }
+                }
+                results = await importer.syncFromAccountFiles(includeCodexProfiles: false)
+            }
+
+            expectEqual(results.map(\.email), single ? ["a@example.test"] : ["b@example.test", "a@example.test"],
+                        "\(mode): results follow batch order")
+            expectEqual(results.map(\.success), single ? [false] : [true, false], "\(mode): discard the stale entry")
+            expectEqual(results.last?.error, ClaudeSeat.IdentityError.importChanged.localizedDescription,
+                        "\(mode): report the concurrent change to the second seat")
+            expectEqual(app.currentToken(for: idA), rotated, "\(mode): SQLite keeps the rotated credential")
+            expectEqual(app.currentToken(for: idB), sibling, "\(mode): the first seat keeps its own credential")
+            expectEqual(try String(contentsOf: env, encoding: .utf8), content.replacingOccurrences(of: old, with: rotated),
+                        "\(mode): accounts.env keeps the rotated key")
+            expectEqual(try String(contentsOf: tokenFile, encoding: .utf8), rotated, "\(mode): the indexed file keeps the rotated key")
+            let db = try openDatabase(path)
+            let history = try db.prepare("""
+                SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
+                """)
+            expectEqual(history.bind(idA).map { $0.compactMap { $0 as? Double } }, [[10, 20], [80, 90]],
+                        "\(mode): the stale entry adds no usage for the rotated seat")
+            expectEqual(history.bind(idB).map { $0.compactMap { $0 as? Double } }, single ? [[80, 90]] : [[80, 90], [80, 90]],
+                        "\(mode): B has one reading for each successful import")
+            expectEqual(try db.scalar("SELECT COUNT(*) FROM probe_snapshots WHERE account_id = ?", idA) as? Int64, 2,
+                        "\(mode): the stale entry adds no probe snapshot")
         }
-        let results = await importer.importFromEnvFile(url: env)
-        expectEqual(results.first?.success, false, "the stale env import reports that its result was discarded")
-        expectEqual(results.first?.error, ClaudeSeat.IdentityError.importChanged.localizedDescription,
-                    "the env import asks for the current token after a concurrent rotation")
-        expectEqual(app.currentToken(for: originalId), rotated, "the env import preserves the rotated credential")
-        expectEqual(app.currentToken(for: siblingId), siblingToken, "the other seat keeps its own credential")
-        expectEqual(try String(contentsOf: env, encoding: .utf8), originalEnv.replacingOccurrences(of: old, with: rotated),
-                    "accounts.env keeps the rotated key")
-        expectEqual(try String(contentsOf: tokenFile, encoding: .utf8), rotated, "the source file keeps the rotated key")
-        let db = try openDatabase(path)
-        let history = try db.prepare("""
-            SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
-            """)
-        expectEqual(history.bind(originalId).map { $0.compactMap { $0 as? Double } }, [[10, 20], [80, 90]],
-                    "the stale env import adds no reading to the rotated seat")
-        expectEqual(history.bind(siblingId).map { $0.compactMap { $0 as? Double } }, [[80, 90]],
-                    "the sibling retains its own reading")
-        expectEqual(try db.scalar("SELECT COUNT(*) FROM probe_snapshots WHERE account_id = ?", originalId) as? Int64, 2,
-                    "the stale env import adds no probe snapshot")
     }
 
     private static func verifyStaleUnnamedClaudeBundle(in dir: URL, session: URLSession) async throws {
