@@ -162,6 +162,16 @@ struct EnvImportResult {
     var identityOnly: Bool = false
 }
 
+enum AccountEnv {
+    static let emailPrefix = "ACCOUNT_EMAIL_"
+    static let seatEmailPrefix = "ACCOUNT_SEAT_EMAIL_"
+
+    static func containsAccounts(_ content: String) -> Bool {
+        (content.contains(emailPrefix) || content.contains(seatEmailPrefix))
+            && (content.contains("ACCOUNT_KEY_") || content.contains("ACCOUNT_PROVIDER_"))
+    }
+}
+
 /// Selects removal candidates for Paste Accounts (#338). The store rechecks
 /// each candidate's scope under the write lock before deleting it.
 enum PasteReplacement {
@@ -805,7 +815,7 @@ class OAuthPoller: ObservableObject {
 
     // MARK: - Import from .env File
 
-    /// Parse a .env file for ACCOUNT_EMAIL_N / ACCOUNT_KEY_N pairs and import each.
+    /// Import the account entries in an env file.
     func importFromEnvFile(url: URL) async -> [EnvImportResult] {
         let batch = beginClaudeImport()
         let content: String
@@ -819,10 +829,7 @@ class OAuthPoller: ObservableObject {
         return await importFromEnvString(content, batch: batch)
     }
 
-    /// Parse an env string for ACCOUNT_EMAIL_N / ACCOUNT_KEY_N pairs (plus the
-    /// additive `ACCOUNT_PROVIDER_N` / `ACCOUNT_REFRESH_N` / `ACCOUNT_EXPIRES_N`
-    /// keys #67 adds) and import each, dispatching to the provider-appropriate
-    /// add-account path.
+    /// Parse env entries and import each through its provider's add-account path.
     func importFromEnvString(_ content: String) async -> [EnvImportResult] {
         await importFromEnvString(content, batch: beginClaudeImport())
     }
@@ -831,8 +838,8 @@ class OAuthPoller: ObservableObject {
         let accounts = parseAccountPairs(content)
 
         if accounts.isEmpty {
-            flog.warning("importFromEnvFile: no ACCOUNT_EMAIL_N/ACCOUNT_KEY_N pairs found", category: fcat)
-            return [EnvImportResult(email: "—", success: false, error: "No ACCOUNT_EMAIL_N / ACCOUNT_KEY_N pairs found in file")]
+            flog.warning("importFromEnvFile: no account entries found", category: fcat)
+            return [EnvImportResult(email: "—", success: false, error: "No account entries found")]
         }
 
         flog.info("importFromEnvFile: found \(accounts.count) account(s)", category: fcat)
@@ -898,6 +905,15 @@ class OAuthPoller: ObservableObject {
 
     // MARK: - Claude token files (chezmoi / Loom pool)
 
+    /// Re-read both sources before assigning an indexed token. Another file or
+    /// env entry can claim it while validation is in flight.
+    private func checkClaudeFileClaims(for file: ClaudeTokenFile, directories: [String]) throws {
+        let files = ClaudeTokenFiles.scan(directories: directories)
+        guard files.contains(file) else { throw ClaudeTokenFiles.ChangedDuringSync(name: file.name) }
+        let conflicts = Self.conflictingClaudeTokens(in: accountFileEntries(logCounts: false), files: files)
+        guard !conflicts.contains(file.token) else { throw ClaudeSeat.IdentityError.conflictingBatchClaims }
+    }
+
     /// An unchanged file can acquire an indexed email between polls. Bind it
     /// while the credential still identifies the row, before the next rotation.
     private func reconcileStoredClaudeToken(_ file: ClaudeTokenFile, directories: [String]) throws -> Bool {
@@ -921,7 +937,7 @@ class OAuthPoller: ObservableObject {
         }
         let id = try ClaudeSeat.accountId(org: ClaudeSeat.org(of: seat.key), email: email,
                                          existing: ClaudeSeat.stored(in: db), tokenMatches: [seat.key])
-        try ClaudeTokenFiles.checkCurrent(file, directories: directories)
+        try checkClaudeFileClaims(for: file, directories: directories)
         try db.run("UPDATE accounts SET email = ?, last_updated = ? WHERE id = ?",
                    email, ISO8601DateFormatter().string(from: Date()), id)
         try db.execute("COMMIT")
@@ -1005,7 +1021,7 @@ class OAuthPoller: ObservableObject {
             do {
                 let source = try await verifiedRekeySource(for: file, org: org)
                 accountId = try saveClaudeImport(token: file.token, email: file.email, source: "token-file", ping: ping) { db, accounts, tokenMatches in
-                    try ClaudeTokenFiles.checkCurrent(file, directories: directories)
+                    try checkClaudeFileClaims(for: file, directories: directories)
                     if let source, try uniqueActiveClaudeToken(in: db, for: source.id) != source.token {
                         throw ClaudeTokenFiles.ChangedDuringSync(name: file.name)
                     }
@@ -1995,16 +2011,15 @@ class OAuthPoller: ObservableObject {
         }
     }
 
-    /// Serialize active accounts into ACCOUNT_EMAIL_N / ACCOUNT_KEY_N env
-    /// format, the same base format the Bulk Import field and the account
-    /// list files accept. Returns nil if there is nothing to report at all
+    /// Serialize active accounts into the env format accepted by Bulk Import
+    /// and account list files. Claude transfers require a seat-aware receiver.
+    /// Returns nil if there is nothing to report at all
     /// (no exportable accounts and no excluded ones — so the caller can
     /// disable the Copy button). Order follows sort_order.
     ///
     /// **Every active, tokened provider round-trips (#67).** An Anthropic
-    /// entry is just `ACCOUNT_EMAIL_N` / `ACCOUNT_KEY_N`, exactly as before
-    /// this format was extended. A non-Anthropic (OpenAI/Codex) entry
-    /// additionally carries:
+    /// entry carries an email and credential. A non-Anthropic (OpenAI/Codex)
+    /// entry additionally carries:
     ///   - `ACCOUNT_PROVIDER_N` — the provider tag (e.g. `openai`)
     ///   - `ACCOUNT_REFRESH_N` — its refresh token, the credential the import
     ///     path actually needs long-term, since the access token in
@@ -2013,12 +2028,10 @@ class OAuthPoller: ObservableObject {
     ///     an importing host knows to renew proactively rather than waiting
     ///     for a 401
     ///
-    /// All three are additive keys: an old build's `parseAccountPairs()`
-    /// doesn't recognize them and ignores them, so a new-format paste into an
-    /// old build still imports the Anthropic entries unchanged and only fails
-    /// — harmlessly, no account is created — on the OpenAI ones, whose access
-    /// token doesn't authenticate against the Anthropic API an old build
-    /// assumes.
+    /// If the export contains Claude credentials, every email is written to
+    /// `ACCOUNT_SEAT_EMAIL_N`. The legacy importer requires `ACCOUNT_EMAIL_N`,
+    /// so it skips the whole transfer, including transfers with other providers.
+    /// A single Claude credential can still collide with a seat on the receiver.
     ///
     /// **A non-Anthropic account with no stored token travels as an
     /// *identity only* (#135).** #123 nulls `access_token`/`refresh_token` for
@@ -2027,7 +2040,7 @@ class OAuthPoller: ObservableObject {
     /// therefore left it out of the payload entirely. That made an identity
     /// that was never provisioned on a host indistinguishable from one that
     /// does not exist. Such a row is now emitted as:
-    ///   - `ACCOUNT_EMAIL_N` — the identity's address, the join key
+    ///   - the identity's email field, the join key
     ///   - `ACCOUNT_PROVIDER_N=openai`
     ///   - `ACCOUNT_HOME_LABEL_N` — the `<label>` half of `~/.codex-<label>`,
     ///     when the home follows that convention, so the receiving host can
@@ -2088,6 +2101,7 @@ class OAuthPoller: ObservableObject {
             var n = 0
             var credentialed = 0
             var identityOnly = 0
+            var containsClaude = false
             var skippedPersonal = Set<String>()
             for row in stmt {
                 if AccountScope(stored: row[8] as? String) == .personal {
@@ -2113,10 +2127,11 @@ class OAuthPoller: ObservableObject {
                 if token == nil && resolvedEmail == nil { continue }
                 n += 1
                 let email = resolvedEmail ?? (provider == .anthropic ? "" : "account-\(n)")
-                lines.append("ACCOUNT_EMAIL_\(n)=\(email)")
+                lines.append("\(AccountEnv.emailPrefix)\(n)=\(email)")
                 if let token = token {
                     credentialed += 1
                     lines.append("ACCOUNT_KEY_\(n)=\(token)")
+                    if provider == .anthropic { containsClaude = true }
                 } else {
                     identityOnly += 1
                 }
@@ -2140,10 +2155,17 @@ class OAuthPoller: ObservableObject {
                 return skippedPersonal.isEmpty ? nil : ("", 0, 0, skippedPersonal.count)
             }
 
+            if containsClaude {
+                lines = lines.map { line in
+                    guard line.hasPrefix(AccountEnv.emailPrefix) else { return line }
+                    return AccountEnv.seatEmailPrefix + line.dropFirst(AccountEnv.emailPrefix.count)
+                }
+            }
+            let seatNotice = containsClaude ? "# Requires an LLM Monitor version with Claude seat support.\n" : ""
             let header = """
                 # LLM Monitor accounts — \(credentialed) account(s)\
                 \(identityOnly > 0 ? " + \(identityOnly) Codex identity/identities (no credential)" : "")
-                # Paste into the app (Add Account → Bulk Import) or save as ~/.llm-monitor/accounts.env
+                \(seatNotice)# Use Paste Accounts in the app or save as ~/.llm-monitor/accounts.env
 
                 """
             return (header + lines.joined(separator: "\n") + "\n", credentialed, identityOnly, skippedPersonal.count)
@@ -2205,10 +2227,9 @@ class OAuthPoller: ObservableObject {
         let homeLabel: String?
     }
 
-    /// Parse env content into ordered entries from ACCOUNT_EMAIL_N (plus
-    /// ACCOUNT_KEY_N and the additive per-index provider/refresh/expiry/
-    /// home-label keys). Gaps in numbering are skipped; order follows the
-    /// index N.
+    /// Parse env content into ordered entries from ACCOUNT_EMAIL_N or
+    /// ACCOUNT_SEAT_EMAIL_N, plus the per-index credential and provider fields.
+    /// Gaps in numbering are skipped; order follows the index N.
     ///
     /// An entry with no `ACCOUNT_KEY_N` is kept **only** for a non-Anthropic
     /// provider — that is a declared Codex identity (#135). Everything else
@@ -2226,7 +2247,7 @@ class OAuthPoller: ObservableObject {
 
         var pairs: [ParsedAccountEntry] = []
         for i in 1...99 {
-            guard let field = env["ACCOUNT_EMAIL_\(i)"] else {
+            guard let field = env["\(AccountEnv.seatEmailPrefix)\(i)"] ?? env["\(AccountEnv.emailPrefix)\(i)"] else {
                 continue  // Skip gaps — files may have non-consecutive numbering
             }
             let provider = AccountProvider(stored: env["ACCOUNT_PROVIDER_\(i)"])

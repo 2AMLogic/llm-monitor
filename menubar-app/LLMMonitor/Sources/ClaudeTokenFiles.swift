@@ -82,13 +82,6 @@ enum ClaudeTokenFiles {
         return (try? String(contentsOfFile: path, encoding: .utf8)).flatMap(parseToken)
     }
 
-    static func checkCurrent(_ file: ClaudeTokenFile, directories: [String]) throws {
-        let token = directories.lazy.compactMap { readToken(named: file.name, in: $0) }.first
-        guard token == file.token, emailIndex(directories: directories)[file.name] == file.email else {
-            throw ChangedDuringSync(name: file.name)
-        }
-    }
-
     /// `name → email` from every directory's `index.json` (Loom pool shape:
     /// `{"accounts":[{"name":…,"file":…,"email":…}]}`). Earlier directories
     /// win on conflict.
@@ -187,6 +180,7 @@ enum ClaudeTokenFiles {
 
     static func rewriteAccountsEnv(_ content: String, rotation: Rotation) -> (content: String, replaced: Int, ambiguous: [String]) {
         var emailByIndex: [String: String] = [:]
+        var seatEmailByIndex: [String: String] = [:]
         var keyByIndex: [String: String] = [:]
         var nonAnthropic = Set<String>()
         let lines = content.components(separatedBy: "\n")
@@ -197,7 +191,8 @@ enum ClaudeTokenFiles {
         }
         for line in lines {
             let t = line.trimmingCharacters(in: .whitespaces)
-            if let f = field(t, "ACCOUNT_EMAIL_") { emailByIndex[f.index] = f.value.lowercased() }
+            if let f = field(t, AccountEnv.emailPrefix) { emailByIndex[f.index] = f.value.lowercased() }
+            if let f = field(t, AccountEnv.seatEmailPrefix) { seatEmailByIndex[f.index] = f.value.lowercased() }
             if let f = field(t, "ACCOUNT_KEY_") { keyByIndex[f.index] = ClaudeSeat.normalizedToken(f.value) }
             // One email can be both a Claude account and another provider's
             // entry (robb@ is a z.ai key too): only Anthropic entries — no
@@ -205,6 +200,7 @@ enum ClaudeTokenFiles {
             if let f = field(t, "ACCOUNT_PROVIDER_"),
                AccountProvider(stored: f.value) != .anthropic { nonAnthropic.insert(f.index) }
         }
+        emailByIndex.merge(seatEmailByIndex) { _, seatEmail in seatEmail }
         let matching = Set(emailByIndex.keys.filter { emailByIndex[$0] == rotation.email }).subtracting(nonAnthropic)
         let previousIndices = matching.filter { index in
             guard let key = keyByIndex[index], key == rotation.previousKey else { return false }

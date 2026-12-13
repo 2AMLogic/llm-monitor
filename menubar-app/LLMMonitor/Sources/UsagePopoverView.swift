@@ -999,21 +999,10 @@ struct UsagePopoverView: View {
 
     // MARK: - Copy / Paste Accounts
 
-    /// True when the general pasteboard holds text with ACCOUNT_EMAIL_N /
-    /// ACCOUNT_KEY_N pairs — i.e. accounts copied from this or another instance.
-    /// The multi-provider keys #67 adds (`ACCOUNT_PROVIDER_N` etc.) are
-    /// additive to this same base pair, so no separate detection is needed
-    /// for a payload that also carries OpenAI/Codex entries.
-    ///
-    /// A payload of nothing *but* declared Codex identities (#135) carries no
-    /// `ACCOUNT_KEY_` at all — that is the point of it — so the provider key
-    /// is accepted as an alternative marker. Detection stays deliberately
-    /// loose; `parseAccountPairs` is what actually decides what a payload
-    /// contains.
+    /// Detect copied accounts, including keyless Codex identities.
     static func clipboardContainsAccounts() -> Bool {
         guard let s = NSPasteboard.general.string(forType: .string) else { return false }
-        return s.contains("ACCOUNT_EMAIL_")
-            && (s.contains("ACCOUNT_KEY_") || s.contains("ACCOUNT_PROVIDER_"))
+        return AccountEnv.containsAccounts(s)
     }
 
     /// Serialize accounts into env format and put them on the clipboard so
@@ -2020,7 +2009,7 @@ struct AddAccountView: View {
                 Text("Bulk Import")
                     .font(.caption.bold())
                     .foregroundColor(.secondary)
-                Text("Import ACCOUNT_EMAIL_N / ACCOUNT_KEY_N pairs from a .env file")
+                Text("Import account entries from a .env file")
                     .font(.caption2)
                     .foregroundColor(.secondary)
 

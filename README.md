@@ -1474,8 +1474,11 @@ Sync rotates an env entry when its email matches and its key matches the seat’
 previously stored credential at a single index in that file. If sync cannot
 verify an entry’s key, it preserves the key and reports the index.
 
+Clipboard transfers that include Claude credentials require an LLM Monitor
+version with Claude seat support. Older versions skip the entire transfer.
 Copy Accounts leaves an unknown Claude email empty. To paste a new token for an
-existing organization, fill in `ACCOUNT_EMAIL_N` with the seat's email. When
+existing organization, fill in `ACCOUNT_SEAT_EMAIL_N` with the seat's email. The
+app also accepts `ACCOUNT_EMAIL_N` in existing account lists and clipboard text. When
 Paste Accounts resolves all Claude entries, it removes omitted Claude work seats
 by their local account IDs. If any Claude entry fails to resolve, Paste keeps
 the existing Claude seats.
