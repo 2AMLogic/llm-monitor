@@ -321,7 +321,7 @@ class OAuthPoller: ObservableObject {
 
     private func importClaudeToken(
         _ token: String, email: String?, selection: ClaudeSeat.Selection? = nil, batch: ClaudeImportBatch?,
-        conflicts: Set<String> = []
+        conflicts: Set<String> = [], checkSource: (String) throws -> Void = { _ in }
     ) async -> (orgId: String?, error: String?) {
         let token = ClaudeSeat.normalizedToken(token)
         guard !token.isEmpty else { return (nil, "Token is empty") }
@@ -364,6 +364,7 @@ class OAuthPoller: ObservableObject {
             let changed: ClaudeSeat.IdentityError = selection == nil ? .importChanged : .selectionChanged
             let accountId = try saveClaudeImport(token: token, email: email, source: "token", ping: ping,
                                                  batch: batch) { db, accounts, tokenMatches in
+                try checkSource(token)
                 guard try ClaudeSeat.selections(in: db, accountId: expectedId)[expectedId] == initialSeats[expectedId] else {
                     throw changed
                 }
@@ -905,13 +906,21 @@ class OAuthPoller: ObservableObject {
 
     // MARK: - Claude token files (chezmoi / Loom pool)
 
-    /// Re-read both sources before assigning an indexed token. Another file or
-    /// env entry can claim it while validation is in flight.
-    private func checkClaudeFileClaims(for file: ClaudeTokenFile, directories: [String]) throws {
+    /// Read the effective assignments just before saving a file-backed import.
+    /// The caller also checks that the entry it validated is still present.
+    private func currentClaudeFileClaims(for token: String, directories: [String]) throws
+        -> (accounts: [ParsedAccountEntry], files: [ClaudeTokenFile]) {
+        let accounts = accountFileEntries(logCounts: false)
         let files = ClaudeTokenFiles.scan(directories: directories)
-        guard files.contains(file) else { throw ClaudeTokenFiles.ChangedDuringSync(name: file.name) }
-        let conflicts = Self.conflictingClaudeTokens(in: accountFileEntries(logCounts: false), files: files)
-        guard !conflicts.contains(file.token) else { throw ClaudeSeat.IdentityError.conflictingBatchClaims }
+        guard !Self.conflictingClaudeTokens(in: accounts, files: files).contains(token) else {
+            throw ClaudeSeat.IdentityError.conflictingBatchClaims
+        }
+        return (accounts, files)
+    }
+
+    private func checkClaudeFileClaims(for file: ClaudeTokenFile, directories: [String]) throws {
+        let claims = try currentClaudeFileClaims(for: file.token, directories: directories)
+        guard claims.files.contains(file) else { throw ClaudeTokenFiles.ChangedDuringSync(name: file.name) }
     }
 
     /// An unchanged file can acquire an indexed email between polls. Bind it
@@ -2374,7 +2383,13 @@ class OAuthPoller: ObservableObject {
                 ))
                 continue
             }
-            let (_, error) = await importClaudeToken(token, email: pair.email, batch: batch, conflicts: conflicts)
+            let (_, error) = await importClaudeToken(token, email: pair.email, batch: batch, conflicts: conflicts) { key in
+                let claims = try currentClaudeFileClaims(for: key, directories: directories)
+                guard claims.accounts.contains(where: { entry in
+                    entry.provider == pair.provider && entry.email == pair.email
+                        && entry.token.map(ClaudeSeat.normalizedToken) == key
+                }) else { throw ClaudeSeat.IdentityError.importChanged }
+            }
             results.append(EnvImportResult(email: pair.email, success: error == nil, error: error))
         }
         // Rolled Claude tokens (chezmoi / Loom pool) last, so a revoked key

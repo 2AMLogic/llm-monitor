@@ -2653,16 +2653,29 @@ enum SelfTest {
         let tokenA = ClaudeSeatFixtureProtocol.token("a")
         let tokenB = ClaudeSeatFixtureProtocol.token("b")
         let disputed = ClaudeSeatFixtureProtocol.token("rotated-b")
-        for source in ["accounts.env", "accounts.local.env", "b.token"] {
+        let sources = [
+            ("a.token", "accounts.env"), ("a.token", "accounts.local.env"), ("a.token", "b.token"),
+            ("accounts.env", "b.token"), ("accounts.env", "accounts.local.env"), ("accounts.env", "accounts.env"),
+            ("accounts.local.env", "b.token"), ("accounts.env", "override A"),
+        ]
+        for (initial, late) in sources {
+            let source = "\(initial) then \(late)"
             let fixture = dir.appendingPathComponent(source)
             let tokens = fixture.appendingPathComponent("tokens")
             try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: true)
-            try disputed.write(to: tokens.appendingPathComponent("a.token"), atomically: true, encoding: .utf8)
             try """
                 {"accounts":[{"file":"a.token","email":"a@example.test"},{"file":"b.token","email":"b@example.test"}]}
                 """.write(to: tokens.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
-            let env = "ACCOUNT_EMAIL_1=b@example.test\nACCOUNT_KEY_1=\(tokenB)\n"
-            try env.write(to: fixture.appendingPathComponent("accounts.env"), atomically: true, encoding: .utf8)
+            let entryA = "ACCOUNT_EMAIL_1=a@example.test\nACCOUNT_KEY_1=\(disputed)\n"
+            let entryB = "ACCOUNT_EMAIL_2=b@example.test\nACCOUNT_KEY_2=\(disputed)\n"
+            let indexed = initial == "a.token"
+            if indexed {
+                try disputed.write(to: tokens.appendingPathComponent(initial), atomically: true, encoding: .utf8)
+                try entryB.replacingOccurrences(of: disputed, with: tokenB).write(
+                    to: fixture.appendingPathComponent("accounts.env"), atomically: true, encoding: .utf8)
+            } else {
+                try entryA.write(to: fixture.appendingPathComponent(initial), atomically: true, encoding: .utf8)
+            }
             let path = fixture.appendingPathComponent("usage.db").path
             UsageStore(dbPath: path).ensureDatabase()
             let seed = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
@@ -2676,21 +2689,38 @@ enum SelfTest {
             DelayedClaudeSeatProtocol.beforeResponse = {
                 DelayedClaudeSeatProtocol.beforeResponse = nil
                 do {
-                    if source == "b.token" {
-                        try disputed.write(to: tokens.appendingPathComponent(source), atomically: true, encoding: .utf8)
+                    if late == "b.token" {
+                        try disputed.write(to: tokens.appendingPathComponent(late), atomically: true, encoding: .utf8)
+                    } else if late == "override A" {
+                        try entryA.replacingOccurrences(of: disputed, with: tokenA).write(
+                            to: fixture.appendingPathComponent("accounts.local.env"), atomically: true, encoding: .utf8)
                     } else {
-                        try env.replacingOccurrences(of: tokenB, with: disputed).write(
-                            to: fixture.appendingPathComponent(source), atomically: true, encoding: .utf8)
+                        let content = initial == late ? entryA + entryB : entryB
+                        try content.write(to: fixture.appendingPathComponent(late), atomically: true, encoding: .utf8)
                     }
                 } catch {
                     expect(false, "\(source): could not introduce the competing claim: \(error)")
                 }
             }
             let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: delayed))
-            let result = await poller.syncClaudeTokenFiles(directories: [tokens.path])
-            expectEqual(result.map(\.success), [false], "\(source): sync rejects the new conflict")
-            expectEqual(result.first?.error, ClaudeSeat.IdentityError.conflictingBatchClaims.localizedDescription,
-                        "\(source): sync reports competing claims")
+            let result: [EnvImportResult]
+            if indexed {
+                result = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+            } else {
+                let overrides = ["LLM_MONITOR_CLAUDE_TOKEN_DIRS": tokens.path,
+                                 "LLM_MONITOR_ZAI_DIR": fixture.appendingPathComponent("empty-zai").path]
+                let previous = ProcessInfo.processInfo.environment
+                for (key, value) in overrides { setenv(key, value, 1) }
+                defer {
+                    for key in overrides.keys {
+                        if let value = previous[key] { setenv(key, value, 1) } else { unsetenv(key) }
+                    }
+                }
+                result = await poller.syncFromAccountFiles(includeCodexProfiles: false)
+            }
+            let expectedError: ClaudeSeat.IdentityError = late == "override A" ? .importChanged : .conflictingBatchClaims
+            expectEqual(result.map(\.success), [false], "\(source): sync rejects the stale assignment")
+            expectEqual(result.first?.error, expectedError.localizedDescription, "\(source): sync reports why")
             expectEqual(poller.currentToken(for: idA), tokenA, "\(source): sync preserves A's credential")
             expectEqual(poller.currentToken(for: idB), tokenB, "\(source): sync preserves B's credential")
 
