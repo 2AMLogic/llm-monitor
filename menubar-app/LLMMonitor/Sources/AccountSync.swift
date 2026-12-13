@@ -326,15 +326,21 @@ enum AccountSync {
             // Legacy metadata-only records carry just an ID. They can be
             // replayed by ID without assigning a credential to another seat.
             if email != nil || !account.credentials.isEmpty {
-                var matches = Set<String>()
-                for token in Set(account.credentials.compactMap(\.accessToken)) where !token.isEmpty {
-                    matches.formUnion(try ClaudeSeat.stored(in: db, matchingToken: token).keys)
-                }
                 let org = ClaudeSeat.org(of: account.id)
                 let seats = try ClaudeSeat.stored(in: db)
                 do {
+                    // Every locally known token must agree on a possible owner.
+                    // A new token supplies no ownership evidence during rotation.
+                    var commonOwners: Set<String>?
+                    for token in Set(account.credentials.compactMap(\.accessToken)) where !token.isEmpty {
+                        let owners = try ClaudeSeat.stored(in: db, matchingToken: token).keys
+                        guard !owners.isEmpty else { continue }
+                        let overlap = commonOwners?.intersection(owners) ?? Set(owners)
+                        guard !overlap.isEmpty else { throw ClaudeSeat.IdentityError.conflictingIdentity }
+                        commonOwners = overlap
+                    }
                     targetId = try ClaudeSeat.accountId(
-                        org: org, email: email, existing: seats, tokenMatches: matches, importedId: account.id)
+                        org: org, email: email, existing: seats, tokenMatches: commonOwners ?? [], importedId: account.id)
                 } catch let error as ClaudeSeat.IdentityError {
                     // Skipping a stale source record requires no credential assignment,
                     // including when the destination has since learned the seat's email.

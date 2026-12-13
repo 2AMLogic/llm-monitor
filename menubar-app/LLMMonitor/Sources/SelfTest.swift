@@ -100,6 +100,7 @@ enum SelfTest {
         ("ClaudeTokenConcurrentEnvImport", { runClaudeSeatFixture(verifyConcurrentClaudeEnvImport) }),
         ("AccountSyncSkipsStaleUnnamedClaudeSeat", { runClaudeSeatFixture(verifyStaleUnnamedClaudeBundle) }),
         ("AccountSyncRejectsConflictingRecords", { runClaudeSeatFixture(verifyConflictingBundleRecords) }),
+        ("AccountSyncRejectsMixedSeatCredentials", { runClaudeSeatFixture(verifyMixedSeatCredentials) }),
         ("ClaudeTokenMembershipRotation", { runClaudeSeatFixture(verifyClaudeMembershipRotation) }),
         ("ClaudeTokenEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeEnvKeyOwnership) }),
         ("ClaudeTokenEnvOnlyMembership", { runClaudeSeatFixture(verifyClaudeEnvOnlyMembership) }),
@@ -2827,6 +2828,55 @@ enum SelfTest {
         expectEqual(try db.scalar("SELECT email FROM accounts WHERE id = 'org-team'") as? String, "b@example.test",
                     "a rejected record cannot rename the seat")
         expectEqual(poller.currentToken(for: "org-team"), token, "the existing seat retains its credential")
+    }
+
+    private static func verifyMixedSeatCredentials(in dir: URL, session: URLSession) async throws {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping mixed-seat CLI checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        let sourcePath = dir.appendingPathComponent("source.db").path
+        UsageStore(dbPath: sourcePath).ensureDatabase()
+        let source = OAuthPoller(dbPath: sourcePath, apiClient: AnthropicAPIClient(session: session))
+        let tokenA = ClaudeSeatFixtureProtocol.token("a")
+        let tokenB = ClaudeSeatFixtureProtocol.token("b")
+        let tokenC = ClaudeSeatFixtureProtocol.token("other-org")
+        _ = await source.addAccountWithToken(tokenA, email: "a@example.test")
+        _ = await source.addAccountWithToken(tokenB, email: "b@example.test")
+        _ = await source.addAccountWithToken(tokenC, email: "c@example.test")
+        let exported = try AccountSync.exportBundle(dbPath: sourcePath)
+        guard let a = exported.accounts.first(where: { $0.email == "a@example.test" }),
+              let b = exported.accounts.first(where: { $0.email == "b@example.test" }),
+              let c = exported.accounts.first(where: { $0.email == "c@example.test" }),
+              let credentialA = a.credentials.first, let credentialB = b.credentials.first else {
+            expect(false, "fixture exports A, B and the unrelated account C")
+            return
+        }
+        var seed = exported
+        seed.accounts = [a, b]
+        for (index, credentials) in [[credentialA, credentialB], [credentialB, credentialA]].enumerated() {
+            let path = dir.appendingPathComponent("destination-\(index).db").path
+            _ = try AccountSync.importBundle(seed, dbPath: path)
+            var mixed = a
+            mixed.credentials = credentials
+            mixed.lastUpdated = "2099-01-01T00:00:00Z"
+            var incoming = exported
+            incoming.accounts = [mixed, c]
+            let result = try AccountSyncRemote.runProcess(
+                executable: "/usr/bin/env",
+                arguments: ["\(reentryGuardEnvKey)=1", cli, "accounts", "import", "-", "--db", path],
+                input: try JSONEncoder().encode(incoming), timeout: 10)
+            expectEqual(result.status, 1, "CLI reports a rejected mixed-seat record (order \(index))")
+            expect(String(decoding: result.stdout, as: UTF8.self).contains("1 rejected (unresolved identity)"),
+                   "only the mixed record is rejected")
+            let local = OAuthPoller(dbPath: path)
+            expectEqual(local.currentToken(for: a.id), tokenA, "A keeps its credential")
+            expectEqual(local.currentToken(for: b.id), tokenB, "B keeps its credential")
+            expectEqual(local.currentToken(for: c.id), tokenC, "C commits after the rejected record")
+            let db = try openDatabase(path)
+            expectEqual(try db.scalar("SELECT last_updated FROM accounts WHERE id = ?", a.id) as? String,
+                        a.lastUpdated, "the rejected record leaves A's metadata intact")
+        }
     }
 
     private static func runClaudeSeatFixture(_ verify: @escaping @MainActor (URL, URLSession) async throws -> Void) {
