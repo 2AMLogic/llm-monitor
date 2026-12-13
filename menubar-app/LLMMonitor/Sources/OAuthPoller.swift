@@ -834,6 +834,7 @@ class OAuthPoller: ObservableObject {
 
         flog.info("importFromEnvFile: found \(accounts.count) account(s)", category: fcat)
 
+        let conflicts = Self.conflictingClaudeTokens(in: accounts.filter { $0.provider == .anthropic })
         var results: [EnvImportResult] = []
         for account in accounts {
             let accountId: String?
@@ -841,7 +842,11 @@ class OAuthPoller: ObservableObject {
             var identityOnly = false
             switch (account.provider, account.token) {
             case (.anthropic, let token?):
-                (accountId, error) = await importClaudeToken(token, email: account.email, batch: batch)
+                if conflicts.contains(token) {
+                    (accountId, error) = (nil, ClaudeSeat.IdentityError.conflictingBatchClaims.localizedDescription)
+                } else {
+                    (accountId, error) = await importClaudeToken(token, email: account.email, batch: batch)
+                }
             case (.openai, let token?):
                 (accountId, error) = await addOpenAIAccount(
                     accessToken: token,
@@ -876,6 +881,20 @@ class OAuthPoller: ObservableObject {
         }
 
         return results
+    }
+
+    private static func conflictingClaudeTokens(
+        in accounts: [ParsedAccountEntry] = [], files: [ClaudeTokenFile] = []
+    ) -> Set<String> {
+        let envClaims = accounts.compactMap { account -> (String, String)? in
+            guard let token = account.token, let email = ClaudeSeat.normalizedEmail(account.email) else { return nil }
+            return (token, email)
+        }
+        let fileClaims = files.compactMap { file -> (String, String)? in
+            guard let email = ClaudeSeat.normalizedEmail(file.email) else { return nil }
+            return (file.token, email)
+        }
+        return ClaudeSeat.conflictingTokens(in: envClaims + fileClaims)
     }
 
     // MARK: - Claude token files (chezmoi / Loom pool)
@@ -943,9 +962,21 @@ class OAuthPoller: ObservableObject {
     @discardableResult
     func syncClaudeTokenFiles(directories: [String] = ClaudeTokenFiles.directories()) async -> [EnvImportResult] {
         let files = ClaudeTokenFiles.scan(directories: directories)
+        return await syncClaudeTokenFiles(files, directories: directories,
+                                          conflicts: Self.conflictingClaudeTokens(files: files))
+    }
+
+    private func syncClaudeTokenFiles(
+        _ files: [ClaudeTokenFile], directories: [String], conflicts: Set<String>
+    ) async -> [EnvImportResult] {
         var results: [EnvImportResult] = []
         for file in files {
             let label = file.email ?? file.name
+            if conflicts.contains(file.token) {
+                results.append(EnvImportResult(email: label, success: false,
+                                               error: ClaudeSeat.IdentityError.conflictingBatchClaims.localizedDescription))
+                continue
+            }
             let ping: PingResponse
             let initialSeats: [String: ClaudeSeat.Selection]
             do {
@@ -2287,6 +2318,9 @@ class OAuthPoller: ObservableObject {
     func syncFromAccountFiles(includeCodexProfiles: Bool = true) async -> [EnvImportResult] {
         let batch = beginClaudeImport()
         let merged = accountFileEntries()
+        let directories = ClaudeTokenFiles.directories()
+        let files = ClaudeTokenFiles.scan(directories: directories)
+        let conflicts = Self.conflictingClaudeTokens(in: merged, files: files)
 
         // z.ai keys live in their own chezmoi-managed directory rather than in
         // the account list files; sync them on the same launch cadence.
@@ -2295,12 +2329,12 @@ class OAuthPoller: ObservableObject {
             syncCodexProfiles()
         }
 
-        guard !merged.isEmpty else {
+        if merged.isEmpty {
             flog.info("syncFromAccountFiles: no account list files found", category: fcat)
-            return zaiResults + (await syncClaudeTokenFiles())
+        } else {
+            flog.info("syncFromAccountFiles: importing \(merged.count) merged account(s)", category: fcat)
         }
 
-        flog.info("syncFromAccountFiles: importing \(merged.count) merged account(s)", category: fcat)
         var results: [EnvImportResult] = []
         for pair in merged {
             // A keyless entry is a declared Codex identity (#135). Honoring it
@@ -2319,13 +2353,18 @@ class OAuthPoller: ObservableObject {
                 ))
                 continue
             }
+            if conflicts.contains(token) {
+                results.append(EnvImportResult(email: pair.email, success: false,
+                                               error: ClaudeSeat.IdentityError.conflictingBatchClaims.localizedDescription))
+                continue
+            }
             let (_, error) = await importClaudeToken(token, email: pair.email, batch: batch)
             results.append(EnvImportResult(email: pair.email, success: error == nil, error: error))
         }
         // Rolled Claude tokens (chezmoi / Loom pool) last, so a revoked key
         // still sitting in accounts.env cannot win, and the file is corrected
         // in the same pass.
-        return results + zaiResults + (await syncClaudeTokenFiles())
+        return results + zaiResults + (await syncClaudeTokenFiles(files, directories: directories, conflicts: conflicts))
     }
 
     // MARK: - Save Credential for Account

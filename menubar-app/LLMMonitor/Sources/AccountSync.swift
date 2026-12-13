@@ -13,11 +13,11 @@ import Foundation
 /// The exported bundle contains plaintext OAuth tokens — callers (see
 /// `AccountSyncCLI`) must treat it as a secret.
 enum AccountSync {
-    static let formatVersion = 1
+    static let legacyFormatVersion = 1
+    static let formatVersion = 2
 
     /// New optional fields (`provider`, `tokenExpiresAt`) decode as nil from a
-    /// pre-multi-provider bundle and resolve to Anthropic on import, so
-    /// `formatVersion` stays at 1 — old and new hosts still interoperate.
+    /// pre-multi-provider bundle and resolve to Anthropic on import.
     struct ExportedCredential: Codable {
         var label: String
         var source: String
@@ -61,6 +61,7 @@ enum AccountSync {
         /// narrower failure of not being *able* to — an unwritable or
         /// non-existent parent directory it could not create.
         case storeUnwritable(String, Error)
+        case unsupportedFormat(Int)
         case sqlite(Error)
 
         var errorDescription: String? {
@@ -69,6 +70,8 @@ enum AccountSync {
                 return "No database found at \(path)"
             case .storeUnwritable(let path, let error):
                 return "Could not create a database at \(path): \(error.localizedDescription)"
+            case .unsupportedFormat(let version):
+                return "Unsupported accounts bundle format \(version). Upgrade LLM Monitor and retry."
             case .sqlite(let error):
                 return "Database error: \(error.localizedDescription)"
             }
@@ -174,8 +177,11 @@ enum AccountSync {
             }
 
             let now = ISO8601DateFormatter().string(from: Date())
+            // Even one Claude account can carry a bare org ID that belongs
+            // to a different first seat on the receiving host.
+            let containsClaude = accounts.contains { AccountProvider(stored: $0.provider) == .anthropic }
             return ExportBundle(
-                formatVersion: formatVersion,
+                formatVersion: containsClaude ? formatVersion : legacyFormatVersion,
                 exportedAt: now,
                 sourceHost: ProcessInfo.processInfo.hostName,
                 accounts: accounts
@@ -255,6 +261,9 @@ enum AccountSync {
     /// on match so `usage_history` / `probe_snapshots` rows stay attached.
     @discardableResult
     static func importBundle(_ bundle: ExportBundle, dbPath: String = defaultDBPath) throws -> ImportSummary {
+        guard bundle.formatVersion == legacyFormatVersion || bundle.formatVersion == formatVersion else {
+            throw SyncError.unsupportedFormat(bundle.formatVersion)
+        }
         // A fresh worker has no store yet — that is the *normal* state of the
         // host an import is most needed on (#188). Creating it here is not a
         // new capability: `openDatabase` already opens read-write with
@@ -290,9 +299,18 @@ enum AccountSync {
             // database, and the upserts below write the provider columns.
             try UsageStore.applySchema(db)
             try db.execute("BEGIN IMMEDIATE")
+            let conflicts = conflictingClaudeTokens(in: bundle.accounts)
             var summary = ImportSummary()
             for account in bundle.accounts {
-                summary.outcomes.append(try importAccount(account, db: db))
+                let outcome: ImportOutcome
+                if AccountProvider(stored: account.provider) == .anthropic,
+                   account.credentials.contains(where: { $0.accessToken.map(conflicts.contains) == true }) {
+                    outcome = ImportOutcome(email: account.email, id: account.id, action: .rejectedIdentity(
+                        ClaudeSeat.IdentityError.conflictingBatchClaims.localizedDescription))
+                } else {
+                    outcome = try importAccount(account, db: db)
+                }
+                summary.outcomes.append(outcome)
             }
             try db.execute("COMMIT")
             return summary
@@ -301,6 +319,20 @@ enum AccountSync {
         } catch {
             throw SyncError.sqlite(error)
         }
+    }
+
+    private static func conflictingClaudeTokens(in accounts: [ExportedAccount]) -> Set<String> {
+        enum Seat: Hashable {
+            case named(org: String, email: String)
+            case unnamed(id: String)
+        }
+        let claims = accounts.filter { AccountProvider(stored: $0.provider) == .anthropic }.flatMap { account in
+            let seat = ClaudeSeat.normalizedEmail(account.email).map {
+                Seat.named(org: ClaudeSeat.org(of: account.id), email: $0)
+            } ?? .unnamed(id: account.id)
+            return account.credentials.compactMap { credential in credential.accessToken.map { ($0, seat) } }
+        }
+        return ClaudeSeat.conflictingTokens(in: claims)
     }
 
     private static func importAccount(_ account: ExportedAccount, db: Connection) throws -> ImportOutcome {
@@ -445,5 +477,36 @@ enum AccountSync {
         guard let incoming = incoming, let incomingDate = UsageRecord.parseISO(incoming) else { return true }
         guard let existing = existing, let existingDate = UsageRecord.parseISO(existing) else { return false }
         return existingDate >= incomingDate
+    }
+}
+
+extension AccountSync.ExportBundle {
+    private enum CodingKeys: String, CodingKey {
+        case formatVersion, exportedAt, sourceHost, accounts, seatAccounts
+
+        static func accountList(for version: Int) throws -> Self {
+            switch version {
+            case AccountSync.legacyFormatVersion: return .accounts
+            // Old decoders ignore the version number but require `accounts`.
+            case AccountSync.formatVersion: return .seatAccounts
+            default: throw AccountSync.SyncError.unsupportedFormat(version)
+            }
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        formatVersion = try values.decode(Int.self, forKey: .formatVersion)
+        exportedAt = try values.decode(String.self, forKey: .exportedAt)
+        sourceHost = try values.decode(String.self, forKey: .sourceHost)
+        accounts = try values.decode([AccountSync.ExportedAccount].self, forKey: .accountList(for: formatVersion))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(formatVersion, forKey: .formatVersion)
+        try values.encode(exportedAt, forKey: .exportedAt)
+        try values.encode(sourceHost, forKey: .sourceHost)
+        try values.encode(accounts, forKey: .accountList(for: formatVersion))
     }
 }

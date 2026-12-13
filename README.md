@@ -1250,6 +1250,9 @@ llm-monitor accounts import accounts.json
   When adding seats locally, the first keeps the organization ID. Additional
   seats use `<org>:seat-<sha256(normalized email)>`. The first seat can differ
   between hosts. Each host keeps its local IDs and readings on import.
+  Upgrade the receiving host before importing, pushing, or pulling a new
+  bundle that contains Claude accounts. These bundles require seat-aware
+  imports, and upgraded hosts can still read older backups.
   For z.ai, import matches
   by email and falls back to the account ID. An account is updated only
   when the imported record is newer. If an account's identity is ambiguous

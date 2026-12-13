@@ -9,6 +9,7 @@ enum ClaudeSeat {
     enum IdentityError: LocalizedError {
         case emailRequired
         case conflictingIdentity
+        case conflictingBatchClaims
         case selectionChanged
         case importChanged
 
@@ -18,6 +19,8 @@ enum ClaudeSeat {
                 return "This organization already has an account. Enter the seat’s email, or use Roll Token for the existing account."
             case .conflictingIdentity:
                 return "This token or email conflicts with an existing Claude seat. Check the seat and its email before importing."
+            case .conflictingBatchClaims:
+                return "Multiple Claude seats claim this token in the same import. Check the seat assignments and retry."
             case .selectionChanged:
                 return "This Claude seat or its credential changed. Close Roll Token and reopen it for the current seat."
             case .importChanged:
@@ -36,6 +39,18 @@ enum ClaudeSeat {
         guard let value = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !value.contains(separator), looksLikeEmailAddress(value) else { return nil }
         return value
+    }
+
+    /// Detect competing assignments before any one entry can claim the token.
+    static func conflictingTokens<Seat: Hashable>(in claims: [(token: String, seat: Seat)]) -> Set<String> {
+        var claimsByToken: [String: Seat] = [:]
+        var conflicts = Set<String>()
+        for (token, seat) in claims where !token.isEmpty {
+            if let prior = claimsByToken.updateValue(seat, forKey: token), prior != seat {
+                conflicts.insert(token)
+            }
+        }
+        return conflicts
     }
 
     /// Seat and credential identity at the start of a rotation.
