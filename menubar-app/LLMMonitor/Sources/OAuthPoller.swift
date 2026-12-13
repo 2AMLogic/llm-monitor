@@ -284,7 +284,17 @@ class OAuthPoller: ObservableObject {
         let token = token.filter { !$0.isWhitespace }
         guard !token.isEmpty else { return (nil, "Token is empty") }
 
-        if let selection, claudeRollSelection(for: selection.accountId) != selection {
+        // The API identifies the org after validation. Capture local seat
+        // ownership first so a concurrent rotation cannot be undone.
+        let initialSeats: [String: ClaudeSeat.Selection]
+        do {
+            let db = try openDatabase(dbPath, readonly: true)
+            initialSeats = try ClaudeSeat.selections(in: db, accountId: selection?.accountId)
+        } catch {
+            flog.error("addAccountWithToken: could not read Claude seats: \(error.localizedDescription)", category: fcat)
+            return (nil, "Could not read the Claude accounts")
+        }
+        if let selection, initialSeats[selection.accountId] != selection {
             return (nil, ClaudeSeat.IdentityError.selectionChanged.localizedDescription)
         }
 
@@ -307,14 +317,19 @@ class OAuthPoller: ObservableObject {
 
         guard !orgId.isEmpty else { return (nil, "Could not identify account from token") }
         do {
+            let expectedId = try selection?.accountId ?? ClaudeSeat.accountId(
+                org: orgId, email: email, existing: initialSeats.mapValues(\.email),
+                tokenMatches: ClaudeSeat.matchingToken(token, in: initialSeats))
+            let changed: ClaudeSeat.IdentityError = selection == nil ? .importChanged : .selectionChanged
             let accountId = try saveClaudeImport(token: token, email: email, source: "token", ping: ping) { db, accounts, tokenMatches in
-                if let selection,
-                   try ClaudeSeat.selections(in: db, accountId: selection.accountId)[selection.accountId] != selection {
-                    throw ClaudeSeat.IdentityError.selectionChanged
+                guard try ClaudeSeat.selections(in: db, accountId: expectedId)[expectedId] == initialSeats[expectedId] else {
+                    throw changed
                 }
-                return try ClaudeSeat.accountId(
+                let id = try ClaudeSeat.accountId(
                     org: orgId, email: email, existing: accounts,
                     tokenMatches: tokenMatches, selectedId: selection?.accountId)
+                guard id == expectedId else { throw changed }
+                return id
             }
             return (accountId, nil)
         } catch let error as ClaudeSeat.IdentityError {
@@ -933,12 +948,9 @@ class OAuthPoller: ObservableObject {
                         reportedOrg: org, fileEmail: file.email, existing: accounts,
                         tokenMatches: tokenMatches, verifiedOldId: source?.id
                     )
-                    let initialMatches = initialSeats.values.filter { seat in
-                        seat.credentials.contains { $0.token == file.token }
-                    }.map(\.accountId)
                     let initialTarget = try? ClaudeTokenFiles.resolveTarget(
                         reportedOrg: org, fileEmail: file.email, existing: initialSeats.mapValues(\.email),
-                        tokenMatches: Set(initialMatches), verifiedOldId: source?.id
+                        tokenMatches: ClaudeSeat.matchingToken(file.token, in: initialSeats), verifiedOldId: source?.id
                     )
                     guard target == initialTarget else { throw ClaudeTokenFiles.ChangedDuringSync(name: file.name) }
 

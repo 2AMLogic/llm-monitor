@@ -97,6 +97,8 @@ enum SelfTest {
         ("ClaudeTokenRetiredSeatData", { runClaudeSeatFixture(verifyRetiredSeatData) }),
         ("ClaudeTokenDelayedResponses", { runClaudeSeatFixture(verifyDelayedClaudeResponses) }),
         ("ClaudeTokenOverlappingSyncs", { runClaudeSeatFixture(verifyOverlappingClaudeSyncs) }),
+        ("ClaudeTokenConcurrentEnvImport", { runClaudeSeatFixture(verifyConcurrentClaudeEnvImport) }),
+        ("AccountSyncSkipsStaleUnnamedClaudeSeat", { runClaudeSeatFixture(verifyStaleUnnamedClaudeBundle) }),
         ("ClaudeTokenMembershipRotation", { runClaudeSeatFixture(verifyClaudeMembershipRotation) }),
         ("ClaudeTokenEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeEnvKeyOwnership) }),
         ("ClaudeTokenColdEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeColdEnvKeyOwnership) }),
@@ -2616,6 +2618,117 @@ enum SelfTest {
             expectEqual(try db.scalar("SELECT COUNT(*) FROM probe_snapshots") as? Int64,
                         newCredential ? 2 : 1, "\(change): discarded responses add no snapshots")
         }
+    }
+
+    private static func verifyConcurrentClaudeEnvImport(in dir: URL, session: URLSession) async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DelayedClaudeSeatProtocol.self]
+        let delayed = URLSession(configuration: config)
+        defer {
+            DelayedClaudeSeatProtocol.beforeResponse = nil
+            delayed.invalidateAndCancel()
+        }
+        let path = dir.appendingPathComponent("usage.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let app = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let importer = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: delayed))
+        let old = ClaudeSeatFixtureProtocol.token("a")
+        let rotated = ClaudeSeatFixtureProtocol.token("rotated-a")
+        let siblingToken = ClaudeSeatFixtureProtocol.token("b")
+        let original = await app.addAccountWithToken(old, email: "a@example.test")
+        let sibling = await app.addAccountWithToken(siblingToken, email: "b@example.test")
+        guard let originalId = original.orgId, let siblingId = sibling.orgId, originalId != siblingId else {
+            expect(false, "seed two distinct seats before the env import")
+            return
+        }
+
+        let env = dir.appendingPathComponent("accounts.env")
+        let originalEnv = "ACCOUNT_EMAIL_1=a@example.test\nACCOUNT_KEY_1=\(old)\n"
+        try originalEnv.write(to: env, atomically: true, encoding: .utf8)
+        let tokens = dir.appendingPathComponent("tokens")
+        try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: true)
+        let tokenFile = tokens.appendingPathComponent("a.token")
+        try rotated.write(to: tokenFile, atomically: true, encoding: .utf8)
+        try #"{"accounts":[{"file":"a.token","email":"a@example.test"}]}"#.write(
+            to: tokens.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+
+        DelayedClaudeSeatProtocol.beforeResponse = {
+            let result = await app.syncClaudeTokenFiles(directories: [tokens.path])
+            expectEqual(result.first?.success, true, "file sync commits the rotation while env validation waits")
+        }
+        let results = await importer.importFromEnvFile(url: env)
+        expectEqual(results.first?.success, false, "the stale env import reports that its result was discarded")
+        expectEqual(results.first?.error, ClaudeSeat.IdentityError.importChanged.localizedDescription,
+                    "the env import asks for the current token after a concurrent rotation")
+        expectEqual(app.currentToken(for: originalId), rotated, "the env import preserves the rotated credential")
+        expectEqual(app.currentToken(for: siblingId), siblingToken, "the other seat keeps its own credential")
+        expectEqual(try String(contentsOf: env, encoding: .utf8), originalEnv.replacingOccurrences(of: old, with: rotated),
+                    "accounts.env keeps the rotated key")
+        expectEqual(try String(contentsOf: tokenFile, encoding: .utf8), rotated, "the source file keeps the rotated key")
+        let db = try openDatabase(path)
+        let history = try db.prepare("""
+            SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
+            """)
+        expectEqual(history.bind(originalId).map { $0.compactMap { $0 as? Double } }, [[10, 20], [80, 90]],
+                    "the stale env import adds no reading to the rotated seat")
+        expectEqual(history.bind(siblingId).map { $0.compactMap { $0 as? Double } }, [[80, 90]],
+                    "the sibling retains its own reading")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM probe_snapshots WHERE account_id = ?", originalId) as? Int64, 2,
+                    "the stale env import adds no probe snapshot")
+    }
+
+    private static func verifyStaleUnnamedClaudeBundle(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let currentToken = ClaudeSeatFixtureProtocol.token("b")
+        let existing = await poller.addAccountWithToken(currentToken)
+        guard let id = existing.orgId else {
+            expect(false, "seed the unnamed seat in the destination")
+            return
+        }
+        let localDate = "2026-12-10T00:00:00Z"
+        try db.run("UPDATE accounts SET last_updated = ? WHERE id = ?", localDate, id)
+
+        let otherId = "org-other"
+        let otherToken = ClaudeSeatFixtureProtocol.token("other-org")
+        let staleDate = "2026-12-01T00:00:00Z"
+        var bundle = try AccountSync.exportBundle(dbPath: path)
+        guard var stale = bundle.accounts.first, !stale.credentials.isEmpty else {
+            expect(false, "export the unnamed seat with its credential")
+            return
+        }
+        stale.lastUpdated = staleDate
+        stale.credentials[0].accessToken = ClaudeSeatFixtureProtocol.token("a")
+        var unrelated = stale
+        unrelated.id = otherId
+        unrelated.email = "other@example.test"
+        unrelated.credentials[0].accessToken = otherToken
+        bundle.accounts = [unrelated, stale]
+
+        let result = try AccountSync.importBundle(bundle, dbPath: path)
+        expectEqual(result.created, 1, "the unrelated account imports")
+        expectEqual(result.skipped, 1, "the older unnamed seat is skipped")
+        expectEqual(poller.currentToken(for: id), currentToken, "the unnamed seat retains its current credential")
+        expectEqual(poller.currentToken(for: otherId), otherToken, "the unrelated credential is committed")
+        expectEqual(try db.scalar("SELECT email FROM accounts WHERE id = ?", id) as? String, nil,
+                    "the original seat remains unnamed")
+        expectEqual(try db.scalar("SELECT last_updated FROM accounts WHERE id = ?", id) as? String, localDate,
+                    "the original timestamp is preserved")
+        expectEqual(try db.scalar("SELECT session_percent FROM usage_history WHERE account_id = ?", id) as? Double, 80,
+                    "the original seat retains its history")
+
+        stale.lastUpdated = "2026-12-11T00:00:00Z"
+        bundle.accounts = [stale]
+        do {
+            _ = try AccountSync.importBundle(bundle, dbPath: path)
+            expect(false, "a newer bundle still needs the unnamed seat's identity before writing")
+        } catch {
+            expect(error.localizedDescription.contains(ClaudeSeat.IdentityError.emailRequired.localizedDescription),
+                   "the newer bundle reports the missing seat email")
+        }
+        expectEqual(poller.currentToken(for: id), currentToken, "the newer ambiguous bundle leaves the credential intact")
     }
 
     private static func runClaudeSeatFixture(_ verify: @escaping @MainActor (URL, URLSession) async throws -> Void) {

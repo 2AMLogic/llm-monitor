@@ -10,6 +10,7 @@ enum ClaudeSeat {
         case emailRequired
         case conflictingIdentity
         case selectionChanged
+        case importChanged
 
         var errorDescription: String? {
             switch self {
@@ -19,6 +20,8 @@ enum ClaudeSeat {
                 return "This token or email conflicts with an existing Claude seat. Check the seat and its email before importing."
             case .selectionChanged:
                 return "This Claude seat or its credential changed. Close Roll Token and reopen it for the current seat."
+            case .importChanged:
+                return "The Claude seat or its credential changed during validation. Retry with the current token."
             }
         }
     }
@@ -70,6 +73,12 @@ enum ClaudeSeat {
             }
         }
         return selections
+    }
+
+    static func matchingToken(_ token: String, in selections: [String: Selection]) -> Set<String> {
+        Set(selections.values.filter { seat in
+            seat.credentials.contains { $0.token == token }
+        }.map(\.accountId))
     }
 
     /// Local Claude seats, optionally restricted to those holding a particular credential.

@@ -300,9 +300,21 @@ enum AccountSync {
                 for token in Set(account.credentials.compactMap(\.accessToken)) where !token.isEmpty {
                     matches.formUnion(try ClaudeSeat.stored(in: db, matchingToken: token).keys)
                 }
-                targetId = try ClaudeSeat.accountId(
-                    org: ClaudeSeat.org(of: account.id), email: email, existing: ClaudeSeat.stored(in: db),
-                    tokenMatches: matches, importedId: account.id)
+                let org = ClaudeSeat.org(of: account.id)
+                let seats = try ClaudeSeat.stored(in: db)
+                do {
+                    targetId = try ClaudeSeat.accountId(
+                        org: org, email: email, existing: seats, tokenMatches: matches, importedId: account.id)
+                } catch ClaudeSeat.IdentityError.emailRequired {
+                    // An older unnamed record can be ignored without trusting
+                    // a host-local org ID enough to assign its credential.
+                    guard account.id == org, let localEmail = seats[org], ClaudeSeat.normalizedEmail(localEmail) == nil,
+                          isLocalAuthoritative(try db.scalar("SELECT last_updated FROM accounts WHERE id = ?", org) as? String,
+                                               incoming: account.lastUpdated) else {
+                        throw ClaudeSeat.IdentityError.emailRequired
+                    }
+                    return ImportOutcome(email: email, id: org, action: .skippedNewer)
+                }
             }
         } else if let email, !email.isEmpty {
             targetId = try db.scalar("""
