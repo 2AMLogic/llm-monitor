@@ -184,13 +184,15 @@ enum PasteReplacement {
             providersInPaste.remove(.anthropic)
         }
         let importedIds = Set(results.compactMap(\.accountId))
-        // For other providers a failed entry still protects its listed email.
-        let unresolvedEmails = Dictionary(grouping: results.filter { $0.accountId == nil }, by: \.provider)
+        // A Codex declaration identifies homes by email and can match several
+        // registrations. Keep them all, even if the lookup returned one ID.
+        let emailProtected = results.filter { $0.accountId == nil || ($0.provider == .openai && $0.identityOnly) }
+        let protectedEmails = Dictionary(grouping: emailProtected, by: \.provider)
             .mapValues { Set($0.map { $0.email.lowercased() }) }
         return accounts.filter { account in
             guard account.scope != .personal, providersInPaste.contains(account.provider),
                   !importedIds.contains(account.id) else { return false }
-            return unresolvedEmails[account.provider]?.contains((account.email ?? "").lowercased()) != true
+            return protectedEmails[account.provider]?.contains((account.email ?? "").lowercased()) != true
         }
     }
 
@@ -217,7 +219,7 @@ enum PasteReplacement {
 @MainActor
 class OAuthPoller: ObservableObject {
     private let apiClient: AnthropicAPIClient
-    private let openAIClient = OpenAIAPIClient()
+    private let openAIClient: OpenAIAPIClient
     private let zaiClient = ZaiAPIClient()
     /// Claude rows whose org-id drift has been logged this process, so the
     /// warning is written once, not every poll.
@@ -243,9 +245,11 @@ class OAuthPoller: ObservableObject {
     /// only safe one: `homeDirectoryForCurrentUser` ignores a `HOME` override on
     /// macOS, so redirecting via the environment silently hits the live store
     /// (issue #16).
-    init(dbPath: String? = nil, apiClient: AnthropicAPIClient = AnthropicAPIClient()) {
+    init(dbPath: String? = nil, apiClient: AnthropicAPIClient = AnthropicAPIClient(),
+         openAIClient: OpenAIAPIClient = OpenAIAPIClient()) {
         self.dbPath = dbPath ?? AppPaths.databasePath
         self.apiClient = apiClient
+        self.openAIClient = openAIClient
     }
 
     // MARK: - Add Account with Token

@@ -84,26 +84,29 @@ enum ClaudeTokenFiles {
 
     /// `name → email` from every directory's `index.json` (Loom pool shape:
     /// `{"accounts":[{"name":…,"file":…,"email":…}]}`). Earlier directories
-    /// win on conflict.
+    /// win on conflict. Within each index, filenames take precedence over aliases.
     static func emailIndex(directories: [String]) -> [String: String] {
-        var map: [String: String] = [:]
+        var emails: [String: String] = [:]
         for dir in directories {
             let path = (dir as NSString).appendingPathComponent("index.json")
             guard let data = FileManager.default.contents(atPath: path),
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let accounts = root["accounts"] as? [[String: Any]] else { continue }
+            var aliases: [String: String] = [:]
             for entry in accounts {
                 guard let email = (entry["email"] as? String)?.trimmingCharacters(in: .whitespaces),
                       email.contains("@") else { continue }
-                var keys: [String] = []
-                if let name = entry["name"] as? String { keys.append(name) }
-                if let file = entry["file"] as? String, file.hasSuffix(".token") {
-                    keys.append(String(file.dropLast(".token".count)))
+                if let name = entry["name"] as? String, aliases[name] == nil {
+                    aliases[name] = email
                 }
-                for key in keys where map[key] == nil { map[key] = email }
+                if let file = entry["file"] as? String, file.hasSuffix(".token") {
+                    let stem = String(file.dropLast(".token".count))
+                    if emails[stem] == nil { emails[stem] = email }
+                }
             }
+            emails.merge(aliases) { existing, _ in existing }
         }
-        return map
+        return emails
     }
 
     /// Every usable `<name>.token` across `directories`, first directory

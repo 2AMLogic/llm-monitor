@@ -90,11 +90,13 @@ enum SelfTest {
         ("CodexQuotaContainerReleaseDigest", { testCodexQuotaContainerReleaseDigest() }),
         ("CodexListSnapshotSummary", { testCodexListSnapshotSummary() }),
         ("ClaudeTokenFileScanning", { testClaudeTokenFileScanning() }),
+        ("ClaudeTokenFileAliasCollision", { runClaudeSeatFixture(verifyClaudeTokenFileAliasCollision) }),
         ("ClaudeTokenTargetAndAccountsEnv", { testClaudeTokenTargetAndAccountsEnv() }),
         ("ClaudeTokenSeatImports", { runClaudeSeatFixture(verifyClaudeSeatImports) }),
         ("ClaudeTokenClipboardSeats", { runClaudeSeatFixture(verifyClaudeClipboardSeats) }),
         ("ClaudeTokenSeatAwareClipboardFormat", { runClaudeSeatFixture(verifySeatAwareClipboardFormat) }),
         ("ClaudeTokenPasteReplacement", { runClaudeSeatFixture(verifyClaudePasteReplacement) }),
+        ("CodexPasteKeepsSharedEmailHomes", { runClaudeSeatFixture(verifyCodexPasteKeepsSharedEmailHomes) }),
         ("ClaudeTokenPasteKeepsSeatAtIndex100", { runClaudeSeatFixture(verifyPasteKeepsSeatAtIndex100) }),
         ("ClaudeTokenRetiredSeatData", { runClaudeSeatFixture(verifyRetiredSeatData) }),
         ("ClaudeTokenDelayedResponses", { runClaudeSeatFixture(verifyDelayedClaudeResponses) }),
@@ -2270,7 +2272,7 @@ enum SelfTest {
     /// identity value replaced by a fixture string. Deliberately includes the
     /// two findings that broke the static-analysis hypothesis: a **weekly**
     /// `primary_window` and a **null** `secondary_window`.
-    private static let openAIUsageFixture = """
+    private nonisolated static let openAIUsageFixture = """
     {
       "user_id": "user-fixture",
       "account_id": "acct-fixture",
@@ -2364,6 +2366,10 @@ enum SelfTest {
             expectEqual(files.first?.token, fakeClaudeToken("new"), "the chezmoi copy wins over the pool's for the same name")
             expectEqual(files.first?.email, "agent-1@example.com", "the pool index supplies the email for a chezmoi file too")
             expectEqual(files.last?.token, fakeClaudeToken("18"), "whitespace around a token is stripped")
+
+            put(chezmoi, "index.json", #"{"accounts":[{"name":"agent1-2amlogic","email":"local@example.com"}]}"#)
+            expectEqual(ClaudeTokenFiles.scan(directories: [chezmoi, pool]).first?.email, "local@example.com",
+                        "the higher-priority copy keeps its own index's name-only assignment")
 
             expectEqual(ClaudeTokenFiles.directories(environment: ["LLM_MONITOR_CLAUDE_TOKEN_DIRS": "/a:/b"]), ["/a", "/b"],
                         "LLM_MONITOR_CLAUDE_TOKEN_DIRS replaces the default list")
@@ -2485,7 +2491,8 @@ enum SelfTest {
                 "anthropic-ratelimit-unified-7d-utilization": isFirstSeat ? "0.2" : "0.9",
             ])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data("{}".utf8))
+            let body = url == OpenAIAPIClient.usageURL ? SelfTest.openAIUsageFixture : "{}"
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
             client?.urlProtocolDidFinishLoading(self)
         }
 
@@ -3344,6 +3351,37 @@ enum SelfTest {
         }
     }
 
+    private static func verifyClaudeTokenFileAliasCollision(in dir: URL, session: URLSession) async throws {
+        let alice = #"{"name":"blue","file":"alice.token","email":"a@example.test"}"#
+        let bob = #"{"name":"second","file":"blue.token","email":"b@example.test"}"#
+        let tokenA = ClaudeSeatFixtureProtocol.token("a")
+        let tokenB = ClaudeSeatFixtureProtocol.token("b")
+        try tokenA.write(to: dir.appendingPathComponent("alice.token"), atomically: true, encoding: .utf8)
+        try tokenB.write(to: dir.appendingPathComponent("blue.token"), atomically: true, encoding: .utf8)
+
+        for (order, entries) in [[alice, bob], [bob, alice]].enumerated() {
+            let index = #"{"accounts":[\#(entries.joined(separator: ","))]}"#
+            try index.write(to: dir.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+            let path = dir.appendingPathComponent("order-\(order).db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let results = await poller.syncClaudeTokenFiles(directories: [dir.path])
+            expectEqual(results.map(\.success), [true, true], "both indexed files import in order \(order)")
+            let db = try openDatabase(path, readonly: true)
+            let history = try db.prepare("""
+                SELECT a.email, c.access_token, h.session_percent, h.weekly_all_percent
+                FROM accounts a JOIN oauth_credentials c ON c.account_id = a.id
+                JOIN usage_history h ON h.account_id = a.id ORDER BY a.email, h.id
+                """)
+            let rows = Array(history)
+            expectEqual(rows.compactMap { $0[0] as? String }, ["a@example.test", "b@example.test"],
+                        "each indexed seat owns one reading in order \(order)")
+            expectEqual(rows.compactMap { $0[1] as? String }, [tokenA, tokenB], "each seat keeps its file's credential")
+            expectEqual(rows.map { $0.compactMap { $0 as? Double } }, [[10, 20], [80, 90]],
+                        "each seat keeps only its own session and weekly usage")
+        }
+    }
+
     private static func verifyClaudeSeatImports(in dir: URL, session: URLSession) async throws {
         let dbPath = dir.appendingPathComponent("usage.db").path
         UsageStore(dbPath: dbPath).ensureDatabase()
@@ -3551,6 +3589,39 @@ enum SelfTest {
                     "A's history contains only A's usage")
         expectEqual(history.bind(idB).map { $0.compactMap { $0 as? Double } }, [[80, 90]],
                     "B's history contains only B's usage")
+    }
+
+    private static func verifyCodexPasteKeepsSharedEmailHomes(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        let store = UsageStore(dbPath: path)
+        store.ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, openAIClient: OpenAIAPIClient(session: session))
+        let labels = ["blue", "green"]
+        for (i, label) in labels.enumerated() {
+            poller.saveCodexHomeAccount(accountId: label, email: "shared@example.test", plan: "pro",
+                                        codexHome: dir.appendingPathComponent(".codex-" + label).path)
+            try db.run("INSERT INTO usage_history (account_id, timestamp, session_percent) VALUES (?, ?, ?)",
+                       label, "2026-06-01T00:00:00Z", Double(i + 1))
+        }
+        let added = await poller.addOpenAIAccount(accessToken: "fixture-access-token")
+        expectEqual(added.accountId, "acct-fixture", "a credentialed OpenAI account shares the export")
+        guard let export = poller.exportAccountsEnv() else {
+            expect(false, "Copy emits the Codex homes and credential")
+            return
+        }
+        expectEqual(poller.parseAccountPairs(export.env).compactMap { $0.token == nil ? $0.homeLabel : nil },
+                    labels, "Copy includes each registered home label")
+        let results = await poller.importFromEnvString(export.env)
+        expectEqual(results.map(\.success), [true, true, true], "Paste accepts all three exported OpenAI entries")
+        expectEqual(PasteReplacement.removeOmittedAccounts(from: store, results: results), 0,
+                    "Paste preserves every listed home when its email is shared")
+        for (i, label) in labels.enumerated() {
+            expectEqual(try db.scalar("SELECT codex_home FROM accounts WHERE id = ?", label) as? String,
+                        dir.appendingPathComponent(".codex-" + label).path, "\(label) keeps its registration")
+            expectEqual(try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ?")
+                .bind(label).compactMap { $0[0] as? Double }, [Double(i + 1)], "\(label) keeps its own history")
+        }
     }
 
     private static func verifyClaudePasteReplacement(in dir: URL, session: URLSession) async throws {
