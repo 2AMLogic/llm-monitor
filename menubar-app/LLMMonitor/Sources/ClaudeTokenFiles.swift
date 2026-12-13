@@ -26,9 +26,9 @@ import Foundation
 ///
 /// ### Identity
 ///
-/// The token reports its organization. The pool’s `index.json`
-/// (`accounts[].file` → `accounts[].email`) names the seat and can identify
-/// an existing row whose stored org is wrong.
+/// The token reports its organization. Its directory’s `index.json`
+/// names the seat and can identify an existing row whose stored org is wrong.
+/// An unindexed copy can get its seat email from another directory’s index.
 ///
 /// **No token is ever logged or printed** — only file names and org-id
 /// prefixes.
@@ -37,7 +37,7 @@ import Foundation
 struct ClaudeTokenFile: Equatable {
     /// File stem, e.g. `agent18-2amlogic`.
     let name: String
-    /// From the pool index, when the name is listed there.
+    /// From the selected file's directory index or another index with a matching entry.
     let email: String?
     let token: String
 }
@@ -82,48 +82,47 @@ enum ClaudeTokenFiles {
         return (try? String(contentsOfFile: path, encoding: .utf8)).flatMap(parseToken)
     }
 
-    /// `name → email` from every directory's `index.json` (Loom pool shape:
-    /// `{"accounts":[{"name":…,"file":…,"email":…}]}`). Earlier directories
-    /// win on conflict. Within each index, filenames take precedence over aliases.
-    static func emailIndex(directories: [String]) -> [String: String] {
+    /// Within a directory's index, explicit filenames take precedence over aliases.
+    private static func emailIndex(in directory: String) -> [String: String] {
+        let path = (directory as NSString).appendingPathComponent("index.json")
+        guard let data = FileManager.default.contents(atPath: path),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let accounts = root["accounts"] as? [[String: Any]] else { return [:] }
+
         var emails: [String: String] = [:]
-        for dir in directories {
-            let path = (dir as NSString).appendingPathComponent("index.json")
-            guard let data = FileManager.default.contents(atPath: path),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let accounts = root["accounts"] as? [[String: Any]] else { continue }
-            var aliases: [String: String] = [:]
-            for entry in accounts {
-                guard let email = (entry["email"] as? String)?.trimmingCharacters(in: .whitespaces),
-                      email.contains("@") else { continue }
-                if let name = entry["name"] as? String, aliases[name] == nil {
-                    aliases[name] = email
-                }
-                if let file = entry["file"] as? String, file.hasSuffix(".token") {
-                    let stem = String(file.dropLast(".token".count))
-                    if emails[stem] == nil { emails[stem] = email }
-                }
+        var aliases: [String: String] = [:]
+        for entry in accounts {
+            guard let email = (entry["email"] as? String)?.trimmingCharacters(in: .whitespaces),
+                  email.contains("@") else { continue }
+            if let name = entry["name"] as? String, aliases[name] == nil {
+                aliases[name] = email
             }
-            emails.merge(aliases) { existing, _ in existing }
+            if let file = entry["file"] as? String, file.hasSuffix(".token") {
+                let stem = String(file.dropLast(".token".count))
+                if emails[stem] == nil { emails[stem] = email }
+            }
         }
+        emails.merge(aliases) { existing, _ in existing }
         return emails
     }
 
     /// Every usable `<name>.token` across `directories`, first directory
     /// winning per name, sorted by name. Hidden files and unreadable or
-    /// malformed files are skipped.
+    /// malformed files are skipped. An unindexed copy uses the first matching
+    /// index in directory order.
     static func scan(directories: [String] = directories()) -> [ClaudeTokenFile] {
-        let emails = emailIndex(directories: directories)
+        let indexes = directories.map { emailIndex(in: $0) }
         var seen = Set<String>()
         var files: [ClaudeTokenFile] = []
-        for dir in directories {
+        for (dir, emails) in zip(directories, indexes) {
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
             for entry in names.sorted() where entry.hasSuffix(".token") && !entry.hasPrefix(".") {
                 let name = String(entry.dropLast(".token".count))
                 guard !name.isEmpty, !seen.contains(name) else { continue }
                 guard let token = readToken(named: name, in: dir) else { continue }
                 seen.insert(name)
-                files.append(ClaudeTokenFile(name: name, email: emails[name], token: token))
+                let email = emails[name] ?? indexes.lazy.compactMap { $0[name] }.first
+                files.append(ClaudeTokenFile(name: name, email: email, token: token))
             }
         }
         return files.sorted { $0.name < $1.name }

@@ -3356,17 +3356,18 @@ enum SelfTest {
         let bob = #"{"name":"second","file":"blue.token","email":"b@example.test"}"#
         let tokenA = ClaudeSeatFixtureProtocol.token("a")
         let tokenB = ClaudeSeatFixtureProtocol.token("b")
-        try tokenA.write(to: dir.appendingPathComponent("alice.token"), atomically: true, encoding: .utf8)
-        try tokenB.write(to: dir.appendingPathComponent("blue.token"), atomically: true, encoding: .utf8)
 
-        for (order, entries) in [[alice, bob], [bob, alice]].enumerated() {
+        func writeIndex(_ entries: [String], in directory: URL) throws {
             let index = #"{"accounts":[\#(entries.joined(separator: ","))]}"#
-            try index.write(to: dir.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
-            let path = dir.appendingPathComponent("order-\(order).db").path
+            try index.write(to: directory.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+        }
+
+        func verifySync(_ directories: [URL], scenario: String) async throws {
+            let path = dir.appendingPathComponent("\(scenario).db").path
             UsageStore(dbPath: path).ensureDatabase()
             let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
-            let results = await poller.syncClaudeTokenFiles(directories: [dir.path])
-            expectEqual(results.map(\.success), [true, true], "both indexed files import in order \(order)")
+            let results = await poller.syncClaudeTokenFiles(directories: directories.map(\.path))
+            expectEqual(results.map(\.success), [true, true], "both indexed files import (\(scenario))")
             let db = try openDatabase(path, readonly: true)
             let history = try db.prepare("""
                 SELECT a.email, c.access_token, h.session_percent, h.weekly_all_percent
@@ -3375,11 +3376,31 @@ enum SelfTest {
                 """)
             let rows = Array(history)
             expectEqual(rows.compactMap { $0[0] as? String }, ["a@example.test", "b@example.test"],
-                        "each indexed seat owns one reading in order \(order)")
-            expectEqual(rows.compactMap { $0[1] as? String }, [tokenA, tokenB], "each seat keeps its file's credential")
+                        "each indexed seat owns one reading (\(scenario))")
+            expectEqual(rows.compactMap { $0[1] as? String }, [tokenA, tokenB],
+                        "each seat keeps its file's credential (\(scenario))")
             expectEqual(rows.map { $0.compactMap { $0 as? Double } }, [[10, 20], [80, 90]],
-                        "each seat keeps only its own session and weekly usage")
+                        "each seat keeps only its own session and weekly usage (\(scenario))")
         }
+
+        try tokenA.write(to: dir.appendingPathComponent("alice.token"), atomically: true, encoding: .utf8)
+        try tokenB.write(to: dir.appendingPathComponent("blue.token"), atomically: true, encoding: .utf8)
+        for (order, entries) in [[alice, bob], [bob, alice]].enumerated() {
+            try writeIndex(entries, in: dir)
+            try await verifySync([dir], scenario: "index-order-\(order)")
+        }
+
+        let aliceDirectory = dir.appendingPathComponent("alice")
+        let bobDirectory = dir.appendingPathComponent("bob")
+        for directory in [aliceDirectory, bobDirectory] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+        try tokenA.write(to: aliceDirectory.appendingPathComponent("alice.token"), atomically: true, encoding: .utf8)
+        try tokenB.write(to: bobDirectory.appendingPathComponent("blue.token"), atomically: true, encoding: .utf8)
+        try writeIndex([alice], in: aliceDirectory)
+        try writeIndex([bob], in: bobDirectory)
+        try await verifySync([aliceDirectory, bobDirectory], scenario: "alice-directory-first")
+        try await verifySync([bobDirectory, aliceDirectory], scenario: "bob-directory-first")
     }
 
     private static func verifyClaudeSeatImports(in dir: URL, session: URLSession) async throws {

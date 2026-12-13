@@ -1445,8 +1445,10 @@ creates or owns them.
 chezmoi on operator Macs), then the Loom shared pool, `~/.loom/tokens`. When
 both hold the same `<name>.token`, the first directory wins. A file is
 `<name>.token` holding a single `sk-ant-…` token; whitespace anywhere in it is
-stripped, and hidden or malformed files are skipped. The pool's `index.json`
-(`accounts[].name`/`file` → `email`), if present, supplies each name's email.
+stripped, and hidden or malformed files are skipped. The selected file's
+directory supplies its email from `index.json` (`accounts[].file` takes
+precedence over `accounts[].name`). For an unindexed copy, the app uses the
+first matching index entry in directory order.
 
 **Overrides.**
 
