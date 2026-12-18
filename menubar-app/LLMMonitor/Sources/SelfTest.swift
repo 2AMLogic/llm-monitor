@@ -92,6 +92,7 @@ enum SelfTest {
         ("ClaudeTokenFileScanning", { testClaudeTokenFileScanning() }),
         ("ClaudeTokenFileAliasCollision", { runClaudeSeatFixture(verifyClaudeTokenFileAliasCollision) }),
         ("ClaudeTokenTargetAndAccountsEnv", { testClaudeTokenTargetAndAccountsEnv() }),
+        ("ClaudeTokenEnvEntryRecoveryRules", { testClaudeEnvEntryRecoveryRules() }),
         ("ClaudeTokenSeatImports", { runClaudeSeatFixture(verifyClaudeSeatImports) }),
         ("ClaudeTokenClipboardSeats", { runClaudeSeatFixture(verifyClaudeClipboardSeats) }),
         ("ClaudeTokenSeatAwareClipboardFormat", { runClaudeSeatFixture(verifySeatAwareClipboardFormat) }),
@@ -121,6 +122,9 @@ enum SelfTest {
         ("ClaudeTokenEnvOnlyMembership", { runClaudeSeatFixture(verifyClaudeEnvOnlyMembership) }),
         ("ClaudeTokenColdEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeColdEnvKeyOwnership) }),
         ("ClaudeTokenRepairWithSibling", { runClaudeSeatFixture(verifyClaudeRepairWithSibling) }),
+        ("ClaudeTokenEnvEntryReconcile", { runClaudeSeatFixture(verifyClaudeEnvEntryReconcile) }),
+        ("ClaudeTokenEnvEntryReconcileAmbiguous", { runClaudeSeatFixture(verifyClaudeEnvEntryReconcileAmbiguous) }),
+        ("ClaudeTokenEnvEntryReconcileUnverified", { runClaudeSeatFixture(verifyClaudeEnvEntryReconcileUnverified) }),
         ("ClaudeAccountRekey", { testClaudeAccountRekey() }),
         // The macOS-only ProviderColumnVisibility entry is spliced in here by
         // `suite` below (an `#if` cannot sit inside an array literal).
@@ -2469,6 +2473,111 @@ enum SelfTest {
         expect(matchingLabel.distinctClaudeSeatEmail == nil, "an equivalent label already identifies the seat")
     }
 
+    /// #420: an env entry that missed a rotation no longer holds the verified
+    /// previous key, so the ordinary rule preserves it forever. Recovery names
+    /// one `(file, index)` instead, and must refuse everything that is not the
+    /// seat's own stale key.
+    private static func testClaudeEnvEntryRecoveryRules() {
+        let k1 = fakeClaudeToken("k1"), k3 = fakeClaudeToken("k3")
+        let sibling = fakeClaudeToken("sibling")
+        let master = ClaudeTokenFiles.EnvEntryRef.masterFile
+        let env = """
+            # header comment
+            ACCOUNT_EMAIL_3=B@Example.Test
+            ACCOUNT_KEY_3=\(k1)
+            ACCOUNT_SEAT_EMAIL_4=b@example.test
+            ACCOUNT_KEY_4=\(sibling)
+            ACCOUNT_EMAIL_5=b@example.test
+            ACCOUNT_KEY_5=\(k3)
+            ACCOUNT_EMAIL_6=b@example.test
+            ACCOUNT_PROVIDER_6=zai
+            ACCOUNT_KEY_6=zai-key
+            ACCOUNT_EMAIL_7=c@example.test
+            ACCOUNT_KEY_7=\(k1)
+            ACCOUNT_EMAIL_8=b@example.test
+            ACCOUNT_EMAIL_9=b@example.test
+            ACCOUNT_KEY_9=
+            """
+        let recovery = ClaudeTokenFiles.Recovery(email: "b@example.test", key: k3, otherSeatKeys: [sibling])
+
+        func ref(_ index: String) -> ClaudeTokenFiles.EnvEntryRef { .init(file: master, index: index) }
+        let entries = ClaudeTokenFiles.seatEntries(in: env, file: master, recovery: recovery)
+        expectEqual(entries.map(\.entry.index), ["3", "4", "5"],
+                    "the seat's credential entries are listed in index order, whatever their email field")
+        expectEqual(entries.map(\.state), [.unverified, .otherSeat, .current],
+                    "each entry is classified by the key it holds")
+        expectEqual(entries.map(\.key), [k1, sibling, k3], "each listed entry carries the key it holds")
+        expectEqual(ClaudeTokenFiles.entryState(in: env, at: ref("6"), recovery: recovery), nil,
+                    "another provider's entry sharing the email is never the seat's")
+        expectEqual(ClaudeTokenFiles.entryState(in: env, at: ref("7"), recovery: recovery), nil,
+                    "another email's entry holding the same stale key is not the seat's")
+        expectEqual(ClaudeTokenFiles.entryState(in: env, at: ref("8"), recovery: recovery), .keyless,
+                    "an Anthropic entry with no key line is not a credential entry")
+        expectEqual(ClaudeTokenFiles.entryState(in: env, at: ref("9"), recovery: recovery), .keyless,
+                    "an Anthropic entry with an empty key is not a credential entry")
+        expectEqual(ClaudeTokenFiles.entryState(in: env, at: ref("10"), recovery: recovery), nil,
+                    "an index the file does not have is nobody's entry")
+
+        func entryRecoveryError(_ index: String) -> ClaudeTokenFiles.RecoveryError? {
+            do {
+                _ = try ClaudeTokenFiles.recoverAccountsEnvEntry(in: env, at: ref(index), recovery: recovery)
+                return nil
+            } catch let error as ClaudeTokenFiles.RecoveryError {
+                return error
+            } catch {
+                return nil
+            }
+        }
+        expectEqual(try? ClaudeTokenFiles.recoverAccountsEnvEntry(in: env, at: ref("3"), recovery: recovery),
+                    env.replacingOccurrences(of: "ACCOUNT_KEY_3=\(k1)", with: "ACCOUNT_KEY_3=\(k3)"),
+                    "recovery rewrites only the selected key line")
+        expectEqual(try? ClaudeTokenFiles.recoverAccountsEnvEntry(in: env, at: ref("5"), recovery: recovery), env,
+                    "an entry that already holds the current key is returned as is")
+        expectEqual(entryRecoveryError("4"), .anotherSeatKey(ref("4")), "an entry holding another seat's key is refused")
+        expectEqual(entryRecoveryError("6"), .notSeatEntry(ref("6")), "another provider's entry is refused")
+        expectEqual(entryRecoveryError("7"), .notSeatEntry(ref("7")), "another email's entry is refused")
+        expectEqual(entryRecoveryError("8"), .noKey(ref("8")), "an entry with no key line is refused")
+        expectEqual(entryRecoveryError("9"), .noKey(ref("9")), "an entry with an empty key is refused")
+        expectEqual(entryRecoveryError("10"), .notSeatEntry(ref("10")), "a missing index is refused")
+
+        let seats: [String: String?] = ["org-team": "a@example.test", "org-team:seat-b": " B@Example.Test ",
+                                        "org-other": "b@example.test", "org-plain": nil]
+        func seatError(_ selector: String) -> ClaudeTokenFiles.RecoveryError? {
+            do {
+                _ = try ClaudeTokenFiles.seat(matching: selector, seats: seats)
+                return nil
+            } catch let error as ClaudeTokenFiles.RecoveryError {
+                return error
+            } catch {
+                return nil
+            }
+        }
+        expectEqual(try? ClaudeTokenFiles.seat(matching: "org-plain", seats: seats), "org-plain",
+                    "an account ID selects its seat without an email")
+        expectEqual(try? ClaudeTokenFiles.seat(matching: " A@Example.Test ", seats: seats), "org-team",
+                    "an email selects the only seat that has it")
+        expectEqual(try? ClaudeTokenFiles.seat(matching: "b@example.test", seats: seats), nil,
+                    "an email held by two memberships selects neither")
+        expectEqual(seatError("b@example.test"),
+                    .ambiguousAccount("b@example.test", ids: ["org-other", "org-team:seat-b"]),
+                    "the ambiguous selector reports the IDs to choose from")
+        expectEqual(seatError("ghost@example.test"), .accountNotFound("ghost@example.test"),
+                    "an unknown email is refused")
+        expectEqual(seatError("not-an-email"), .accountNotFound("not-an-email"),
+                    "a selector that is neither an ID nor an email is refused")
+
+        expectEqual(ClaudeTokenFiles.EnvEntryRef(file: master, index: "3").label, "accounts.env:3",
+                    "an entry is named by file and index, because one index can occur in both files")
+        expectEqual(ClaudeTokenFiles.EnvEntryRef.files, ["accounts.env", "accounts.local.env"],
+                    "the two account list files are always reported master first")
+        for index in ["1", "10", "100"] {
+            expect(ClaudeTokenFiles.isEnvIndex(index), "'\(index)' is an env index")
+        }
+        for index in ["", "0", "01", "1a", " 1", "１", "-1", "1 "] {
+            expect(!ClaudeTokenFiles.isEnvIndex(index), "'\(index)' is not an env index")
+        }
+    }
+
     private class ClaudeSeatFixtureProtocol: URLProtocol, @unchecked Sendable {
         static func token(_ seat: String) -> String {
             "sk-ant-oat01-" + String(repeating: "fixture-", count: 4) + seat
@@ -4061,6 +4170,376 @@ enum SelfTest {
             let conflictingImport = await poller.addAccountWithToken(retired, email: "a@example.test")
             expectEqual(conflictingImport.error, ClaudeSeat.IdentityError.conflictingIdentity.localizedDescription,
                         "rekey preserves ownership of the seat's retired credential")
+        }
+    }
+
+    // MARK: - Recovering an env entry that missed a rotation (#420)
+
+    /// Which fake key an account list file holds for the seat's email.
+    private enum EnvFixtureKey { case k1, k3, sibling }
+
+    /// The scenario's fake keys. K1 is the stale env key, K2 the one SQLite
+    /// held before the sync, K3 the current one.
+    private struct EnvFixtureKeys {
+        let k1 = ClaudeSeatFixtureProtocol.token("k1")
+        let k2 = ClaudeSeatFixtureProtocol.token("k2")
+        let k3 = ClaudeSeatFixtureProtocol.token("k3")
+        let sibling = ClaudeSeatFixtureProtocol.token("other-org")
+
+        subscript(role: EnvFixtureKey) -> String {
+            switch role {
+            case .k1: return k1
+            case .k3: return k3
+            case .sibling: return sibling
+            }
+        }
+
+        var all: [String] { [k1, k2, k3, sibling] }
+    }
+
+    /// #420's scenario, once the ordinary sync has run. Every key is fake.
+    private struct StaleEnvFixture {
+        static let email = "b@example.test"
+        /// The same index in both files, so a selection has to name its file.
+        static let index = "3"
+
+        let folder: URL
+        let dbPath: String
+        let tokenDirectory: URL
+        let seatId: String
+        /// Nil when the sibling membership is known only to the env file.
+        let siblingId: String?
+        let keys = EnvFixtureKeys()
+        /// The key each file held for the email before any recovery.
+        let fileKeys: [String: EnvFixtureKey]
+        /// Each file as written before any recovery.
+        let originals: [String: String]
+        /// What the ordinary sync reported about the env entries.
+        let syncWarning: String?
+
+        /// The other account list file.
+        static func otherFile(_ file: String) -> String {
+            file == ClaudeTokenFiles.EnvEntryRef.masterFile
+                ? ClaudeTokenFiles.EnvEntryRef.localFile : ClaudeTokenFiles.EnvEntryRef.masterFile
+        }
+
+        static func ref(_ file: String) -> ClaudeTokenFiles.EnvEntryRef {
+            .init(file: file, index: StaleEnvFixture.index)
+        }
+
+        func content(_ file: String) throws -> String {
+            try String(contentsOf: folder.appendingPathComponent(file), encoding: .utf8)
+        }
+
+        func mode(_ file: String) throws -> Int {
+            let attributes = try FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent(file).path)
+            return attributes[.posixPermissions] as? Int ?? 0
+        }
+
+        /// What `file` holds once its entry has been given K3.
+        func recovered(_ file: String) -> String {
+            guard let old = fileKeys[file].map({ keys[$0] }) else { return originals[file] ?? "" }
+            return (originals[file] ?? "").replacingOccurrences(of: old, with: keys.k3)
+        }
+    }
+
+    /// Seed #420's scenario and run the ordinary sync. SQLite holds K2 for the
+    /// seat (rolled there from K1 when `rolledHere`, as on a host that imported
+    /// the env file first) and the indexed token file holds K3, so the sync
+    /// advances SQLite to K3. Both files keep their keys: neither holds the
+    /// seat's verified previous key.
+    private static func staleEnvFixture(
+        in dir: URL, session: URLSession, name: String, fileKeys: [String: EnvFixtureKey],
+        storedSibling: Bool, rolledHere: Bool
+    ) async throws -> StaleEnvFixture {
+        let email = StaleEnvFixture.email
+        let index = StaleEnvFixture.index
+        let keys = EnvFixtureKeys()
+        let layout = ClaudeTokenFiles.EnvEntryRef.files
+            .map { "\($0)-\(fileKeys[$0].map { "\($0)" } ?? "none")" }
+            .joined(separator: "-")
+        let folder = dir.appendingPathComponent("\(name)-\(layout)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let tokenDirectory = folder.appendingPathComponent("tokens")
+        try FileManager.default.createDirectory(at: tokenDirectory, withIntermediateDirectories: false)
+        let dbPath = folder.appendingPathComponent("usage.db").path
+        UsageStore(dbPath: dbPath).ensureDatabase()
+        let poller = OAuthPoller(dbPath: dbPath, apiClient: AnthropicAPIClient(session: session))
+        _ = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("a"), email: "a@example.test")
+        if rolledHere {
+            _ = await poller.addAccountWithToken(keys.k1, email: email)
+        }
+        guard let seatId = await poller.addAccountWithToken(keys.k2, email: email).orgId,
+              seatId.hasPrefix("org-team:seat-") else {
+            throw CheckFailed(message: "the seat did not get its own ID")
+        }
+        var siblingId: String?
+        if storedSibling {
+            guard let id = await poller.addAccountWithToken(keys.sibling, email: email).orgId,
+                  id == "org-other" else {
+                throw CheckFailed(message: "the sibling membership was not seeded")
+            }
+            siblingId = id
+        }
+        var originals: [String: String] = [:]
+        for file in ClaudeTokenFiles.EnvEntryRef.files {
+            let key = fileKeys[file].map { "ACCOUNT_KEY_\(index)=\(keys[$0])\n" } ?? ""
+            let content = "ACCOUNT_EMAIL_\(index)=\(email)\n" + key
+            try content.write(to: folder.appendingPathComponent(file), atomically: true, encoding: .utf8)
+            originals[file] = content
+        }
+        try keys.k3.write(
+            to: tokenDirectory.appendingPathComponent("bob.token"), atomically: true, encoding: .utf8)
+        try #"{"accounts":[{"file":"bob.token","email":"\#(email)"}]}"#.write(
+            to: tokenDirectory.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+
+        let synced = await poller.syncClaudeTokenFiles(directories: [tokenDirectory.path])
+        expectEqual(synced.map(\.success), [true], "the ordinary sync accepts the indexed K3 (\(name), \(layout))")
+        expectEqual(poller.currentToken(for: seatId), keys.k3,
+                    "the ordinary sync advances SQLite to K3 (\(name), \(layout))")
+        let fixture = StaleEnvFixture(
+            folder: folder, dbPath: dbPath, tokenDirectory: tokenDirectory, seatId: seatId, siblingId: siblingId,
+            fileKeys: fileKeys, originals: originals, syncWarning: synced.first?.warning)
+        for file in ClaudeTokenFiles.EnvEntryRef.files {
+            expectEqual(try fixture.content(file), originals[file],
+                        "the ordinary sync leaves \(file) on disk (\(name), \(layout))")
+        }
+        return fixture
+    }
+
+    /// The `RecoveryError` a recovery attempt throws, or nil when it does not throw.
+    private static func recoveryError(_ attempt: () throws -> Void) -> ClaudeTokenFiles.RecoveryError? {
+        do {
+            try attempt()
+            return nil
+        } catch let error as ClaudeTokenFiles.RecoveryError {
+            return error
+        } catch {
+            return nil
+        }
+    }
+
+    /// `llm-monitor claude env reconcile` against a fixture, stdout and stderr merged.
+    private static func reconcileViaCLI(
+        _ cli: String, _ arguments: [String], fixture: StaleEnvFixture
+    ) throws -> (status: Int32, output: String) {
+        let result = try AccountSyncRemote.runProcess(
+            executable: cli,
+            arguments: ["claude", "env", "reconcile"] + arguments
+                + ["--dir", fixture.tokenDirectory.path, "--db", fixture.dbPath],
+            timeout: 60
+        )
+        return (result.status, String(decoding: result.stdout, as: UTF8.self) + String(decoding: result.stderr, as: UTF8.self))
+    }
+
+    private static func expectFilesUnchanged(_ fixture: StaleEnvFixture, _ label: String) {
+        for file in ClaudeTokenFiles.EnvEntryRef.files {
+            expectEqual(try? fixture.content(file), fixture.originals[file], "\(file) is unchanged (\(label))")
+        }
+    }
+
+    /// The one K1 entry each scenario recovers: K1 sits in `staleFile`, and
+    /// the other file holds the sibling membership's entry at the same index.
+    private static func staleLayout(_ staleFile: String) -> [String: EnvFixtureKey] {
+        [staleFile: .k1, StaleEnvFixture.otherFile(staleFile): .sibling]
+    }
+
+    private static func expectReportedIndices(_ fixture: StaleEnvFixture, files: [String], _ label: String) {
+        let warning = fixture.syncWarning ?? ""
+        for file in files {
+            expect(warning.contains("\(StaleEnvFixture.index) in \(file)"),
+                   "the ordinary sync reports the preserved index in \(file) (\(label))")
+        }
+    }
+
+    /// #420 with the sibling membership stored in SQLite too, on a host that
+    /// rolled the seat's key from K1 to K2 itself: the K1 entry is the only
+    /// unrecognized one and the seat is on record as having retired K1, so a
+    /// recovery finds it without a selection. A selection still names the file.
+    private static func verifyClaudeEnvEntryReconcile(in dir: URL, session: URLSession) async throws {
+        if let cli = resolveCLIBinary() {
+            let missingDB = dir.appendingPathComponent("missing/usage.db").path
+            let usageErrors: [([String], String)] = [
+                ([], "--account"),
+                (["--account", "org-team", "--file", "accounts.env"], "--file and --index"),
+                (["--account", "org-team", "--index", "3"], "--file and --index"),
+                (["--account", "org-team", "--file", "accounts.env", "--index", "three"], "--index"),
+                (["--account", "org-team", "--file", "accounts.other.env", "--index", "3"], "--file"),
+                (["--account", "org-team", "--db", missingDB], "No database at"),
+            ]
+            // Each cause is asserted against stderr alone: a usage error must
+            // state it, not merely echo it from the help text.
+            for (arguments, expected) in usageErrors {
+                let result = try AccountSyncRemote.runProcess(
+                    executable: cli, arguments: ["claude", "env", "reconcile"] + arguments, timeout: 60)
+                let invocation = "claude env reconcile \(arguments.joined(separator: " "))"
+                expectEqual(result.status, 1, "\(invocation) is a usage error")
+                expect(String(decoding: result.stderr, as: UTF8.self).contains(expected),
+                       "\(invocation) names the cause: \(expected)")
+            }
+            expect(!FileManager.default.fileExists(atPath: missingDB), "a refused recovery creates no database")
+        }
+
+        for staleFile in ClaudeTokenFiles.EnvEntryRef.files {
+            let siblingFile = StaleEnvFixture.otherFile(staleFile)
+            let f = try await staleEnvFixture(
+                in: dir, session: session, name: "reconcile", fileKeys: staleLayout(staleFile),
+                storedSibling: true, rolledHere: true)
+            let label = "stored sibling, K1 in \(staleFile)"
+            let siblingId = f.siblingId ?? ""
+            expectReportedIndices(f, files: [staleFile, siblingFile], label)
+            let poller = OAuthPoller(dbPath: f.dbPath, apiClient: AnthropicAPIClient(session: session))
+            expectEqual(recoveryError {
+                _ = try poller.reconcileClaudeEnvEntry(
+                    matching: f.seatId, selection: StaleEnvFixture.ref(siblingFile), directories: [f.tokenDirectory.path])
+            }, .anotherSeatKey(StaleEnvFixture.ref(siblingFile)),
+               "the sibling's entry is refused even when selected (\(label))")
+            expectEqual(recoveryError {
+                _ = try poller.reconcileClaudeEnvEntry(
+                    matching: StaleEnvFixture.email, directories: [f.tokenDirectory.path])
+            }, .ambiguousAccount(StaleEnvFixture.email, ids: [f.seatId, siblingId].sorted()),
+               "an email held by both memberships selects neither (\(label))")
+            expectFilesUnchanged(f, label)
+
+            guard let cli = resolveCLIBinary() else { continue }
+            let auto = try reconcileViaCLI(cli, ["--account", f.seatId], fixture: f)
+            expectEqual(auto.status, 0, "a recovery without a selection rewrites the K1 entry (\(label)): \(auto.output)")
+            expect(auto.output.contains("Recovered \(StaleEnvFixture.ref(staleFile).label)"),
+                   "output names the recovered file and index (\(label))")
+            expectEqual(try f.content(staleFile), f.recovered(staleFile), "the selected entry holds K3 (\(label))")
+            expectEqual(try f.content(siblingFile), f.originals[siblingFile],
+                        "the sibling keeps its credential (\(label))")
+            expectEqual(try f.mode(staleFile) & 0o777, 0o600, "the rewritten file stays 0600 (\(label))")
+
+            let again = try reconcileViaCLI(cli, ["--account", f.seatId], fixture: f)
+            expectEqual(again.status, 0, "a repeated recovery succeeds (\(label)): \(again.output)")
+            expect(again.output.contains("\(StaleEnvFixture.ref(staleFile).label) already holds the current key"),
+                   "a recovered entry is reported as current (\(label))")
+            let selected = try reconcileViaCLI(
+                cli, ["--account", f.seatId, "--file", staleFile, "--index", StaleEnvFixture.index], fixture: f)
+            expectEqual(selected.status, 0, "selecting the recovered entry succeeds (\(label)): \(selected.output)")
+            expectEqual(try f.content(staleFile), f.recovered(staleFile),
+                        "a repeated recovery rewrites nothing (\(label))")
+
+            let refused = try reconcileViaCLI(
+                cli, ["--account", f.seatId, "--file", siblingFile, "--index", StaleEnvFixture.index], fixture: f)
+            expectEqual(refused.status, 1, "selecting the sibling's entry at the same index is refused (\(label))")
+            expect(refused.output.contains("\(StaleEnvFixture.ref(siblingFile).label) holds another seat's key"),
+                   "the refusal names the file and index (\(label))")
+            let ambiguous = try reconcileViaCLI(cli, ["--account", StaleEnvFixture.email], fixture: f)
+            expectEqual(ambiguous.status, 1, "an email held by both memberships exits non-zero (\(label))")
+            expect(ambiguous.output.contains(f.seatId) && ambiguous.output.contains(siblingId),
+                   "the error lists both account IDs (\(label))")
+            expectEqual(try f.content(siblingFile), f.originals[siblingFile],
+                        "a refused selection leaves the sibling's credential (\(label))")
+
+            let output = auto.output + again.output + selected.output + refused.output + ambiguous.output
+            for key in f.keys.all {
+                expect(!output.contains(key), "no key value appears in output (\(label))")
+            }
+        }
+    }
+
+    /// #420 with the sibling membership known only to the env file: both
+    /// entries hold unrecognized keys, so nothing is recovered without a
+    /// selection and both are reported. SQLite knows one membership with the
+    /// email here, so the email can name the seat.
+    private static func verifyClaudeEnvEntryReconcileAmbiguous(in dir: URL, session: URLSession) async throws {
+        let unresolved = ClaudeTokenFiles.EnvEntryRef.files.map(StaleEnvFixture.ref)
+        for staleFile in ClaudeTokenFiles.EnvEntryRef.files {
+            let siblingFile = StaleEnvFixture.otherFile(staleFile)
+            let f = try await staleEnvFixture(
+                in: dir, session: session, name: "ambiguous", fileKeys: staleLayout(staleFile),
+                storedSibling: false, rolledHere: true)
+            let label = "env-only sibling, K1 in \(staleFile)"
+            expectReportedIndices(f, files: [staleFile, siblingFile], label)
+            let poller = OAuthPoller(dbPath: f.dbPath, apiClient: AnthropicAPIClient(session: session))
+            let report = try poller.reconcileClaudeEnvEntry(matching: f.seatId, directories: [f.tokenDirectory.path])
+            expectEqual(report.recovered, [], "two unrecognized entries recover nothing by default (\(label))")
+            expectEqual(report.unresolved, unresolved, "every unresolved entry is reported with its file (\(label))")
+            expectFilesUnchanged(f, label)
+
+            guard let cli = resolveCLIBinary() else { continue }
+            let auto = try reconcileViaCLI(cli, ["--account", f.seatId], fixture: f)
+            expectEqual(auto.status, 1, "an ambiguous recovery exits non-zero (\(label)): \(auto.output)")
+            expect(auto.output.contains(
+                "Unresolved entries for \(StaleEnvFixture.email): \(unresolved.map(\.label).joined(separator: ", "))"),
+                   "the unresolved entries are reported by file and index (\(label))")
+            expectFilesUnchanged(f, label)
+
+            let selected = try reconcileViaCLI(
+                cli, ["--account", StaleEnvFixture.email, "--file", staleFile, "--index", StaleEnvFixture.index],
+                fixture: f)
+            expectEqual(selected.status, 0, "an explicit selection recovers the entry (\(label)): \(selected.output)")
+            expectEqual(try f.content(staleFile), f.recovered(staleFile), "the selected entry holds K3 (\(label))")
+            expectEqual(try f.content(siblingFile), f.originals[siblingFile],
+                        "the env-only sibling keeps its credential (\(label))")
+            expectEqual(try f.mode(staleFile) & 0o777, 0o600, "the rewritten file stays 0600 (\(label))")
+
+            for key in f.keys.all {
+                expect(!(auto.output + selected.output).contains(key), "no key value appears in output (\(label))")
+            }
+        }
+    }
+
+    /// #420's guard on the selection-free path: one unrecognized entry is not
+    /// enough when the seat is not on record as having retired that key. The
+    /// entry may be another membership's, so only an explicit selection
+    /// rewrites it.
+    private static func verifyClaudeEnvEntryReconcileUnverified(in dir: URL, session: URLSession) async throws {
+        for file in ClaudeTokenFiles.EnvEntryRef.files {
+            let other = StaleEnvFixture.otherFile(file)
+            // The seat's own entry is current; the only unrecognized entry for
+            // its email is the sibling membership's, which no seat has retired.
+            let f = try await staleEnvFixture(
+                in: dir, session: session, name: "unverified", fileKeys: [file: .k3, other: .sibling],
+                storedSibling: false, rolledHere: true)
+            let label = "current seat entry in \(file)"
+            let poller = OAuthPoller(dbPath: f.dbPath, apiClient: AnthropicAPIClient(session: session))
+            let report = try poller.reconcileClaudeEnvEntry(matching: f.seatId, directories: [f.tokenDirectory.path])
+            expectEqual(report.current, [StaleEnvFixture.ref(file)], "the seat's current entry is recognized (\(label))")
+            expectEqual(report.unresolved, [StaleEnvFixture.ref(other)],
+                        "the sibling's unrecognized entry is reported, not recovered (\(label))")
+            expectEqual(report.recovered, [], "nothing is recovered (\(label))")
+            expectFilesUnchanged(f, label)
+
+            // The K1 entry is the only unrecognized one, but this host never
+            // held K1: nothing proves the entry is the seat's.
+            let g = try await staleEnvFixture(
+                in: dir, session: session, name: "unverified", fileKeys: staleLayout(file),
+                storedSibling: true, rolledHere: false)
+            let otherLabel = "K1 never stored here, K1 in \(file)"
+            let otherPoller = OAuthPoller(dbPath: g.dbPath, apiClient: AnthropicAPIClient(session: session))
+            let unverified = try otherPoller.reconcileClaudeEnvEntry(
+                matching: g.seatId, directories: [g.tokenDirectory.path])
+            expectEqual(unverified.unresolved, [StaleEnvFixture.ref(file)],
+                        "an unrecognized key the seat is not on record for is reported, not recovered (\(otherLabel))")
+            expectEqual(unverified.recovered, [], "nothing is recovered (\(otherLabel))")
+            expectFilesUnchanged(g, otherLabel)
+
+            guard let cli = resolveCLIBinary() else { continue }
+            let auto = try reconcileViaCLI(cli, ["--account", f.seatId], fixture: f)
+            expectEqual(auto.status, 1, "a recovery without a selection exits non-zero (\(label)): \(auto.output)")
+            expect(auto.output.contains("Unresolved entries for \(StaleEnvFixture.email): \(StaleEnvFixture.ref(other).label)"),
+                   "the unresolved entry is reported by file and index (\(label))")
+            expectFilesUnchanged(f, label)
+
+            let selected = try reconcileViaCLI(
+                cli, ["--account", f.seatId, "--file", other, "--index", StaleEnvFixture.index], fixture: f)
+            expectEqual(selected.status, 0, "an explicit selection is the operator's call (\(label)): \(selected.output)")
+            expectEqual(try f.content(other), f.recovered(other), "the selected entry holds K3 (\(label))")
+            expectEqual(try f.content(file), f.originals[file], "the seat's current entry is untouched (\(label))")
+
+            let unverifiedRun = try reconcileViaCLI(
+                cli, ["--account", g.seatId, "--file", file, "--index", StaleEnvFixture.index], fixture: g)
+            expectEqual(unverifiedRun.status, 0, "an explicit selection recovers K1 for a seat with no K1 record (\(otherLabel))")
+            expectEqual(try g.content(file), g.recovered(file), "the selected entry holds K3 (\(otherLabel))")
+            expectEqual(try g.content(other), g.originals[other], "the sibling keeps its credential (\(otherLabel))")
+
+            let output = auto.output + selected.output + unverifiedRun.output
+            for key in f.keys.all {
+                expect(!output.contains(key), "no key value appears in output (\(label))")
+            }
         }
     }
 

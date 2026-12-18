@@ -1145,6 +1145,144 @@ class OAuthPoller: ObservableObject {
         return warning
     }
 
+    // MARK: - Recovering an env entry that missed a rotation
+
+    /// What `reconcileClaudeEnvEntry` did.
+    struct RecoveryReport: Equatable {
+        let accountId: String
+        let email: String
+        /// Entries that received the seat's current key.
+        var recovered: [ClaudeTokenFiles.EnvEntryRef] = []
+        /// Entries that already held it.
+        var current: [ClaudeTokenFiles.EnvEntryRef] = []
+        /// Entries holding an unrecognized key that were left alone: none was
+        /// selected, and none could be shown to be the seat's own.
+        var unresolved: [ClaudeTokenFiles.EnvEntryRef] = []
+    }
+
+    /// Whether `key` is a credential this seat retired. A seat records each
+    /// key it replaces, by fingerprint only. That record is the one proof that
+    /// an unrecognized env key was this seat's rather than another
+    /// membership's, so it is what an unselected recovery requires.
+    private func isRetiredClaudeKey(_ key: String, of accountId: String, in db: Connection) throws -> Bool {
+        guard !tableColumns(db, "claude_retired_tokens").isEmpty else { return false }
+        let rows = try db.prepare("SELECT account_id FROM claude_retired_tokens WHERE fingerprint = ?")
+            .bind(SHA256.hex(Data(key.utf8)))
+        var owners = Set<String>()
+        while let row = try rows.stepRow() {
+            if let id = row[0] as? String { owners.insert(id) }
+        }
+        return owners == [accountId]
+    }
+
+    /// Give an env entry that missed a rotation the seat's current key (#420).
+    ///
+    /// `syncClaudeTokenFiles` rewrites an env entry only while it still holds
+    /// the seat's verified previous key. An entry that missed a rotation holds
+    /// an older, revoked key instead, is preserved and reported by every sync,
+    /// and can be copied back over the rolled pool by a later bootstrap. The
+    /// key written here is the one the last sync verified and stored, so this
+    /// makes no network call and works once SQLite is already current.
+    ///
+    /// With `selection` (a file and an index, because the same index can occur
+    /// in both files) that entry must be an Anthropic entry for the seat's
+    /// email and must not hold another seat's key; the operator vouches for
+    /// the rest. Without one, an entry is recovered only when it is the only
+    /// unrecognized one across both files **and** the seat is known to have
+    /// retired its key. Otherwise nothing is written and each unrecognized
+    /// entry is reported as unresolved.
+    func reconcileClaudeEnvEntry(
+        matching selector: String, selection: ClaudeTokenFiles.EnvEntryRef? = nil,
+        directories: [String] = ClaudeTokenFiles.directories()
+    ) throws -> RecoveryReport {
+        guard FileManager.default.fileExists(atPath: dbPath) else {
+            throw ClaudeTokenFiles.RecoveryError.noDatabase(dbPath)
+        }
+        // CLI and app syncs share this lock. The seat, its current key and its
+        // siblings are read under it, before either file is rewritten.
+        let db = try openDatabase(dbPath)
+        try db.execute("BEGIN IMMEDIATE")
+        defer { try? db.execute("ROLLBACK") }
+        let seats = try ClaudeSeat.stored(in: db)
+        let accountId = try ClaudeTokenFiles.seat(matching: selector, seats: seats)
+        guard let email = ClaudeSeat.normalizedEmail(seats[accountId] ?? nil) else {
+            throw ClaudeTokenFiles.RecoveryError.noEmail(accountId)
+        }
+        guard let key = try uniqueActiveClaudeToken(in: db, for: accountId) else {
+            throw ClaudeTokenFiles.RecoveryError.noCurrentKey(accountId)
+        }
+        // The set `updateAccountsEnvFiles` protects: every credential of
+        // another account, and every token file's token but this seat's own.
+        var otherSeatKeys = Set(ClaudeTokenFiles.scan(directories: directories).map(\.token))
+        otherSeatKeys.remove(key)
+        let otherKeys = try db.prepare("SELECT DISTINCT access_token FROM oauth_credentials WHERE account_id != ?")
+            .bind(accountId)
+        while let row = try otherKeys.stepRow() {
+            if let other = row[0] as? String { otherSeatKeys.insert(other) }
+        }
+        let recovery = ClaudeTokenFiles.Recovery(email: email, key: key, otherSeatKeys: otherSeatKeys)
+        let paths = [ClaudeTokenFiles.EnvEntryRef.masterFile: masterAccountsPath,
+                     ClaudeTokenFiles.EnvEntryRef.localFile: localAccountsPath]
+        func content(of file: String) throws -> String? {
+            guard let path = paths[file], FileManager.default.fileExists(atPath: path) else { return nil }
+            return try String(contentsOfFile: path, encoding: .utf8)
+        }
+        func recover(_ updated: String, at entry: ClaudeTokenFiles.EnvEntryRef) throws {
+            guard let path = paths[entry.file] else {
+                throw ClaudeTokenFiles.RecoveryError.fileMissing(entry.file)
+            }
+            do {
+                try updated.write(toFile: path, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+            } catch {
+                throw ClaudeTokenFiles.RecoveryError.writeFailed(entry.file, error.localizedDescription)
+            }
+            flog.info("Recovered a stale key at \(entry.label) for account \(accountId.prefix(8))…", category: fcat)
+        }
+
+        var report = RecoveryReport(accountId: accountId, email: email)
+        if let selection {
+            guard let content = try content(of: selection.file) else {
+                throw ClaudeTokenFiles.RecoveryError.fileMissing(selection.file)
+            }
+            switch ClaudeTokenFiles.entryState(in: content, at: selection, recovery: recovery) {
+            case .current:
+                report.current = [selection]
+            case .unverified:
+                try recover(ClaudeTokenFiles.recoverAccountsEnvEntry(in: content, at: selection, recovery: recovery),
+                            at: selection)
+                report.recovered = [selection]
+            case .otherSeat:
+                throw ClaudeTokenFiles.RecoveryError.anotherSeatKey(selection)
+            case .keyless:
+                throw ClaudeTokenFiles.RecoveryError.noKey(selection)
+            case nil:
+                throw ClaudeTokenFiles.RecoveryError.notSeatEntry(selection)
+            }
+            return report
+        }
+
+        var unrecognized: [(seatEntry: ClaudeTokenFiles.SeatEntry, content: String)] = []
+        for file in ClaudeTokenFiles.EnvEntryRef.files {
+            guard let content = try content(of: file) else { continue }
+            for seatEntry in ClaudeTokenFiles.seatEntries(in: content, file: file, recovery: recovery) {
+                if seatEntry.state == .unverified { unrecognized.append((seatEntry, content)) }
+                if seatEntry.state == .current { report.current.append(seatEntry.entry) }
+            }
+        }
+        guard unrecognized.count == 1, let target = unrecognized.first,
+              try isRetiredClaudeKey(target.seatEntry.key, of: accountId, in: db) else {
+            report.unresolved = unrecognized.map(\.seatEntry.entry)
+            return report
+        }
+        try recover(
+            ClaudeTokenFiles.recoverAccountsEnvEntry(
+                in: target.content, at: target.seatEntry.entry, recovery: recovery),
+            at: target.seatEntry.entry)
+        report.recovered = [target.seatEntry.entry]
+        return report
+    }
+
     // MARK: - Loom Codex profiles (snapshot mode)
 
     /// What a snapshot-mode row with no reading yet says. One literal for the

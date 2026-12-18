@@ -6,12 +6,17 @@ import Foundation
 /// headless daemon run. Prints file names, emails, and org-id prefixes;
 /// **never a token**.
 ///
+/// `llm-monitor claude env reconcile` — give an `accounts.env` /
+/// `accounts.local.env` entry that missed a rotation the seat's current key.
+/// Prints file names, indices, emails and account IDs; **never a token**.
+///
 /// @MainActor for the same reason as `CodexCLI`: the whole CLI runs to
 /// completion on the process's initial thread via `dispatchMain()`.
 @MainActor
 enum ClaudeCLI {
     static func main(_ args: [String]) -> Never {
         if args.first == "resets" { resetsMain(Array(args.dropFirst())) }
+        if args.first == "env" { envMain(Array(args.dropFirst())) }
         guard args.first == "sync" else {
             if let first = args.first, !["--help", "-h", "help"].contains(first) {
                 FileHandle.standardError.write(Data("Unknown 'claude' subcommand '\(first)'\n\n".utf8))
@@ -69,6 +74,99 @@ enum ClaudeCLI {
             exit(failed == 0 ? 0 : 1)
         }
         dispatchMain()
+    }
+
+    /// `llm-monitor claude env reconcile --account <id|email> [--file <name> --index <N>] [--dir <path>]... [--db <path>]`
+    /// (#420). Offline: the key it writes is the one the last sync stored.
+    private static func envMain(_ args: [String]) -> Never {
+        guard args.first == "reconcile" else {
+            if args.first == "--help" || args.first == "-h" { printUsage(); exit(0) }
+            if let first = args.first {
+                FileHandle.standardError.write(Data("Unknown 'claude env' subcommand '\(first)'\n\n".utf8))
+            }
+            printUsage()
+            exit(2)
+        }
+        var dbPath: String?
+        var dirs: [String] = []
+        var account: String?
+        var file: String?
+        var index: String?
+        let rest = Array(args.dropFirst())
+        var i = 0
+        while i < rest.count {
+            switch CLIArgs.matchCommon(rest, i) {
+            case .db(let value):
+                dbPath = value
+                i += 1
+            case .help:
+                printUsage()
+                exit(0)
+            case .notMatched:
+                switch rest[i] {
+                case "--account":
+                    account = CLIArgs.requireValue(rest, i, option: "--account")
+                    i += 1
+                case "--file":
+                    file = CLIArgs.requireValue(rest, i, option: "--file")
+                    i += 1
+                case "--index":
+                    index = CLIArgs.requireValue(rest, i, option: "--index")
+                    i += 1
+                case "--dir":
+                    dirs.append((CLIArgs.requireValue(rest, i, option: "--dir") as NSString).expandingTildeInPath)
+                    i += 1
+                default:
+                    CLIArgs.fail("Unknown option '\(rest[i])' (see --help)")
+                }
+            }
+            i += 1
+        }
+        guard let account = account else { CLIArgs.fail("claude env reconcile needs --account <id|email>") }
+        // A selection names one entry, and the same index can occur in both
+        // files, so the file and the index come together or not at all.
+        var selection: ClaudeTokenFiles.EnvEntryRef?
+        switch (file, index) {
+        case (nil, nil):
+            break
+        case (let file?, let index?):
+            guard ClaudeTokenFiles.EnvEntryRef.files.contains(file) else {
+                CLIArgs.fail("--file must be accounts.env or accounts.local.env")
+            }
+            guard ClaudeTokenFiles.isEnvIndex(index) else {
+                CLIArgs.fail("--index must be the entry's number as written in the file, e.g. 3")
+            }
+            selection = ClaudeTokenFiles.EnvEntryRef(file: file, index: index)
+        default:
+            CLIArgs.fail("--file and --index select one entry; pass both or neither")
+        }
+
+        let report: OAuthPoller.RecoveryReport
+        do {
+            report = try OAuthPoller(dbPath: dbPath).reconcileClaudeEnvEntry(
+                matching: account, selection: selection,
+                directories: dirs.isEmpty ? ClaudeTokenFiles.directories() : dirs)
+        } catch {
+            FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+            exit(1)
+        }
+        if !report.unresolved.isEmpty {
+            let entries = report.unresolved.map(\.label).joined(separator: ", ")
+            let message = "Unresolved entries for \(report.email): \(entries). Nothing changed. "
+                + "Select one with --file <name> --index <N>."
+            FileHandle.standardError.write(Data((message + "\n").utf8))
+            exit(1)
+        }
+        for entry in report.recovered {
+            print("Recovered \(entry.label) for \(report.email).")
+        }
+        for entry in report.current where report.recovered.isEmpty {
+            print("\(entry.label) already holds the current key for \(report.email). Nothing to do.")
+        }
+        if report.recovered.isEmpty && report.current.isEmpty {
+            print("No Anthropic entry for \(report.email) needs recovery. Nothing to do.")
+        }
+        exit(0)
     }
 
     /// `llm-monitor claude resets import --account <id|email> [--db] <file|->`
@@ -164,14 +262,11 @@ enum ClaudeCLI {
 
     private static func printUsage() {
         print("""
-            Usage: llm-monitor claude resets import --account <id|email> [--db <path>] <file|->
-                   llm-monitor claude sync [--dir <path>]... [--db <path>]
+            Usage: llm-monitor claude sync [--dir <path>]... [--db <path>]
+                   llm-monitor claude env reconcile --account <id|email> [--file <name> --index <N>] [--dir <path>]... [--db <path>]
+                   llm-monitor claude resets import --account <id|email> [--db <path>] <file|->
 
-            resets import: store a pasted claude.ai/OAuth usage body's cedar_ember
-            limit-reset grants for one account (read-only; the app never fetches or
-            spends resets, and keeps no org id or token from the body).
-
-            Map rolled Claude OAuth tokens onto their accounts now. Reads every
+            sync: map rolled Claude OAuth tokens onto their accounts now. Reads every
             <name>.token in the token directories (default: ~/.claude-oauth, then the
             Loom pool ~/.loom/tokens; override with LLM_MONITOR_CLAUDE_TOKEN_DIRS or
             --dir; LOOM_SHARED_TOKENS_DIR replaces only the pool entry, empty disables
@@ -180,10 +275,27 @@ enum ClaudeCLI {
             accounts.env entries for rolled accounts are updated. The app and the
             headless daemon do this automatically on every poll tick.
 
+            env reconcile: give an accounts.env / accounts.local.env entry that missed
+            a token rotation the seat's current key, read from the database (no
+            network call). Sync rewrites an entry only while it still holds the
+            previously stored key. The entry must be an Anthropic entry for the seat's
+            email and must not hold another seat's key. Without --file and --index, an
+            entry is recovered only when it is the only entry for that email holding
+            an unrecognized key in either file and the seat has retired that key;
+            otherwise nothing changes and each is listed as <file>:<index>.
+
+            resets import: store a pasted claude.ai/OAuth usage body's cedar_ember
+            limit-reset grants for one account (read-only; the app never fetches or
+            spends resets, and keeps no org id or token from the body).
+
             Options:
-              --dir <path>   Token directory (repeatable; replaces the default list)
-              --db <path>    Use this database instead of ~/.llm-monitor/usage.db
-              -h, --help     Show this help
+              --account <id|email>  The seat to recover (env reconcile, resets import)
+              --file <name>         accounts.env or accounts.local.env, with --index
+              --index <N>           The entry to recover, with --file
+              --dir <path>          Token directory (repeatable; replaces the default list)
+              --db <path>           Use this database instead of ~/.llm-monitor/usage.db
+                                    (and the accounts.env files beside it)
+              -h, --help            Show this help
             """)
     }
 }
