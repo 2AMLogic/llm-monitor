@@ -279,10 +279,11 @@ enum ClaudeCLI {
             a token rotation the seat's current key, read from the database (no
             network call). Sync rewrites an entry only while it still holds the
             previously stored key. The entry must be an Anthropic entry for the seat's
-            email and must not hold another seat's key. Without --file and --index, an
-            entry is recovered only when it is the only entry for that email holding
-            an unrecognized key in either file and the seat has retired that key;
-            otherwise nothing changes and each is listed as <file>:<index>.
+            email and must not hold another seat's current or retired key. A stored
+            401 or organization mismatch prevents recovery. Without --file and
+            --index, an entry is recovered only when it is the only entry for that
+            email holding an unrecognized key in either file and the seat has
+            retired that key; otherwise nothing changes and each is listed as <file>:<index>.
 
             resets import: store a pasted claude.ai/OAuth usage body's cedar_ember
             limit-reset grants for one account (read-only; the app never fetches or

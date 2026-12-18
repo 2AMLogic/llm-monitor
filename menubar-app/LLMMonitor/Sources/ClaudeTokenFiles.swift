@@ -199,6 +199,8 @@ enum ClaudeTokenFiles {
         var emailByIndex: [String: String] = [:]
         /// An index's `ACCOUNT_KEY_`, with whitespace removed.
         var keyByIndex: [String: String] = [:]
+        /// The effective key assignment's value range in the original file.
+        var keyRanges: [String: Range<String.Index>] = [:]
         var nonAnthropic = Set<String>()
 
         /// The address of the Anthropic entry at `index`: nil when the index
@@ -214,28 +216,33 @@ enum ClaudeTokenFiles {
         !index.isEmpty && !index.hasPrefix("0") && index.allSatisfy { $0.isASCII && $0.isNumber }
     }
 
-    private static func envField(_ line: String, _ prefix: String) -> (index: String, value: String)? {
-        guard line.hasPrefix(prefix), let eq = line.firstIndex(of: "=") else { return nil }
-        return (String(line[line.index(line.startIndex, offsetBy: prefix.count)..<eq]),
-                String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces))
-    }
-
-    /// Every entry the lines mention. The seat email of an index wins over its
-    /// plain email wherever either appears in the file.
-    static func parseEnvEntries(_ lines: [String]) -> EnvEntries {
+    /// Every entry the file mentions, using the importer's assignment rules.
+    /// The last assignment to a field wins, and the seat email takes priority.
+    static func parseEnvEntries(_ content: String) -> EnvEntries {
         var entries = EnvEntries()
         var seatEmailByIndex: [String: String] = [:]
-        for line in lines {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if let f = envField(t, AccountEnv.emailPrefix) { entries.emailByIndex[f.index] = f.value.lowercased() }
-            if let f = envField(t, AccountEnv.seatEmailPrefix) { seatEmailByIndex[f.index] = f.value.lowercased() }
-            if let f = envField(t, "ACCOUNT_KEY_") { entries.keyByIndex[f.index] = ClaudeSeat.normalizedToken(f.value) }
-            // One email can be both a Claude account and another provider's
-            // entry (robb@ is a z.ai key too): only Anthropic entries — no
-            // provider line, or `anthropic` — may receive a Claude token.
-            if let f = envField(t, "ACCOUNT_PROVIDER_"),
-               AccountProvider(stored: f.value) != .anthropic {
-                entries.nonAnthropic.insert(f.index)
+        let prefixes = [AccountEnv.emailPrefix, AccountEnv.seatEmailPrefix, "ACCOUNT_KEY_", "ACCOUNT_PROVIDER_"]
+        for line in AccountEnv.lines(in: content) {
+            guard let field = AccountEnv.assignment(in: line),
+                  let prefix = prefixes.first(where: field.name.hasPrefix) else { continue }
+            let index = String(field.name.dropFirst(prefix.count))
+            guard isEnvIndex(index) else { continue }
+            switch prefix {
+            case AccountEnv.emailPrefix:
+                entries.emailByIndex[index] = ClaudeSeat.normalizedEmail(field.value) ?? ""
+            case AccountEnv.seatEmailPrefix:
+                seatEmailByIndex[index] = ClaudeSeat.normalizedEmail(field.value) ?? ""
+            case "ACCOUNT_KEY_":
+                entries.keyByIndex[index] = ClaudeSeat.normalizedToken(field.value)
+                entries.keyRanges[index] = field.valueRange
+            case "ACCOUNT_PROVIDER_":
+                // The last provider assignment wins, just as in the importer.
+                if AccountProvider(stored: field.value) == .anthropic {
+                    entries.nonAnthropic.remove(index)
+                } else {
+                    entries.nonAnthropic.insert(index)
+                }
+            default: break
             }
         }
         entries.emailByIndex.merge(seatEmailByIndex) { _, seatEmail in seatEmail }
@@ -256,8 +263,7 @@ enum ClaudeTokenFiles {
     }
 
     static func rewriteAccountsEnv(_ content: String, rotation: Rotation) -> (content: String, replaced: Int, ambiguous: [String]) {
-        let lines = content.components(separatedBy: "\n")
-        let entries = parseEnvEntries(lines)
+        let entries = parseEnvEntries(content)
         let emailByIndex = entries.emailByIndex
         let keyByIndex = entries.keyByIndex
         let matching = Set(emailByIndex.keys.filter { emailByIndex[$0] == rotation.email }).subtracting(entries.nonAnthropic)
@@ -269,23 +275,19 @@ enum ClaudeTokenFiles {
         let alreadyPresent = matching.contains { keyByIndex[$0] == rotation.key }
         var replaced = 0
         var ambiguous: [String] = []
-        let out = lines.map { line -> String in
-            let t = line.trimmingCharacters(in: .whitespaces)
-            guard t.hasPrefix("ACCOUNT_KEY_"), let eq = t.firstIndex(of: "=") else { return line }
-            let idx = String(t[t.index(t.startIndex, offsetBy: "ACCOUNT_KEY_".count)..<eq])
-            guard matching.contains(idx) else { return line }
-            let current = ClaudeSeat.normalizedToken(String(t[t.index(after: eq)...]))
-            guard current != rotation.key else { return line }
+        var updated = content
+        for (idx, range) in entries.keyRanges.sorted(by: { $0.value.lowerBound < $1.value.lowerBound }) {
+            guard matching.contains(idx), let current = keyByIndex[idx], current != rotation.key else { continue }
             guard idx == oldIndex, current == rotation.previousKey else {
                 if !rotation.otherSeatKeys.contains(current) || (oldIndex == nil && !alreadyPresent) {
                     ambiguous.append(idx)
                 }
-                return line
+                continue
             }
             replaced += 1
-            return "ACCOUNT_KEY_\(idx)=\(rotation.key)"
+            updated.replaceSubrange(range, with: rotation.key)
         }
-        return (out.joined(separator: "\n"), replaced, ambiguous)
+        return (updated, replaced, ambiguous)
     }
 
     // MARK: - Recovering an entry that missed a rotation
@@ -361,6 +363,8 @@ enum ClaudeTokenFiles {
         case noEmail(String)
         /// The seat has no single active credential to write.
         case noCurrentKey(String)
+        /// Polling has established that the current credential is unusable.
+        case unusableCurrentKey(String)
         /// The entry is not an Anthropic entry for the seat's email.
         case notSeatEntry(EnvEntryRef)
         /// The entry holds another seat's key.
@@ -384,6 +388,8 @@ enum ClaudeTokenFiles {
                 return "\(accountId) has no stored email, so no env entry can be matched to it. Nothing changed."
             case .noCurrentKey(let accountId):
                 return "\(accountId) has no single active Claude credential. Run `llm-monitor claude sync` first. Nothing changed."
+            case .unusableCurrentKey(let accountId):
+                return "\(accountId) has a rejected Claude credential or an organization mismatch. Sync a valid token first. Nothing changed."
             case .notSeatEntry(let entry):
                 return "\(entry.label) is not an Anthropic entry for this seat's email. Nothing changed."
             case .anotherSeatKey(let entry):
@@ -415,7 +421,7 @@ enum ClaudeTokenFiles {
     /// The seat's credential entries in `content`, in index order: every
     /// Anthropic entry carrying its email that has a key.
     static func seatEntries(in content: String, file: String, recovery: Recovery) -> [SeatEntry] {
-        let entries = parseEnvEntries(content.components(separatedBy: "\n"))
+        let entries = parseEnvEntries(content)
         return entries.emailByIndex.keys
             .filter { isEnvIndex($0) && entries.anthropicEmail(at: $0) == recovery.email }
             .sorted { NaturalSort.compareDigitRuns($0, $1) == .orderedAscending }
@@ -429,10 +435,10 @@ enum ClaudeTokenFiles {
     /// What the entry holds for the seat, or nil when the index is not an
     /// Anthropic entry for the seat's email.
     static func entryState(in content: String, at entry: EnvEntryRef, recovery: Recovery) -> EnvEntryState? {
-        entryState(in: parseEnvEntries(content.components(separatedBy: "\n")), at: entry.index, recovery: recovery)
+        entryState(in: parseEnvEntries(content), at: entry.index, recovery: recovery)
     }
 
-    private static func entryState(
+    static func entryState(
         in entries: EnvEntries, at index: String, recovery: Recovery
     ) -> EnvEntryState? {
         guard isEnvIndex(index), entries.anthropicEmail(at: index) == recovery.email else { return nil }
@@ -446,17 +452,17 @@ enum ClaudeTokenFiles {
     /// that is not an unrecognized key is refused. Whether an unrecognized key
     /// is the seat's own is the caller's to establish.
     static func recoverAccountsEnvEntry(in content: String, at entry: EnvEntryRef, recovery: Recovery) throws -> String {
-        switch entryState(in: content, at: entry, recovery: recovery) {
+        let entries = parseEnvEntries(content)
+        switch entryState(in: entries, at: entry.index, recovery: recovery) {
         case .unverified: break
         case .current: return content
         case .otherSeat: throw RecoveryError.anotherSeatKey(entry)
         case .keyless: throw RecoveryError.noKey(entry)
         case nil: throw RecoveryError.notSeatEntry(entry)
         }
-        return content.components(separatedBy: "\n").map { line in
-            envField(line.trimmingCharacters(in: .whitespaces), "ACCOUNT_KEY_")?.index == entry.index
-                ? "ACCOUNT_KEY_\(entry.index)=\(recovery.key)"
-                : line
-        }.joined(separator: "\n")
+        guard let range = entries.keyRanges[entry.index] else { throw RecoveryError.noKey(entry) }
+        var updated = content
+        updated.replaceSubrange(range, with: recovery.key)
+        return updated
     }
 }

@@ -1522,8 +1522,10 @@ llm-monitor claude env reconcile --account <id|email> --file accounts.env --inde
 ```
 
 The key comes from the database, where the last sync stored it, so this makes no
-network call. The entry must be an Anthropic entry for the seat's email, and it
-must not hold another seat's key. Without `--file` and `--index`, an entry is
+network call. A stored 401 or organization mismatch prevents recovery until the
+seat has a usable credential. The entry must be an Anthropic entry for the
+seat's email, and it must not hold another seat's current or retired key.
+Without `--file` and `--index`, an entry is
 recovered only when it is the only entry for that email holding an unrecognized
 key across `accounts.env` and `accounts.local.env` **and** this host has a
 record of the seat retiring that key (the app keeps a fingerprint of each key it

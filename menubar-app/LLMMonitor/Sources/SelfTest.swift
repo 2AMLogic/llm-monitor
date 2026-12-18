@@ -125,6 +125,8 @@ enum SelfTest {
         ("ClaudeTokenEnvEntryReconcile", { runClaudeSeatFixture(verifyClaudeEnvEntryReconcile) }),
         ("ClaudeTokenEnvEntryReconcileAmbiguous", { runClaudeSeatFixture(verifyClaudeEnvEntryReconcileAmbiguous) }),
         ("ClaudeTokenEnvEntryReconcileUnverified", { runClaudeSeatFixture(verifyClaudeEnvEntryReconcileUnverified) }),
+        ("ClaudeTokenEnvEntryReconcileRefusals", { runClaudeSeatFixture(verifyClaudeEnvEntryReconcileRefusals) }),
+        ("ClaudeTokenEnvEntryReconcileSyntax", { runClaudeSeatFixture(verifyClaudeEnvEntryReconcileSyntax) }),
         ("ClaudeAccountRekey", { testClaudeAccountRekey() }),
         // The macOS-only ProviderColumnVisibility entry is spliced in here by
         // `suite` below (an `#if` cannot sit inside an array literal).
@@ -4539,6 +4541,149 @@ enum SelfTest {
             let output = auto.output + selected.output + unverifiedRun.output
             for key in f.keys.all {
                 expect(!output.contains(key), "no key value appears in output (\(label))")
+            }
+        }
+    }
+
+    /// A persisted poll failure disqualifies the source key, even while its
+    /// credential row is active. Retirement records also constrain selection.
+    private static func verifyClaudeEnvEntryReconcileRefusals(in dir: URL, session: URLSession) async throws {
+        for file in ClaudeTokenFiles.EnvEntryRef.files {
+            let f = try await staleEnvFixture(
+                in: dir, session: session, name: "refusals", fileKeys: staleLayout(file),
+                storedSibling: true, rolledHere: true)
+            let db = try openDatabase(f.dbPath)
+            let poller = OAuthPoller(dbPath: f.dbPath, apiClient: AnthropicAPIClient(session: session))
+            let ref = StaleEnvFixture.ref(file)
+            let args = ["--account", f.seatId]
+            let selectedArgs = args + ["--file", file, "--index", ref.index]
+            let drift = OAuthPoller.claudeOrgDriftMessage(rowId: f.seatId, reportedOrg: "org-other")!
+            for diagnostic in [drift, ProviderAPIError.unauthorizedMessage] {
+                try db.run("UPDATE oauth_credentials SET last_error = ? WHERE account_id = ?", diagnostic, f.seatId)
+                for selection in [nil, ref] as [ClaudeTokenFiles.EnvEntryRef?] {
+                    expectEqual(recoveryError {
+                        _ = try poller.reconcileClaudeEnvEntry(
+                            matching: f.seatId, selection: selection, directories: [f.tokenDirectory.path])
+                    }, .unusableCurrentKey(f.seatId), "an active credential with a known rejection is refused")
+                    if let cli = resolveCLIBinary() {
+                        let result = try reconcileViaCLI(cli, selection == nil ? args : selectedArgs, fixture: f)
+                        expectEqual(result.status, 1, "the CLI refuses the unusable source credential")
+                        for key in f.keys.all {
+                            expect(!result.output.contains(key), "the rejection does not expose a key")
+                        }
+                    }
+                    for name in ClaudeTokenFiles.EnvEntryRef.files {
+                        expectEqual(try Data(contentsOf: f.folder.appendingPathComponent(name)),
+                                    Data(f.originals[name]!.utf8), "refused recovery preserves every byte of \(name)")
+                    }
+                }
+            }
+
+            try db.run("UPDATE oauth_credentials SET last_error = NULL WHERE account_id = ?", f.seatId)
+            let fingerprint = SHA256.hex(Data(f.keys.k1.utf8))
+            // A contradictory history is unsafe too. Then leave only the
+            // sibling's record, the original review's explicit-selection case.
+            guard let siblingId = f.siblingId else { throw CheckFailed(message: "missing sibling seat") }
+            try db.run("INSERT INTO claude_retired_tokens (fingerprint, account_id) VALUES (?, ?)", fingerprint, siblingId)
+            for conflicting in [true, false] {
+                if !conflicting {
+                    try db.run("DELETE FROM claude_retired_tokens WHERE fingerprint = ? AND account_id = ?",
+                               fingerprint, f.seatId)
+                }
+                let report = try poller.reconcileClaudeEnvEntry(matching: f.seatId, directories: [f.tokenDirectory.path])
+                expectEqual(report.unresolved, [ref], "a retired key without exclusive ownership remains unresolved")
+                expectEqual(report.recovered, [], "automatic recovery leaves the sibling's retired credential alone")
+                expectEqual(recoveryError {
+                    _ = try poller.reconcileClaudeEnvEntry(
+                        matching: f.seatId, selection: ref, directories: [f.tokenDirectory.path])
+                }, .anotherSeatKey(ref), "selection cannot override another seat's retirement record")
+                if let cli = resolveCLIBinary() {
+                    let result = try reconcileViaCLI(cli, selectedArgs, fixture: f)
+                    expectEqual(result.status, 1, "the CLI refuses the retired sibling key")
+                    expect(result.output.contains("\(ref.label) holds another seat's key"), "the refusal names the entry")
+                    for key in f.keys.all {
+                        expect(!result.output.contains(key), "the retirement refusal does not expose a key")
+                    }
+                }
+                for name in ClaudeTokenFiles.EnvEntryRef.files {
+                    expectEqual(try Data(contentsOf: f.folder.appendingPathComponent(name)),
+                                Data(f.originals[name]!.utf8), "retired-key refusal preserves every byte of \(name)")
+                }
+            }
+        }
+    }
+
+    /// Recovery and the importer see the same fields in CRLF files and
+    /// whitespace-padded assignments, including provider and seat-email fields.
+    private static func verifyClaudeEnvEntryReconcileSyntax(in dir: URL, session: URLSession) async throws {
+        for file in ClaudeTokenFiles.EnvEntryRef.files {
+            let f = try await staleEnvFixture(
+                in: dir, session: session, name: "syntax", fileKeys: staleLayout(file),
+                storedSibling: true, rolledHere: true)
+            let siblingFile = StaleEnvFixture.otherFile(file)
+            let poller = OAuthPoller(dbPath: f.dbPath, apiClient: AnthropicAPIClient(session: session))
+            let ref = StaleEnvFixture.ref(file)
+            let path = f.folder.appendingPathComponent(file)
+            for (newline, equals) in [("\r\n", "="), ("\n", " = "), ("\r\n", " = ")] {
+                let original = [
+                    "# heading — preserve whitespace   ",
+                    "ACCOUNT_EMAIL_3\(equals)different@example.test",
+                    "ACCOUNT_SEAT_EMAIL_3\(equals)B@EXAMPLE.TEST",
+                    "ACCOUNT_PROVIDER_3\(equals)anthropic",
+                    "ACCOUNT_KEY_3\(equals)\(f.keys.k1)  ",
+                    "",
+                    "ACCOUNT_EMAIL_4\(equals)B@EXAMPLE.TEST",
+                    "ACCOUNT_PROVIDER_4\(equals)zai",
+                    "ACCOUNT_KEY_4\(equals)other-provider-key",
+                    "# final comment without a newline"
+                ].joined(separator: newline)
+                let expected = Data(original.replacingOccurrences(of: f.keys.k1, with: f.keys.k3).utf8)
+                let parsed = poller.parseAccountPairs(original)
+                expectEqual(parsed.map(\.email), [StaleEnvFixture.email, "B@EXAMPLE.TEST"], "importer reads both entries")
+                expectEqual(parsed.map(\.provider), [.anthropic, .zai], "importer identifies both providers")
+                expectEqual(parsed.first?.token, f.keys.k1, "importer reads the stale key")
+
+                for selection in [nil, ref] as [ClaudeTokenFiles.EnvEntryRef?] {
+                    try Data(original.utf8).write(to: path)
+                    let report = try poller.reconcileClaudeEnvEntry(
+                        matching: f.seatId, selection: selection, directories: [f.tokenDirectory.path])
+                    expectEqual(report.recovered, [ref], "recovery recognizes the importer's syntax")
+                    expectEqual(try Data(contentsOf: path), expected, "only the selected key's bytes change")
+                    expectEqual(try Data(contentsOf: f.folder.appendingPathComponent(siblingFile)),
+                                Data(f.originals[siblingFile]!.utf8), "the sibling file is byte-identical")
+                    expectEqual(try f.mode(file) & 0o777, 0o600, "the rewritten file stays 0600")
+                }
+
+                if let cli = resolveCLIBinary() {
+                    try Data(original.utf8).write(to: path)
+                    let result = try reconcileViaCLI(cli, ["--account", f.seatId], fixture: f)
+                    expectEqual(result.status, 0, "the CLI recovers the formatted entry")
+                    expect(result.output.contains("Recovered \(ref.label)"), "the CLI names the recovered entry")
+                    expectEqual(try Data(contentsOf: path), expected, "CLI recovery changes only the selected key")
+                    for key in f.keys.all {
+                        expect(!result.output.contains(key), "CLI recovery does not expose a key")
+                    }
+                }
+
+                let rotation = ClaudeTokenFiles.Rotation(
+                    email: StaleEnvFixture.email, previousKey: f.keys.k1, key: f.keys.k3,
+                    otherSeatKeys: [f.keys.sibling])
+                let rotated = ClaudeTokenFiles.rewriteAccountsEnv(original, rotation: rotation)
+                expectEqual(rotated.replaced, 1, "ordinary rotation reads the same env syntax")
+                expectEqual(Data(rotated.content.utf8), expected, "ordinary rotation also preserves unrelated bytes")
+                expectEqual(rotated.ambiguous, [], "the other provider is excluded from rotation")
+
+                // Provider and key assignments use the importer's last-wins
+                // semantics. Preserve an earlier shadowed key verbatim.
+                let repeated = "ACCOUNT_PROVIDER_3\(equals)zai" + newline
+                    + "ACCOUNT_KEY_3\(equals)\(f.keys.sibling)" + newline + original
+                try Data(repeated.utf8).write(to: path)
+                let report = try poller.reconcileClaudeEnvEntry(
+                    matching: f.seatId, selection: ref, directories: [f.tokenDirectory.path])
+                expectEqual(report.recovered, [ref], "the last provider and key assignments identify the entry")
+                expectEqual(try Data(contentsOf: path),
+                            Data(repeated.replacingOccurrences(of: f.keys.k1, with: f.keys.k3).utf8),
+                            "the earlier shadowed key and all line endings are preserved")
             }
         }
     }

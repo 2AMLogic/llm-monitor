@@ -166,6 +166,24 @@ enum AccountEnv {
     static let emailPrefix = "ACCOUNT_EMAIL_"
     static let seatEmailPrefix = "ACCOUNT_SEAT_EMAIL_"
 
+    /// Split into lines without normalizing the original line endings.
+    static func lines(in content: String) -> [Substring] {
+        content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    }
+
+    /// Parse one assignment using the account importer's whitespace rules.
+    /// The value's range also lets credential rewrites preserve all other bytes.
+    static func assignment(in line: Substring) -> (name: String, value: String, valueRange: Range<String.Index>)? {
+        guard let eq = line.firstIndex(of: "=") else { return nil }
+        let name = line[..<eq].trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, !name.hasPrefix("#") else { return nil }
+        let raw = line[line.index(after: eq)...]
+        let value = raw.trimmingCharacters(in: .whitespaces)
+        let range = value.isEmpty ? raw.endIndex..<raw.endIndex : raw.range(of: value, options: .literal)
+        guard let range else { return nil }
+        return (name, value, range)
+    }
+
     static func containsAccounts(_ content: String) -> Bool {
         (content.contains(emailPrefix) || content.contains(seatEmailPrefix))
             && (content.contains("ACCOUNT_KEY_") || content.contains("ACCOUNT_PROVIDER_"))
@@ -1160,19 +1178,17 @@ class OAuthPoller: ObservableObject {
         var unresolved: [ClaudeTokenFiles.EnvEntryRef] = []
     }
 
-    /// Whether `key` is a credential this seat retired. A seat records each
-    /// key it replaces, by fingerprint only. That record is the one proof that
-    /// an unrecognized env key was this seat's rather than another
-    /// membership's, so it is what an unselected recovery requires.
-    private func isRetiredClaudeKey(_ key: String, of accountId: String, in db: Connection) throws -> Bool {
-        guard !tableColumns(db, "claude_retired_tokens").isEmpty else { return false }
+    /// Seats recorded as having retired this credential. An empty set means
+    /// its ownership is unknown on this host.
+    private func retiredClaudeKeyOwners(_ key: String, in db: Connection) throws -> Set<String> {
+        guard !tableColumns(db, "claude_retired_tokens").isEmpty else { return [] }
         let rows = try db.prepare("SELECT account_id FROM claude_retired_tokens WHERE fingerprint = ?")
             .bind(SHA256.hex(Data(key.utf8)))
         var owners = Set<String>()
         while let row = try rows.stepRow() {
             if let id = row[0] as? String { owners.insert(id) }
         }
-        return owners == [accountId]
+        return owners
     }
 
     /// Give an env entry that missed a rotation the seat's current key (#420).
@@ -1186,11 +1202,11 @@ class OAuthPoller: ObservableObject {
     ///
     /// With `selection` (a file and an index, because the same index can occur
     /// in both files) that entry must be an Anthropic entry for the seat's
-    /// email and must not hold another seat's key; the operator vouches for
-    /// the rest. Without one, an entry is recovered only when it is the only
-    /// unrecognized one across both files **and** the seat is known to have
-    /// retired its key. Otherwise nothing is written and each unrecognized
-    /// entry is reported as unresolved.
+    /// email and must not hold a current or retired key of another seat;
+    /// the operator vouches for the rest. Without one, an entry is recovered
+    /// only when it is the only unrecognized one across both files **and**
+    /// the seat is known to have retired its key. Otherwise nothing is written
+    /// and each unrecognized entry is reported as unresolved.
     func reconcileClaudeEnvEntry(
         matching selector: String, selection: ClaudeTokenFiles.EnvEntryRef? = nil,
         directories: [String] = ClaudeTokenFiles.directories()
@@ -1210,6 +1226,15 @@ class OAuthPoller: ObservableObject {
         }
         guard let key = try uniqueActiveClaudeToken(in: db, for: accountId) else {
             throw ClaudeTokenFiles.RecoveryError.noCurrentKey(accountId)
+        }
+        // Polling may leave a rejected or mismatched credential active.
+        // Check its persisted diagnostic under the same lock as the key read.
+        let lastError = try db.scalar("""
+            SELECT last_error FROM oauth_credentials WHERE account_id = ? AND is_active = 1
+            AND COALESCE(provider, 'anthropic') = 'anthropic' AND access_token = ?
+            """, accountId, key) as? String
+        if lastError == ProviderAPIError.unauthorizedMessage || lastError?.hasPrefix(Self.claudeDriftPrefix) == true {
+            throw ClaudeTokenFiles.RecoveryError.unusableCurrentKey(accountId)
         }
         // The set `updateAccountsEnvFiles` protects: every credential of
         // another account, and every token file's token but this seat's own.
@@ -1245,10 +1270,18 @@ class OAuthPoller: ObservableObject {
             guard let content = try content(of: selection.file) else {
                 throw ClaudeTokenFiles.RecoveryError.fileMissing(selection.file)
             }
-            switch ClaudeTokenFiles.entryState(in: content, at: selection, recovery: recovery) {
+            let entries = ClaudeTokenFiles.parseEnvEntries(content)
+            switch ClaudeTokenFiles.entryState(in: entries, at: selection.index, recovery: recovery) {
             case .current:
                 report.current = [selection]
             case .unverified:
+                guard let staleKey = entries.keyByIndex[selection.index] else {
+                    throw ClaudeTokenFiles.RecoveryError.noKey(selection)
+                }
+                let owners = try retiredClaudeKeyOwners(staleKey, in: db)
+                guard owners.isEmpty || owners == [accountId] else {
+                    throw ClaudeTokenFiles.RecoveryError.anotherSeatKey(selection)
+                }
                 try recover(ClaudeTokenFiles.recoverAccountsEnvEntry(in: content, at: selection, recovery: recovery),
                             at: selection)
                 report.recovered = [selection]
@@ -1271,7 +1304,7 @@ class OAuthPoller: ObservableObject {
             }
         }
         guard unrecognized.count == 1, let target = unrecognized.first,
-              try isRetiredClaudeKey(target.seatEntry.key, of: accountId, in: db) else {
+              try retiredClaudeKeyOwners(target.seatEntry.key, in: db) == [accountId] else {
             report.unresolved = unrecognized.map(\.seatEntry.entry)
             return report
         }
@@ -2387,21 +2420,15 @@ class OAuthPoller: ObservableObject {
     /// still requires the email/key pair it always did.
     func parseAccountPairs(_ content: String) -> [ParsedAccountEntry] {
         var env: [String: String] = [:]
-        for line in content.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
-            guard let eqIndex = trimmed.firstIndex(of: "=") else { continue }
-            let key = String(trimmed[trimmed.startIndex..<eqIndex]).trimmingCharacters(in: .whitespaces)
-            let value = String(trimmed[trimmed.index(after: eqIndex)...]).trimmingCharacters(in: .whitespaces)
-            env[key] = value
+        for line in AccountEnv.lines(in: content) {
+            if let field = AccountEnv.assignment(in: line) { env[field.name] = field.value }
         }
 
         let emailPrefixes = [AccountEnv.emailPrefix, AccountEnv.seatEmailPrefix]
         let indices = Set(env.keys.compactMap { key -> String? in
             guard let prefix = emailPrefixes.first(where: key.hasPrefix) else { return nil }
             let index = key.dropFirst(prefix.count)
-            guard !index.isEmpty, !index.hasPrefix("0"),
-                  index.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            guard ClaudeTokenFiles.isEnvIndex(String(index)) else { return nil }
             return String(index)
         }).sorted { NaturalSort.compareDigitRuns($0, $1) == .orderedAscending }
 
