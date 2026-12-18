@@ -12,6 +12,11 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-18
+
+- **PR #417**: fix: one account row per seat of a Claude org
+- **Issue #404** (closed): Two seats in the same organization collapse into one account (account id = organization id)
+
 ### 2026-12-17
 
 - **PR #422**: Bump Repo Skills 0.26.1 -> 0.29.20
