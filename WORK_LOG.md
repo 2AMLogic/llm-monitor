@@ -12,6 +12,10 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-17
+
+- **PR #422**: Bump Repo Skills 0.26.1 -> 0.29.20
+
 ### 2026-12-08
 
 - **Issue #412** (closed): docs: record how `claudeauth` shares `accounts.env` with this app
