@@ -1,5 +1,8 @@
 import CoreFoundation
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// `llm-monitor selftest` — assertions over the portable core, runnable on
 /// macOS and Linux with no network, no credentials, and no package
@@ -87,7 +90,37 @@ enum SelfTest {
         ("CodexQuotaContainerReleaseDigest", { testCodexQuotaContainerReleaseDigest() }),
         ("CodexListSnapshotSummary", { testCodexListSnapshotSummary() }),
         ("ClaudeTokenFileScanning", { testClaudeTokenFileScanning() }),
+        ("ClaudeTokenFileAliasCollision", { runClaudeSeatFixture(verifyClaudeTokenFileAliasCollision) }),
         ("ClaudeTokenTargetAndAccountsEnv", { testClaudeTokenTargetAndAccountsEnv() }),
+        ("ClaudeTokenSeatImports", { runClaudeSeatFixture(verifyClaudeSeatImports) }),
+        ("ClaudeTokenClipboardSeats", { runClaudeSeatFixture(verifyClaudeClipboardSeats) }),
+        ("ClaudeTokenSeatAwareClipboardFormat", { runClaudeSeatFixture(verifySeatAwareClipboardFormat) }),
+        ("ClaudeTokenPasteReplacement", { runClaudeSeatFixture(verifyClaudePasteReplacement) }),
+        ("CodexPasteKeepsSharedEmailHomes", { runClaudeSeatFixture(verifyCodexPasteKeepsSharedEmailHomes) }),
+        ("ClaudeTokenPasteKeepsSeatAtIndex100", { runClaudeSeatFixture(verifyPasteKeepsSeatAtIndex100) }),
+        ("ClaudeTokenRetiredSeatData", { runClaudeSeatFixture(verifyRetiredSeatData) }),
+        ("ClaudeTokenDelayedResponses", { runClaudeSeatFixture(verifyDelayedClaudeResponses) }),
+        ("ClaudeTokenOverlappingSyncs", { runClaudeSeatFixture(verifyOverlappingClaudeSyncs) }),
+        ("ClaudeTokenDelayedCompetingClaims", { runClaudeSeatFixture(verifyDelayedClaudeFileClaims) }),
+        ("ClaudeTokenConcurrentEnvImport", { runClaudeSeatFixture(verifyConcurrentClaudeEnvImport) }),
+        ("ClaudeTokenOwnershipAcrossImportRotations", {
+            runClaudeSeatFixture { try await verifyClaudeTokenOwnershipAcrossImports(in: $0, session: $1, sharedNewToken: false) }
+        }),
+        ("ClaudeTokenRejectsCompetingBatchClaims", {
+            runClaudeSeatFixture { try await verifyClaudeTokenOwnershipAcrossImports(in: $0, session: $1, sharedNewToken: true) }
+        }),
+        ("AccountSyncSkipsStaleUnnamedClaudeSeat", { runClaudeSeatFixture(verifyStaleUnnamedClaudeBundle) }),
+        ("AccountSyncRejectsConflictingRecords", { runClaudeSeatFixture(verifyConflictingBundleRecords) }),
+        ("AccountSyncRejectsMixedSeatCredentials", { runClaudeSeatFixture(verifyMixedSeatCredentials) }),
+        ("AccountSyncKeepsTokenOwnersAcrossRotations", { runClaudeSeatFixture(verifyBundleTokenOwnership) }),
+        ("AccountSyncRejectsCompetingBatchClaims", { runClaudeSeatFixture(verifyCompetingBundleClaims) }),
+        ("AccountSyncSeatAwareBundleFormat", { runClaudeSeatFixture(verifySeatAwareBundleFormat) }),
+        ("AccountSyncRejectsUnidentifiedMetadata", { runClaudeSeatFixture(verifyUnidentifiedBundleMetadata) }),
+        ("ClaudeTokenMembershipRotation", { runClaudeSeatFixture(verifyClaudeMembershipRotation) }),
+        ("ClaudeTokenEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeEnvKeyOwnership) }),
+        ("ClaudeTokenEnvOnlyMembership", { runClaudeSeatFixture(verifyClaudeEnvOnlyMembership) }),
+        ("ClaudeTokenColdEnvKeyOwnership", { runClaudeSeatFixture(verifyClaudeColdEnvKeyOwnership) }),
+        ("ClaudeTokenRepairWithSibling", { runClaudeSeatFixture(verifyClaudeRepairWithSibling) }),
         ("ClaudeAccountRekey", { testClaudeAccountRekey() }),
         // The macOS-only ProviderColumnVisibility entry is spliced in here by
         // `suite` below (an `#if` cannot sit inside an array literal).
@@ -168,6 +201,7 @@ enum SelfTest {
         ("ExportAccountsEnvCodexOnlyHostIsNotGenuinelyEmpty", { testExportAccountsEnvCodexOnlyHostIsNotGenuinelyEmpty() }),
         ("ExportAccountsEnvGenuinelyEmptyStoreReturnsNil", { testExportAccountsEnvGenuinelyEmptyStoreReturnsNil() }),
         ("ParseAccountPairsBackwardCompatibleWithOldFormat", { testParseAccountPairsBackwardCompatibleWithOldFormat() }),
+        ("ParseAccountPairsSortsSparseIndices", { testParseAccountPairsSortsSparseIndices() }),
         ("ParseAccountPairsRoundTripsOpenAIFields", { testParseAccountPairsRoundTripsOpenAIFields() }),
         ("ParseAccountPairsAcceptsKeylessCodexIdentity", { testParseAccountPairsAcceptsKeylessCodexIdentity() }),
         ("CodexHomeLabelDerivation", { testCodexHomeLabelDerivation() }),
@@ -2238,7 +2272,7 @@ enum SelfTest {
     /// identity value replaced by a fixture string. Deliberately includes the
     /// two findings that broke the static-analysis hypothesis: a **weekly**
     /// `primary_window` and a **null** `secondary_window`.
-    private static let openAIUsageFixture = """
+    private nonisolated static let openAIUsageFixture = """
     {
       "user_id": "user-fixture",
       "account_id": "acct-fixture",
@@ -2333,6 +2367,10 @@ enum SelfTest {
             expectEqual(files.first?.email, "agent-1@example.com", "the pool index supplies the email for a chezmoi file too")
             expectEqual(files.last?.token, fakeClaudeToken("18"), "whitespace around a token is stripped")
 
+            put(chezmoi, "index.json", #"{"accounts":[{"name":"agent1-2amlogic","email":"local@example.com"}]}"#)
+            expectEqual(ClaudeTokenFiles.scan(directories: [chezmoi, pool]).first?.email, "local@example.com",
+                        "the higher-priority copy keeps its own index's name-only assignment")
+
             expectEqual(ClaudeTokenFiles.directories(environment: ["LLM_MONITOR_CLAUDE_TOKEN_DIRS": "/a:/b"]), ["/a", "/b"],
                         "LLM_MONITOR_CLAUDE_TOKEN_DIRS replaces the default list")
             let noPool = ClaudeTokenFiles.directories(environment: ["LOOM_SHARED_TOKENS_DIR": " "])
@@ -2345,43 +2383,1766 @@ enum SelfTest {
     }
 
     private static func testClaudeTokenTargetAndAccountsEnv() {
-        let ids: Set<String> = ["org-a", "org-wrong18"]
-        let byEmail = ["agent-1@x.com": "org-a", "agent-18@x.com": "org-wrong18"]
-        expectEqual(ClaudeTokenFiles.resolveTarget(reportedOrg: "org-a", fileEmail: "agent-1@x.com",
-                                                   existingIds: ids, claudeIdByEmail: byEmail),
-                    .roll(accountId: "org-a"), "a token whose org has a row rolls that row in place")
-        expectEqual(ClaudeTokenFiles.resolveTarget(reportedOrg: "org-real18", fileEmail: "AGENT-18@x.com",
-                                                   existingIds: ids, claudeIdByEmail: byEmail),
+        let accounts: [String: String?] = ["org-a": "agent-1@x.com", "org-wrong18": "agent-18@x.com"]
+        expectEqual(try? ClaudeTokenFiles.resolveTarget(reportedOrg: "org-a", fileEmail: "agent-1@x.com",
+                                                        existing: accounts),
+                    .roll(accountId: "org-a"), "a matching seat rolls in place")
+        expectEqual(try? ClaudeTokenFiles.resolveTarget(reportedOrg: "org-real18", fileEmail: "AGENT-18@x.com",
+                                                        existing: accounts, verifiedOldId: "org-wrong18"),
                     .rekey(from: "org-wrong18", to: "org-real18"),
-                    "an unknown org plus a known email re-keys the mis-keyed row (the agent-18 case)")
-        expectEqual(ClaudeTokenFiles.resolveTarget(reportedOrg: "org-new", fileEmail: nil,
-                                                   existingIds: ids, claudeIdByEmail: byEmail),
-                    .create(accountId: "org-new"), "an unknown org with no email is a new account")
+                    "the old credential confirms that its row was mis-keyed")
+        expectEqual(try? ClaudeTokenFiles.resolveTarget(reportedOrg: "org-real18", fileEmail: "AGENT-18@x.com",
+                                                        existing: accounts),
+                    .create(accountId: "org-real18"), "email alone cannot move history between organizations")
+        expectEqual(try? ClaudeTokenFiles.resolveTarget(reportedOrg: "org-new", fileEmail: nil,
+                                                        existing: accounts),
+                    .create(accountId: "org-new"), "an unknown org can add its first seat without email")
+        let seats: [String: String?] = ["org-team": "a@x.com", "org-team:b@x.com": "b@x.com"]
+        expectEqual(try? ClaudeTokenFiles.resolveTarget(reportedOrg: "org-team", fileEmail: " B@x.com ",
+                                                        existing: seats),
+                    .roll(accountId: "org-team:b@x.com"), "a legacy compound seat is resolved by normalized email")
+        expectEqual(try? ClaudeTokenFiles.resolveTarget(reportedOrg: "org-team", fileEmail: "a@x.com",
+                                                        existing: seats),
+                    .roll(accountId: "org-team"), "the first seat keeps the bare org row")
 
         let env = """
             # header comment
             ACCOUNT_EMAIL_1=agent-1@x.com
             ACCOUNT_KEY_1=OLD-1
             ACCOUNT_EMAIL_2=robb@x.com
-            ACCOUNT_KEY_2=OLD-CLAUDE
+            ACCOUNT_KEY_2=OLD- CLAUDE
             ACCOUNT_EMAIL_3=robb@x.com
             ACCOUNT_KEY_3=ZAI-KEY
             ACCOUNT_PROVIDER_3=zai
             """
-        let result = ClaudeTokenFiles.rewriteAccountsEnv(env, keysByEmail: ["agent-1@x.com": "NEW-1", "ROBB@x.com": "NEW-R"])
-        expectEqual(result?.replaced, 2, "both rolled Claude entries are replaced")
-        expect(result?.content.contains("ACCOUNT_KEY_1=NEW-1") == true && result?.content.contains("ACCOUNT_KEY_2=NEW-R") == true,
+        let first = ClaudeTokenFiles.rewriteAccountsEnv(env, rotation: .init(
+            email: "agent-1@x.com", previousKey: "OLD-1", key: "NEW-1", otherSeatKeys: []))
+        let rotation = ClaudeTokenFiles.Rotation(
+            email: "robb@x.com", previousKey: "OLD-CLAUDE", key: "NEW-R", otherSeatKeys: [])
+        let result = ClaudeTokenFiles.rewriteAccountsEnv(first.content, rotation: rotation)
+        expectEqual(first.replaced + result.replaced, 2, "both rolled Claude entries are replaced")
+        expect(result.content.contains("ACCOUNT_KEY_1=NEW-1") && result.content.contains("ACCOUNT_KEY_2=NEW-R"),
                "rolled keys land on their own index")
-        expect(result?.content.contains("ACCOUNT_KEY_3=ZAI-KEY") == true,
+        expect(result.content.contains("ACCOUNT_KEY_3=ZAI-KEY"),
                "another provider's entry sharing the email is never given a Claude token")
-        expect(result?.content.hasPrefix("# header comment") == true, "comments and order are preserved")
-        expect(ClaudeTokenFiles.rewriteAccountsEnv(env, keysByEmail: ["agent-1@x.com": "OLD-1"]) == nil,
-               "an unchanged key rewrites nothing")
+        expect(result.content.hasPrefix("# header comment"), "comments and order are preserved")
+        expectEqual(ClaudeTokenFiles.rewriteAccountsEnv(result.content, rotation: rotation).replaced, 0, "an unchanged key rewrites nothing")
+        let ambiguous = env + "\nACCOUNT_EMAIL_4=ROBB@x.com\nACCOUNT_KEY_4=OLD-CLAUDE"
+        let skipped = ClaudeTokenFiles.rewriteAccountsEnv(ambiguous, rotation: rotation)
+        expectEqual(skipped.content, ambiguous, "duplicate old credentials cannot disambiguate env indices")
+        expectEqual(skipped.ambiguous, ["2", "4"], "unresolved indices are reported")
+
+        let unverified = env + "\nACCOUNT_EMAIL_4=ROBB@x.com\nACCOUNT_KEY_4=UNKNOWN"
+        let mixed = ClaudeTokenFiles.rewriteAccountsEnv(unverified, rotation: rotation)
+        expectEqual(mixed.content, unverified.replacingOccurrences(of: "OLD- CLAUDE", with: "NEW-R"),
+                    "only the entry holding the previous key rotates")
+        expectEqual(mixed.ambiguous, ["4"], "an unverified key is reported even alongside a verified rotation")
 
         expect(OAuthPoller.claudeOrgDriftMessage(rowId: "org-a", reportedOrg: "org-a") == nil, "no drift for a matching org")
         expect(OAuthPoller.claudeOrgDriftMessage(rowId: "org-a", reportedOrg: "") == nil, "no org reported is not drift")
         expect(OAuthPoller.claudeOrgDriftMessage(rowId: "org-wrong18", reportedOrg: "org-real18")?.contains("org-real") == true,
                "a mismatched org is reported, naming the org the token answers as")
+        expect(OAuthPoller.claudeOrgDriftMessage(rowId: "org-team:b@x.com", reportedOrg: "org-team") == nil,
+               "a second seat's row is not drift for its own org")
+        expect(OAuthPoller.claudeOrgDriftMessage(rowId: "org-team:b@x.com", reportedOrg: "org-other") != nil,
+               "a second seat's row still reports a token of another org")
+
+        expectEqual(try? ClaudeSeat.accountId(org: "org-team", email: nil, existing: seats,
+                                              tokenMatches: ["org-team:b@x.com"]), "org-team:b@x.com",
+                    "an email-less known token keeps its stored seat")
+        expect((try? ClaudeSeat.accountId(org: "org-team", email: nil, existing: seats,
+                                         tokenMatches: Set(seats.keys))) == nil,
+               "an email-less token duplicated across seats is ambiguous")
+        expect((try? ClaudeSeat.accountId(org: "org-team", email: "a@x.com", existing: seats,
+                                         tokenMatches: ["org-team:b@x.com"])) == nil,
+               "a known sibling token contradicts the supplied email")
+        let unnamedSeat: [String: String?] = ["org-team": nil]
+        let separateSeat = try? ClaudeSeat.accountId(org: "org-team", email: "b@x.com", existing: unnamedSeat)
+        expect(separateSeat?.hasPrefix("org-team:seat-") == true && separateSeat?.contains("@") == false,
+               "an unmatched email gets an opaque ID and leaves an unnamed legacy seat intact")
+        let legacyLabel = Account(id: "org-team", accountName: "a@example.test", email: "b@example.test",
+                                  plan: nil, lastUpdated: nil, latestPercent: nil)
+        expectEqual(legacyLabel.displayName, "a@example.test", "the legacy label remains editable")
+        expectEqual(legacyLabel.distinctClaudeSeatEmail, "b@example.test", "the row also identifies the actual seat")
+        let matchingLabel = Account(id: "org-team", accountName: "B@example.test", email: "b@example.test",
+                                    plan: nil, lastUpdated: nil, latestPercent: nil)
+        expect(matchingLabel.distinctClaudeSeatEmail == nil, "an equivalent label already identifies the seat")
+    }
+
+    private class ClaudeSeatFixtureProtocol: URLProtocol, @unchecked Sendable {
+        static func token(_ seat: String) -> String {
+            "sk-ant-oat01-" + String(repeating: "fixture-", count: 4) + seat
+        }
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            guard let url = request.url, let auth = request.value(forHTTPHeaderField: "Authorization") else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            let isFirstSeat = auth == "Bearer \(Self.token("a"))"
+            let otherOrg = auth == "Bearer \(Self.token("other-org"))"
+            let status = auth == "Bearer \(Self.token("fallback"))" && url.path == "/v1/messages" ? 503 : 200
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: [
+                "anthropic-organization-id": otherOrg ? "org-other" : "org-team",
+                "anthropic-ratelimit-unified-5h-utilization": otherOrg ? "0.4" : (isFirstSeat ? "0.1" : "0.8"),
+                "anthropic-ratelimit-unified-7d-utilization": isFirstSeat ? "0.2" : "0.9",
+            ])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            let body = url == OpenAIAPIClient.usageURL ? SelfTest.openAIUsageFixture : "{}"
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
+    }
+
+    private final class DelayedClaudeSeatProtocol: ClaudeSeatFixtureProtocol, @unchecked Sendable {
+        @MainActor static var beforeResponse: (() async -> Void)?
+
+        override func startLoading() {
+            Task { @MainActor in
+                await Self.beforeResponse?()
+                super.startLoading()
+            }
+        }
+    }
+
+    private static func verifyDelayedClaudeResponses(in dir: URL, session: URLSession) async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DelayedClaudeSeatProtocol.self]
+        let delayed = URLSession(configuration: config)
+        defer {
+            DelayedClaudeSeatProtocol.beforeResponse = nil
+            delayed.invalidateAndCancel()
+        }
+
+        for model in ["haiku", "fable", "roll-before-submit", "roll-during-validation"] {
+            let path = dir.appendingPathComponent("\(model).db").path
+            let store = UsageStore(dbPath: path)
+            store.ensureDatabase()
+            let db = try openDatabase(path)
+            let importer = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: delayed))
+            let org = "org-team"
+            let first = await importer.addAccountWithToken(ClaudeSeatFixtureProtocol.token("a"), email: "a@example.test")
+            expectEqual(first.orgId, org, "\(model): A owns the bare org ID when the request starts")
+            guard let selection = poller.claudeRollSelection(for: org) else {
+                expect(false, "\(model): capture A's selection before replacing it")
+                return
+            }
+            let replaceSeat: @MainActor () async -> Void = {
+                expect(store.deleteAccount(accountId: org), "\(model): delete A")
+                let added = await importer.addAccountWithToken(ClaudeSeatFixtureProtocol.token("b"), email: "b@example.test")
+                expectEqual(added.orgId, org, "\(model): B reuses A's ID")
+            }
+            if model == "roll-before-submit" {
+                await replaceSeat()
+                DelayedClaudeSeatProtocol.beforeResponse = {
+                    expect(false, "Roll Token rejects a stale selection before starting validation")
+                }
+            } else {
+                DelayedClaudeSeatProtocol.beforeResponse = replaceSeat
+            }
+            if model == "haiku" {
+                await poller.pollAll()
+            } else if model == "fable" {
+                _ = await poller.probeFableDue()
+            } else {
+                let rolled = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("new-a"), selection: selection)
+                expectEqual(rolled.error, ClaudeSeat.IdentityError.selectionChanged.localizedDescription,
+                            "\(model): Roll Token rejects the superseded seat selection")
+            }
+            DelayedClaudeSeatProtocol.beforeResponse = nil
+
+            let history = try db.prepare("""
+                SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
+                """).bind(org).map { $0.compactMap { $0 as? Double } }
+            expectEqual(history, [[80, 90]], "\(model): only B's reading belongs to the reused ID")
+            expectEqual(importer.currentToken(for: org), ClaudeSeatFixtureProtocol.token("b"),
+                        "\(model): B keeps its credential")
+            let archives = try db.prepare("""
+                SELECT probe_model, headers FROM probe_snapshots WHERE account_id = ? ORDER BY id
+                """).bind(org).map { ($0[0] as? String, UsageStore.parseHeaders($0[1] as? String ?? "")) }
+            expectEqual(archives.compactMap { $0.0 }, ["haiku"], "\(model): only B's initial snapshot is archived")
+            expectEqual(archives.first?.1?["anthropic-ratelimit-unified-5h-utilization"], "0.8",
+                        "\(model): the archived headers belong to B")
+            if model == "fable" {
+                let probed = await poller.probeFableDue()
+                expectEqual(probed, 1, "B is immediately eligible for its own Fable probe")
+                let raw = try db.scalar("SELECT headers FROM probe_snapshots WHERE account_id = ? AND probe_model = 'fable'", org)
+                expectEqual(UsageStore.parseHeaders(raw as? String ?? "")?["anthropic-ratelimit-unified-5h-utilization"],
+                            "0.8", "the current credential's Fable response is archived")
+            }
+        }
+    }
+
+    private static func verifyOverlappingClaudeSyncs(in dir: URL, session: URLSession) async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DelayedClaudeSeatProtocol.self]
+        let delayed = URLSession(configuration: config)
+        defer {
+            DelayedClaudeSeatProtocol.beforeResponse = nil
+            delayed.invalidateAndCancel()
+        }
+        let seed = ClaudeSeatFixtureProtocol.token("seed")
+        let old = ClaudeSeatFixtureProtocol.token("a")
+        let new = ClaudeSeatFixtureProtocol.token("b")
+        let org = "org-team"
+        let email = "seat@example.test"
+
+        for change in ["overlap", "file", "index", "seat"] {
+            let fixture = dir.appendingPathComponent(change)
+            let tokens = fixture.appendingPathComponent("tokens")
+            try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: true)
+            let tokenFile = tokens.appendingPathComponent("seat.token")
+            let index = tokens.appendingPathComponent("index.json")
+            try #"{"accounts":[{"file":"seat.token","email":"seat@example.test"}]}"#.write(
+                to: index, atomically: true, encoding: .utf8)
+            try old.write(to: tokenFile, atomically: true, encoding: .utf8)
+            let env = fixture.appendingPathComponent("accounts.env")
+            let originalEnv = "ACCOUNT_EMAIL_1=\(email)\nACCOUNT_KEY_1=\(seed)\n"
+            try originalEnv.write(to: env, atomically: true, encoding: .utf8)
+            let path = fixture.appendingPathComponent("usage.db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let cli = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: delayed))
+            let app = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let added = await app.addAccountWithToken(seed, email: email)
+            expectEqual(added.orgId, org, "\(change): seed the existing seat")
+            DelayedClaudeSeatProtocol.beforeResponse = {
+                do {
+                    switch change {
+                    case "index":
+                        try #"{"accounts":[{"file":"seat.token","email":"other@example.test"}]}"#.write(
+                            to: index, atomically: true, encoding: .utf8)
+                    case "seat":
+                        let rolled = await app.addAccountWithToken(new, email: email)
+                        expectEqual(rolled.orgId, org, "rotate the same seat during file validation")
+                    default:
+                        try new.write(to: tokenFile, atomically: true, encoding: .utf8)
+                        if change == "overlap" {
+                            let result = await app.syncClaudeTokenFiles(directories: [tokens.path])
+                            expectEqual(result.first?.success, true, "app commits the newer file while CLI validation waits")
+                        }
+                    }
+                } catch {
+                    expect(false, "\(change): could not update rotation fixture: \(error)")
+                }
+            }
+            let stale = await cli.syncClaudeTokenFiles(directories: [tokens.path])
+            DelayedClaudeSeatProtocol.beforeResponse = nil
+            expect(stale.first?.success == false && stale.first?.error?.contains("changed during sync") == true,
+                   "\(change): stale file validation is reported without committing")
+            let newCredential = change == "overlap" || change == "seat"
+            expectEqual(app.currentToken(for: org), newCredential ? new : seed,
+                        "\(change): stale sync preserves the current credential")
+            expectEqual(try String(contentsOf: env, encoding: .utf8),
+                        change == "overlap" ? originalEnv.replacingOccurrences(of: seed, with: new) : originalEnv,
+                        "\(change): accounts.env keeps the current key")
+            let db = try openDatabase(path)
+            let history = try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ? ORDER BY id")
+                .bind(org).compactMap { $0[0] as? Double }
+            expectEqual(history, newCredential ? [80, 80] : [80], "\(change): discarded responses add no usage")
+            expectEqual(try db.scalar("SELECT COUNT(*) FROM probe_snapshots") as? Int64,
+                        newCredential ? 2 : 1, "\(change): discarded responses add no snapshots")
+        }
+    }
+
+    private static func verifyDelayedClaudeFileClaims(in dir: URL, session: URLSession) async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DelayedClaudeSeatProtocol.self]
+        let delayed = URLSession(configuration: config)
+        defer {
+            DelayedClaudeSeatProtocol.beforeResponse = nil
+            delayed.invalidateAndCancel()
+        }
+
+        let tokenA = ClaudeSeatFixtureProtocol.token("a")
+        let tokenB = ClaudeSeatFixtureProtocol.token("b")
+        let disputed = ClaudeSeatFixtureProtocol.token("rotated-b")
+        let sources = [
+            ("a.token", "accounts.env"), ("a.token", "accounts.local.env"), ("a.token", "b.token"),
+            ("accounts.env", "b.token"), ("accounts.env", "accounts.local.env"), ("accounts.env", "accounts.env"),
+            ("accounts.local.env", "b.token"), ("accounts.env", "override A"),
+        ]
+        for (initial, late) in sources {
+            let source = "\(initial) then \(late)"
+            let fixture = dir.appendingPathComponent(source)
+            let tokens = fixture.appendingPathComponent("tokens")
+            try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: true)
+            try """
+                {"accounts":[{"file":"a.token","email":"a@example.test"},{"file":"b.token","email":"b@example.test"}]}
+                """.write(to: tokens.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+            let entryA = "ACCOUNT_EMAIL_1=a@example.test\nACCOUNT_KEY_1=\(disputed)\n"
+            let entryB = "ACCOUNT_SEAT_EMAIL_100=b@example.test\nACCOUNT_KEY_100=\(disputed)\n"
+            let indexed = initial == "a.token"
+            if indexed {
+                try disputed.write(to: tokens.appendingPathComponent(initial), atomically: true, encoding: .utf8)
+                try entryB.replacingOccurrences(of: disputed, with: tokenB).write(
+                    to: fixture.appendingPathComponent("accounts.env"), atomically: true, encoding: .utf8)
+            } else {
+                try entryA.write(to: fixture.appendingPathComponent(initial), atomically: true, encoding: .utf8)
+            }
+            let path = fixture.appendingPathComponent("usage.db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let seed = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let a = await seed.addAccountWithToken(tokenA, email: "a@example.test")
+            let b = await seed.addAccountWithToken(tokenB, email: "b@example.test")
+            guard let idA = a.orgId, let idB = b.orgId, idA != idB else {
+                expect(false, "\(source): seed both seats")
+                continue
+            }
+
+            DelayedClaudeSeatProtocol.beforeResponse = {
+                DelayedClaudeSeatProtocol.beforeResponse = nil
+                do {
+                    if late == "b.token" {
+                        try disputed.write(to: tokens.appendingPathComponent(late), atomically: true, encoding: .utf8)
+                    } else if late == "override A" {
+                        try entryA.replacingOccurrences(of: disputed, with: tokenA).write(
+                            to: fixture.appendingPathComponent("accounts.local.env"), atomically: true, encoding: .utf8)
+                    } else {
+                        let content = initial == late ? entryA + entryB : entryB
+                        try content.write(to: fixture.appendingPathComponent(late), atomically: true, encoding: .utf8)
+                    }
+                } catch {
+                    expect(false, "\(source): could not introduce the competing claim: \(error)")
+                }
+            }
+            let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: delayed))
+            let result: [EnvImportResult]
+            if indexed {
+                result = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+            } else {
+                let overrides = ["LLM_MONITOR_CLAUDE_TOKEN_DIRS": tokens.path,
+                                 "LLM_MONITOR_ZAI_DIR": fixture.appendingPathComponent("empty-zai").path]
+                let previous = ProcessInfo.processInfo.environment
+                for (key, value) in overrides { setenv(key, value, 1) }
+                defer {
+                    for key in overrides.keys {
+                        if let value = previous[key] { setenv(key, value, 1) } else { unsetenv(key) }
+                    }
+                }
+                result = await poller.syncFromAccountFiles(includeCodexProfiles: false)
+            }
+            let expectedError: ClaudeSeat.IdentityError = late == "override A" ? .importChanged : .conflictingBatchClaims
+            expectEqual(result.map(\.success), [false], "\(source): sync rejects the stale assignment")
+            expectEqual(result.first?.error, expectedError.localizedDescription, "\(source): sync reports why")
+            expectEqual(poller.currentToken(for: idA), tokenA, "\(source): sync preserves A's credential")
+            expectEqual(poller.currentToken(for: idB), tokenB, "\(source): sync preserves B's credential")
+
+            let environment = ["LLM_MONITOR_CLAUDE_TOKEN_DIRS": tokens.path, "LOOM_CODEX_PROFILE_ROOT": ""]
+            expectEqual(await poller.pollDue(environment: environment), 2, "\(source): the next tick polls both seats")
+            expectEqual(poller.currentToken(for: idA), tokenA, "\(source): polling keeps A's credential")
+            expectEqual(poller.currentToken(for: idB), tokenB, "\(source): polling keeps B's credential")
+            let db = try openDatabase(path, readonly: true)
+            let history = try db.prepare("""
+                SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
+                """)
+            expectEqual(history.bind(idA).map { $0.compactMap { $0 as? Double } }, [[10, 20], [10, 20]],
+                        "\(source): only A's readings belong to A")
+            expectEqual(history.bind(idB).map { $0.compactMap { $0 as? Double } }, [[80, 90], [80, 90]],
+                        "\(source): only B's readings belong to B")
+        }
+    }
+
+    private static func verifyConcurrentClaudeEnvImport(in dir: URL, session: URLSession) async throws {
+        enum ImportMode: String, CaseIterable {
+            case single, file, paste, startup
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DelayedClaudeSeatProtocol.self]
+        let delayed = URLSession(configuration: config)
+        defer {
+            DelayedClaudeSeatProtocol.beforeResponse = nil
+            delayed.invalidateAndCancel()
+        }
+        let old = ClaudeSeatFixtureProtocol.token("a")
+        let rotated = ClaudeSeatFixtureProtocol.token("rotated-a")
+        let sibling = ClaudeSeatFixtureProtocol.token("b")
+        let batch = """
+            ACCOUNT_EMAIL_1=b@example.test
+            ACCOUNT_KEY_1=\(sibling)
+            ACCOUNT_EMAIL_2=a@example.test
+            ACCOUNT_KEY_2=\(old)
+            """
+
+        let coldPath = dir.appendingPathComponent("cold.db").path
+        UsageStore(dbPath: coldPath).ensureDatabase()
+        let cold = OAuthPoller(dbPath: coldPath, apiClient: AnthropicAPIClient(session: session))
+        let fresh = await cold.importFromEnvString(batch)
+        let ids = Set(fresh.compactMap(\.accountId))
+        expectEqual(ids.count, 2, "one batch can create two separate seats in an empty organization")
+        expectEqual(Set(ids.map(ClaudeSeat.org(of:))), ["org-team"], "both new seats belong to the same organization")
+
+        for mode in ImportMode.allCases {
+            let single = mode == .single
+            let fixture = dir.appendingPathComponent(mode.rawValue)
+            let tokens = fixture.appendingPathComponent("tokens")
+            try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: true)
+            let path = fixture.appendingPathComponent("usage.db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let app = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let importer = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: delayed))
+            let seatA = await app.addAccountWithToken(old, email: "a@example.test")
+            let seatB = await app.addAccountWithToken(sibling, email: "b@example.test")
+            guard let idA = seatA.orgId, let idB = seatB.orgId, idA != idB else {
+                expect(false, "\(mode): seed both seats before importing")
+                continue
+            }
+
+            let env = fixture.appendingPathComponent("accounts.env")
+            let content = single ? "ACCOUNT_EMAIL_1=a@example.test\nACCOUNT_KEY_1=\(old)\n" : batch
+            try content.write(to: env, atomically: true, encoding: .utf8)
+            let tokenFile = tokens.appendingPathComponent("a.token")
+            try rotated.write(to: tokenFile, atomically: true, encoding: .utf8)
+            try #"{"accounts":[{"file":"a.token","email":"a@example.test"}]}"#.write(
+                to: tokens.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+            DelayedClaudeSeatProtocol.beforeResponse = {
+                DelayedClaudeSeatProtocol.beforeResponse = nil
+                let result = await app.syncClaudeTokenFiles(directories: [tokens.path])
+                expectEqual(result.first?.success, true, "\(mode): rotate A while the first request awaits validation")
+                expectEqual(app.currentToken(for: idA), rotated, "\(mode): the newer credential is committed before validation resumes")
+            }
+
+            let results: [EnvImportResult]
+            switch mode {
+            case .single, .file:
+                results = await importer.importFromEnvFile(url: env)
+            case .paste:
+                results = await importer.importFromEnvString(content)
+            case .startup:
+                let overrides = [
+                    "LLM_MONITOR_CLAUDE_TOKEN_DIRS": tokens.path,
+                    "LLM_MONITOR_ZAI_DIR": fixture.appendingPathComponent("empty-zai").path,
+                ]
+                let previous = ProcessInfo.processInfo.environment
+                for (key, value) in overrides { setenv(key, value, 1) }
+                defer {
+                    for key in overrides.keys {
+                        if let value = previous[key] { setenv(key, value, 1) }
+                        else { unsetenv(key) }
+                    }
+                }
+                results = await importer.syncFromAccountFiles(includeCodexProfiles: false)
+            }
+
+            expectEqual(results.map(\.email), single ? ["a@example.test"] : ["b@example.test", "a@example.test"],
+                        "\(mode): results follow batch order")
+            expectEqual(results.map(\.success), single ? [false] : [true, false], "\(mode): discard the stale entry")
+            expectEqual(results.last?.error, ClaudeSeat.IdentityError.importChanged.localizedDescription,
+                        "\(mode): report the concurrent change to the second seat")
+            expectEqual(app.currentToken(for: idA), rotated, "\(mode): SQLite keeps the rotated credential")
+            expectEqual(app.currentToken(for: idB), sibling, "\(mode): the first seat keeps its own credential")
+            expectEqual(try String(contentsOf: env, encoding: .utf8), content.replacingOccurrences(of: old, with: rotated),
+                        "\(mode): accounts.env keeps the rotated key")
+            expectEqual(try String(contentsOf: tokenFile, encoding: .utf8), rotated, "\(mode): the indexed file keeps the rotated key")
+            let db = try openDatabase(path)
+            let history = try db.prepare("""
+                SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
+                """)
+            expectEqual(history.bind(idA).map { $0.compactMap { $0 as? Double } }, [[10, 20], [80, 90]],
+                        "\(mode): the stale entry adds no usage for the rotated seat")
+            expectEqual(history.bind(idB).map { $0.compactMap { $0 as? Double } }, single ? [[80, 90]] : [[80, 90], [80, 90]],
+                        "\(mode): B has one reading for each successful import")
+            expectEqual(try db.scalar("SELECT COUNT(*) FROM probe_snapshots WHERE account_id = ?", idA) as? Int64, 2,
+                        "\(mode): the stale entry adds no probe snapshot")
+        }
+    }
+
+    private static func verifyClaudeTokenOwnershipAcrossImports(
+        in dir: URL, session: URLSession, sharedNewToken: Bool
+    ) async throws {
+        enum ImportMode: String, CaseIterable {
+            case paste, envFile, startup, tokenFiles, startupSplit
+        }
+
+        let a = ClaudeSeatFixtureProtocol.token("a")
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        let rotated = ClaudeSeatFixtureProtocol.token("rotated-b")
+        let c = ClaudeSeatFixtureProtocol.token("other-org")
+        for mode in ImportMode.allCases {
+            if mode == .startupSplit && !sharedNewToken { continue }
+            for rotationFirst in [false, true] {
+                let scenario = "\(mode.rawValue)-\(rotationFirst)"
+                let folder = dir.appendingPathComponent(scenario)
+                let tokens = folder.appendingPathComponent("tokens")
+                try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: true)
+                let path = folder.appendingPathComponent("usage.db").path
+                UsageStore(dbPath: path).ensureDatabase()
+                let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+                let seatA = await poller.addAccountWithToken(a, email: "a@example.test")
+                let seatB = await poller.addAccountWithToken(b, email: "b@example.test")
+                guard let idA = seatA.orgId, let idB = seatB.orgId, idA != idB else {
+                    expect(false, "\(scenario): seed both seats")
+                    continue
+                }
+                // A's copy of the shared token contains an internal space.
+                let conflict = (email: "a@example.test", token: sharedNewToken ? ClaudeSeatFixtureProtocol.token("rotated- b") : b)
+                let rotation = (email: "b@example.test", token: rotated)
+                let unrelated = (email: "c@example.test", token: c)
+                let entries = rotationFirst ? [rotation, conflict, unrelated] : [conflict, rotation, unrelated]
+                let envEntries = mode == .startupSplit ? [entries[0], entries[2]] : entries
+                let indices = mode == .startup ? [1, 100, 101] : [1, 2, 3]
+                let content = zip(indices, envEntries).map { index, entry in
+                    "ACCOUNT_EMAIL_\(index)=\(entry.email)\nACCOUNT_KEY_\(index)=\(entry.token)\n"
+                }.joined()
+                let env = folder.appendingPathComponent("accounts.env")
+                try content.write(to: env, atomically: true, encoding: .utf8)
+                let results: [EnvImportResult]
+                if mode == .tokenFiles || mode == .startupSplit {
+                    let fileEntries = mode == .startupSplit ? [entries[1]] : entries
+                    let index = try fileEntries.enumerated().map { ordinal, entry in
+                        let file = "\(ordinal).token"
+                        try entry.token.write(to: tokens.appendingPathComponent(file), atomically: true, encoding: .utf8)
+                        return ["file": file, "email": entry.email]
+                    }
+                    try JSONSerialization.data(withJSONObject: ["accounts": index]).write(
+                        to: tokens.appendingPathComponent("index.json"))
+                }
+                switch mode {
+                case .paste:
+                    results = await poller.importFromEnvString(content)
+                case .envFile:
+                    results = await poller.importFromEnvFile(url: env)
+                case .startup, .startupSplit:
+                    let overrides = [
+                        "LLM_MONITOR_CLAUDE_TOKEN_DIRS": tokens.path,
+                        "LLM_MONITOR_ZAI_DIR": folder.appendingPathComponent("empty-zai").path,
+                    ]
+                    let previous = ProcessInfo.processInfo.environment
+                    for (key, value) in overrides { setenv(key, value, 1) }
+                    defer {
+                        for key in overrides.keys {
+                            if let value = previous[key] { setenv(key, value, 1) }
+                            else { unsetenv(key) }
+                        }
+                    }
+                    results = await poller.syncFromAccountFiles(includeCodexProfiles: false)
+                case .tokenFiles:
+                    results = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+                }
+                let expectedOrder = mode == .startupSplit ? [entries[0], entries[2], entries[1]] : entries
+                expectEqual(results.map(\.email), expectedOrder.map(\.email), "\(scenario): imports run in fixture order")
+                expectEqual(results.filter(\.success).map(\.email).sorted(),
+                            sharedNewToken ? [unrelated.email] : [rotation.email, unrelated.email],
+                            "\(scenario): reject disputed claims and commit the remaining entries")
+                let rejection = results.first(where: { $0.email == conflict.email })?.error
+                let error: ClaudeSeat.IdentityError = sharedNewToken ? .conflictingBatchClaims : .conflictingIdentity
+                expect(rejection?.hasSuffix(error.localizedDescription) == true,
+                       "\(scenario): A's entry reports a seat conflict")
+                expectEqual(poller.currentToken(for: idA), a, "\(scenario): A keeps its original credential")
+                expectEqual(poller.currentToken(for: idB), sharedNewToken ? b : rotated, "\(scenario): B keeps its own credential")
+                expectEqual(poller.currentToken(for: "org-other"), c, "\(scenario): C's import commits")
+                if sharedNewToken {
+                    expectEqual(try String(contentsOf: env, encoding: .utf8), content,
+                                "\(scenario): the disputed credential leaves accounts.env intact")
+                }
+                let db = try openDatabase(path, readonly: true)
+                let history = try db.prepare("""
+                    SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
+                    """)
+                expectEqual(history.bind(idA).map { $0.compactMap { $0 as? Double } }, [[10, 20]],
+                            "\(scenario): A's history contains only A's reading")
+                expectEqual(history.bind(idB).map { $0.compactMap { $0 as? Double } },
+                            sharedNewToken ? [[80, 90]] : [[80, 90], [80, 90]],
+                            "\(scenario): B has readings only from owned credentials")
+                if mode == .startupSplit {
+                    let environment = ["LLM_MONITOR_CLAUDE_TOKEN_DIRS": tokens.path, "LOOM_CODEX_PROFILE_ROOT": ""]
+                    expectEqual(await poller.pollDue(environment: environment), 3, "\(scenario): all three seats poll")
+                    expectEqual(poller.currentToken(for: idA), a, "\(scenario): polling preserves A's credential")
+                    expectEqual(poller.currentToken(for: idB), b, "\(scenario): polling preserves B's credential")
+                    expectEqual(history.bind(idA).map { $0.compactMap { $0 as? Double } }, [[10, 20], [10, 20]],
+                                "\(scenario): A is polled with its original key")
+                    expectEqual(history.bind(idB).map { $0.compactMap { $0 as? Double } }, [[80, 90], [80, 90]],
+                                "\(scenario): B is polled with its original key")
+
+                    let envSeat = entries[0]
+                    let originalKey = rotationFirst ? b : a
+                    try "ACCOUNT_EMAIL_1=\(envSeat.email)\nACCOUNT_KEY_1=\(originalKey)\n".write(
+                        to: folder.appendingPathComponent("accounts.local.env"), atomically: true, encoding: .utf8)
+                    _ = await poller.pollDue(environment: environment)
+                    expectEqual(poller.currentToken(for: rotationFirst ? idA : idB), rotated,
+                                "\(scenario): the next tick accepts the file when the local override clears the conflict")
+                    expectEqual(poller.currentToken(for: rotationFirst ? idB : idA), originalKey,
+                                "\(scenario): the seat in the effective account list retains its credential")
+                }
+            }
+        }
+    }
+
+    private static func verifyStaleUnnamedClaudeBundle(in dir: URL, session: URLSession) async throws {
+        let sourcePath = dir.appendingPathComponent("source.db").path
+        UsageStore(dbPath: sourcePath).ensureDatabase()
+        let source = OAuthPoller(dbPath: sourcePath, apiClient: AnthropicAPIClient(session: session))
+        let old = ClaudeSeatFixtureProtocol.token("a")
+        let rotated = ClaudeSeatFixtureProtocol.token("rotated-a")
+        let other = ClaudeSeatFixtureProtocol.token("other-org")
+        _ = await source.addAccountWithToken(other, email: "other@example.test")
+        _ = await source.addAccountWithToken(old)
+        try openDatabase(sourcePath).run("UPDATE accounts SET last_updated = '2026-12-01T00:00:00Z'")
+        let backup = try AccountSync.exportBundle(dbPath: sourcePath)
+        expectEqual(backup.accounts.map(\.id), ["org-other", "org-team"], "the legacy seat follows the unrelated account in the backup")
+        expectEqual(backup.accounts.last?.email, nil, "the backup predates the seat's email")
+
+        for email in [nil, "a@example.test"] as [String?] {
+            let path = dir.appendingPathComponent(email == nil ? "unnamed.db" : "named.db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let db = try openDatabase(path)
+            let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let seat = await poller.addAccountWithToken(old)
+            guard let id = seat.orgId else {
+                expect(false, "seed the legacy seat in the destination")
+                return
+            }
+            if let email {
+                let named = await poller.addAccountWithToken(old, email: email)
+                expectEqual(named.orgId, id, "the known token binds the email to the original row")
+            }
+            guard let selection = poller.claudeRollSelection(for: id) else {
+                expect(false, "select the original seat for rotation")
+                return
+            }
+            let roll = await poller.addAccountWithToken(rotated, selection: selection)
+            expectEqual(roll.orgId, id, "the replacement key is stored on the original row")
+            let localDate = "2026-12-10T00:00:00Z"
+            try db.run("UPDATE accounts SET last_updated = ? WHERE id = ?", localDate, id)
+
+            let result = try AccountSync.importBundle(backup, dbPath: path)
+            expectEqual(result.created, 1, "restore imports the unrelated account")
+            expectEqual(result.skipped, 1, "restore skips the older unnamed record")
+            expectEqual(poller.currentToken(for: "org-other"), other, "the unrelated credential is committed")
+            expectEqual(poller.currentToken(for: id), rotated, "the rotated key survives restore")
+            expectEqual(try db.scalar("SELECT email FROM accounts WHERE id = ?", id) as? String, email,
+                        "restore preserves the destination email")
+            expectEqual(try db.scalar("SELECT last_updated FROM accounts WHERE id = ?", id) as? String, localDate,
+                        "restore preserves the destination timestamp")
+            let history = try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ? ORDER BY id")
+                .bind(id).compactMap { $0[0] as? Double }
+            expectEqual(history, email == nil ? [10, 80] : [10, 10, 80], "the original seat retains its history")
+
+            try db.run("UPDATE accounts SET last_updated = '2026-11-30T00:00:00Z' WHERE id = ?", id)
+            let newer = try AccountSync.importBundle(backup, dbPath: path)
+            expectEqual(newer.rejected, 1, "the newer unnamed record needs the seat's identity before writing")
+            expectEqual(newer.outcomes.last?.action, .rejectedIdentity(ClaudeSeat.IdentityError.emailRequired.localizedDescription),
+                        "the newer bundle reports the missing seat email")
+            expectEqual(poller.currentToken(for: id), rotated, "the newer ambiguous record leaves the credential intact")
+        }
+    }
+
+    private static func verifyConflictingBundleRecords(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("mixed.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let token = ClaudeSeatFixtureProtocol.token("b")
+        _ = await poller.addAccountWithToken(token, email: "b@example.test")
+        var bundle = try AccountSync.exportBundle(dbPath: path)
+        guard var conflict = bundle.accounts.first, !conflict.credentials.isEmpty else {
+            expect(false, "the seed exports a seat and credential")
+            return
+        }
+        conflict.email = "a@example.test"
+        var good = conflict
+        good.id = "org-other"
+        good.email = "other@example.test"
+        good.credentials[0].accessToken = ClaudeSeatFixtureProtocol.token("other-org")
+        var wrongProvider = conflict
+        wrongProvider.provider = "zai"
+        bundle.accounts = [good, conflict, wrongProvider]
+
+        let result = try AccountSync.importBundle(bundle, dbPath: path)
+        expectEqual(result.created, 1, "a valid record commits alongside rejected records")
+        expectEqual(result.rejected, 2, "both the token conflict and the provider mismatch are counted")
+        expectEqual(result.outcomes.map(\.id), ["org-other", "org-team", "org-team"], "each source record gets an outcome")
+        var report: [String] = []
+        result.report { report.append($0) }
+        expect(report.contains { $0.contains("org-team (a@example.test)") && $0.contains("conflicts") },
+               "the rejection identifies the source record and explains the conflicting identity")
+        expect(report.contains { $0.contains("org-team (a@example.test)") && $0.contains("zai") && $0.contains("anthropic") },
+               "the provider mismatch identifies the record and both providers")
+        expectEqual(poller.currentToken(for: good.id), good.credentials[0].accessToken, "the valid credential survives commit")
+        let db = try openDatabase(path)
+        expectEqual(try db.scalar("SELECT email FROM accounts WHERE id = 'org-team'") as? String, "b@example.test",
+                    "a rejected record cannot rename the seat")
+        expectEqual(poller.currentToken(for: "org-team"), token, "the existing seat retains its credential")
+    }
+
+    private static func verifyMixedSeatCredentials(in dir: URL, session: URLSession) async throws {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping mixed-seat CLI checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        let sourcePath = dir.appendingPathComponent("source.db").path
+        UsageStore(dbPath: sourcePath).ensureDatabase()
+        let source = OAuthPoller(dbPath: sourcePath, apiClient: AnthropicAPIClient(session: session))
+        let tokenA = ClaudeSeatFixtureProtocol.token("a")
+        let tokenB = ClaudeSeatFixtureProtocol.token("b")
+        let tokenC = ClaudeSeatFixtureProtocol.token("other-org")
+        _ = await source.addAccountWithToken(tokenA, email: "a@example.test")
+        _ = await source.addAccountWithToken(tokenB, email: "b@example.test")
+        _ = await source.addAccountWithToken(tokenC, email: "c@example.test")
+        let exported = try AccountSync.exportBundle(dbPath: sourcePath)
+        guard let a = exported.accounts.first(where: { $0.email == "a@example.test" }),
+              let b = exported.accounts.first(where: { $0.email == "b@example.test" }),
+              let c = exported.accounts.first(where: { $0.email == "c@example.test" }),
+              let credentialA = a.credentials.first, let credentialB = b.credentials.first else {
+            expect(false, "fixture exports A, B and the unrelated account C")
+            return
+        }
+        var seed = exported
+        seed.accounts = [a, b]
+        for (index, credentials) in [[credentialA, credentialB], [credentialB, credentialA]].enumerated() {
+            let path = dir.appendingPathComponent("destination-\(index).db").path
+            _ = try AccountSync.importBundle(seed, dbPath: path)
+            var mixed = a
+            mixed.credentials = credentials
+            mixed.lastUpdated = "2099-01-01T00:00:00Z"
+            var incoming = exported
+            incoming.accounts = [mixed, c]
+            let result = try AccountSyncRemote.runProcess(
+                executable: "/usr/bin/env",
+                arguments: ["\(reentryGuardEnvKey)=1", cli, "accounts", "import", "-", "--db", path],
+                input: try JSONEncoder().encode(incoming), timeout: 10)
+            expectEqual(result.status, 1, "CLI reports a rejected mixed-seat record (order \(index))")
+            expect(String(decoding: result.stdout, as: UTF8.self).contains("1 rejected (unresolved identity)"),
+                   "only the mixed record is rejected")
+            let local = OAuthPoller(dbPath: path)
+            expectEqual(local.currentToken(for: a.id), tokenA, "A keeps its credential")
+            expectEqual(local.currentToken(for: b.id), tokenB, "B keeps its credential")
+            expectEqual(local.currentToken(for: c.id), tokenC, "C commits after the rejected record")
+            let db = try openDatabase(path)
+            expectEqual(try db.scalar("SELECT last_updated FROM accounts WHERE id = ?", a.id) as? String,
+                        a.lastUpdated, "the rejected record leaves A's metadata intact")
+        }
+    }
+
+    private static func verifyBundleTokenOwnership(in dir: URL, session: URLSession) async throws {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping bundle ownership CLI checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        let sourcePath = dir.appendingPathComponent("source.db").path
+        UsageStore(dbPath: sourcePath).ensureDatabase()
+        let source = OAuthPoller(dbPath: sourcePath, apiClient: AnthropicAPIClient(session: session))
+        let tokenA = ClaudeSeatFixtureProtocol.token("a")
+        let tokenB = ClaudeSeatFixtureProtocol.token("b")
+        let tokenC = ClaudeSeatFixtureProtocol.token("other-org")
+        _ = await source.addAccountWithToken(tokenA, email: "a@example.test")
+        _ = await source.addAccountWithToken(tokenB, email: "b@example.test")
+        _ = await source.addAccountWithToken(tokenC, email: "c@example.test")
+        let exported = try AccountSync.exportBundle(dbPath: sourcePath)
+        guard let a = exported.accounts.first(where: { $0.email == "a@example.test" }),
+              let b = exported.accounts.first(where: { $0.email == "b@example.test" }),
+              let c = exported.accounts.first(where: { $0.email == "c@example.test" }),
+              let originalCredential = b.credentials.first else {
+            expect(false, "fixture exports A, B and the unrelated account C")
+            return
+        }
+
+        var seed = exported
+        seed.accounts = [a, b]
+        var conflict = a
+        conflict.credentials = [originalCredential]
+        conflict.lastUpdated = "2099-01-01T00:00:00Z"
+        var rotation = b
+        rotation.credentials[0].accessToken = "fixture-b-rotated"
+        rotation.lastUpdated = "2099-01-02T00:00:00Z"
+        var secondRotation = rotation
+        secondRotation.credentials[0].accessToken = "fixture-b-rotated-again"
+        secondRotation.lastUpdated = "2099-01-03T00:00:00Z"
+        var intermediateConflict = conflict
+        intermediateConflict.credentials = rotation.credentials
+
+        let cases = [
+            (records: [conflict, rotation, c], expectedRotation: rotation, rejected: 1),
+            (records: [rotation, conflict, c], expectedRotation: rotation, rejected: 1),
+            (records: [rotation, secondRotation, intermediateConflict, c], expectedRotation: secondRotation, rejected: 2),
+        ]
+        for (index, testCase) in cases.enumerated() {
+            let path = dir.appendingPathComponent("destination-\(index).db").path
+            _ = try AccountSync.importBundle(seed, dbPath: path)
+            var incoming = exported
+            incoming.accounts = testCase.records
+            let data = try JSONEncoder().encode(incoming)
+            let local = OAuthPoller(dbPath: path)
+            for attempt in 1...2 {
+                let context = "bundle case \(index), attempt \(attempt)"
+                let result = try AccountSyncRemote.runProcess(
+                    executable: "/usr/bin/env",
+                    arguments: ["\(reentryGuardEnvKey)=1", cli, "accounts", "import", "-", "--db", path],
+                    input: data, timeout: 10)
+                expectEqual(result.status, 1, "CLI reports A's conflict in \(context)")
+                expect(String(decoding: result.stdout, as: UTF8.self).contains("\(testCase.rejected) rejected (unresolved identity)"),
+                       "the disputed records are rejected in \(context)")
+                expectEqual(local.currentToken(for: a.id), tokenA, "A retains its token in \(context)")
+                expectEqual(local.currentToken(for: b.id), testCase.expectedRotation.credentials[0].accessToken,
+                            "B's latest rotation is preserved in \(context)")
+                expectEqual(local.currentToken(for: c.id), tokenC, "C keeps its token in \(context)")
+            }
+        }
+    }
+
+    private static func verifyCompetingBundleClaims(in dir: URL, session: URLSession) async throws {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping bundle ownership CLI checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        let sourcePath = dir.appendingPathComponent("source.db").path
+        UsageStore(dbPath: sourcePath).ensureDatabase()
+        let source = OAuthPoller(dbPath: sourcePath, apiClient: AnthropicAPIClient(session: session))
+        let tokenA = ClaudeSeatFixtureProtocol.token("a")
+        let tokenB = ClaudeSeatFixtureProtocol.token("b")
+        let tokenC = ClaudeSeatFixtureProtocol.token("other-org")
+        let sharedToken = ClaudeSeatFixtureProtocol.token("shared")
+        let a = await source.addAccountWithToken(tokenA, email: "a@example.test")
+        let b = await source.addAccountWithToken(tokenB, email: "b@example.test")
+        _ = await source.addAccountWithToken(tokenC, email: "c@example.test")
+        guard let idA = a.orgId, let idB = b.orgId, idA != idB else {
+            expect(false, "seed two different seats in the source")
+            return
+        }
+        let sourceDB = try openDatabase(sourcePath)
+        try sourceDB.run("UPDATE oauth_credentials SET access_token = ? WHERE account_id IN (?, ?)", sharedToken, idA, idB)
+        try sourceDB.run("UPDATE accounts SET last_updated = '2099-01-01T00:00:00Z'")
+
+        for first in [idA, idB] {
+            try sourceDB.run("UPDATE accounts SET sort_order = CASE id WHEN ? THEN 0 WHEN 'org-other' THEN 2 ELSE 1 END", first)
+            let payload = try AccountSync.exportJSON(dbPath: sourcePath)
+            let path = dir.appendingPathComponent("destination-\(first).db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let local = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            _ = await local.addAccountWithToken(tokenA, email: "a@example.test")
+            _ = await local.addAccountWithToken(tokenB, email: "b@example.test")
+            let result = try AccountSyncRemote.runProcess(
+                executable: "/usr/bin/env",
+                arguments: ["\(reentryGuardEnvKey)=1", cli, "accounts", "import", "-", "--db", path],
+                input: payload, timeout: 10)
+            expectEqual(result.status, 1, "the CLI reports both disputed assignments for first seat \(first)")
+            expect(String(decoding: result.stdout, as: UTF8.self).contains("2 rejected (unresolved identity)"),
+                   "two disputed records are rejected")
+            expectEqual(local.currentToken(for: idA), tokenA, "A keeps its credential")
+            expectEqual(local.currentToken(for: idB), tokenB, "B keeps its credential")
+            expectEqual(local.currentToken(for: "org-other"), tokenC, "C imports independently")
+            let db = try openDatabase(path, readonly: true)
+            let history = try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ? ORDER BY id")
+            expectEqual(history.bind(idA).compactMap { $0[0] as? Double }, [10], "A keeps its original reading")
+            expectEqual(history.bind(idB).compactMap { $0[0] as? Double }, [80], "B keeps its original reading")
+        }
+    }
+
+    private static func verifySeatAwareBundleFormat(in dir: URL, session: URLSession) async throws {
+        // This is the required field in the pre-seat receiver's decoder.
+        struct LegacyBundle: Decodable {
+            let accounts: [AccountSync.ExportedAccount]
+        }
+        let tokenA = ClaudeSeatFixtureProtocol.token("a")
+        let tokenB = ClaudeSeatFixtureProtocol.token("b")
+        let sourcePath = dir.appendingPathComponent("source.db").path
+        UsageStore(dbPath: sourcePath).ensureDatabase()
+        let source = OAuthPoller(dbPath: sourcePath, apiClient: AnthropicAPIClient(session: session))
+        _ = await source.addAccountWithToken(tokenB, email: "b@example.test")
+        _ = await source.addAccountWithToken(tokenA, email: "a@example.test")
+        try openDatabase(sourcePath).run("UPDATE accounts SET last_updated = '2099-01-01T00:00:00Z'")
+        let payload = try AccountSync.exportJSON(dbPath: sourcePath)
+        let decoder = JSONDecoder()
+        do {
+            _ = try decoder.decode(LegacyBundle.self, from: payload)
+            expect(false, "a pre-seat receiver must reject the bundle before importing")
+        } catch DecodingError.keyNotFound(let key, _) {
+            expectEqual(key.stringValue, "accounts", "the legacy receiver's required field is absent")
+        }
+
+        let bundle = try decoder.decode(AccountSync.ExportBundle.self, from: payload)
+        expectEqual(bundle.formatVersion, AccountSync.formatVersion, "the new receiver reads the seat-aware bundle")
+        expectEqual(bundle.accounts.first { $0.id == "org-team" }?.email, "b@example.test", "B owns the bare ID on the source")
+        let destination = dir.appendingPathComponent("destination.db").path
+        UsageStore(dbPath: destination).ensureDatabase()
+        let local = OAuthPoller(dbPath: destination, apiClient: AnthropicAPIClient(session: session))
+        _ = await local.addAccountWithToken(tokenA, email: "a@example.test")
+        let result = try AccountSync.importBundle(bundle, dbPath: destination)
+        expectEqual(result.created, 1, "B imports as a new seat")
+        expectEqual(result.updated, 1, "A imports onto its existing seat")
+        let db = try openDatabase(destination, readonly: true)
+        expectEqual(try db.scalar("SELECT email FROM accounts WHERE id = 'org-team'") as? String, "a@example.test",
+                    "A keeps the original ID on the destination")
+        expectEqual(try db.scalar("SELECT session_percent FROM usage_history WHERE account_id = 'org-team'") as? Double,
+                    10, "A keeps its local reading")
+
+        let backup = Data("""
+            {"formatVersion":1,"exportedAt":"2026-09-16T00:00:00Z","sourceHost":"old-host","accounts":[
+              {"id":"org-old","email":"legacy@example.test","lastUpdated":"2026-09-16T00:00:00Z","sortOrder":0,"credentials":[]}
+            ]}
+            """.utf8)
+        let decodedBackup = try decoder.decode(AccountSync.ExportBundle.self, from: backup)
+        expectEqual(try AccountSync.importBundle(decodedBackup, dbPath: destination).created, 1,
+                    "a seat-aware receiver can still import a legacy backup")
+    }
+
+    private static func verifyUnidentifiedBundleMetadata(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("destination.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let oldToken = ClaudeSeatFixtureProtocol.token("b")
+        let seat = await poller.addAccountWithToken(oldToken, email: "b@example.test")
+        guard let id = seat.orgId else {
+            expect(false, "seed B on the bare organization row")
+            return
+        }
+        let db = try openDatabase(path)
+        let originalDate = "2026-12-01T00:00:00Z"
+        try db.run("UPDATE accounts SET account_name = 'Seat B', last_updated = ? WHERE id = ?", originalDate, id)
+        var backup = try AccountSync.exportBundle(dbPath: path)
+        guard var rotation = backup.accounts.first, !rotation.credentials.isEmpty else {
+            expect(false, "fixture exports B's credential")
+            return
+        }
+        let sourcePath = dir.appendingPathComponent("metadata.db").path
+        UsageStore(dbPath: sourcePath).ensureDatabase()
+        try openDatabase(sourcePath).run("""
+            INSERT INTO accounts (id, account_name, last_updated) VALUES (?, 'Seat A', '2026-12-03T00:00:00Z')
+            """, id)
+        let metadata = try AccountSync.exportBundle(dbPath: sourcePath)
+        let result = try AccountSync.importBundle(metadata, dbPath: path)
+        expectEqual(result.rejected, 1, "metadata with only an occupied bare org ID is rejected")
+        expectEqual(try db.scalar("SELECT account_name FROM accounts WHERE id = ?", id) as? String, "Seat B",
+                    "B retains its display name")
+        expectEqual(try db.scalar("SELECT last_updated FROM accounts WHERE id = ?", id) as? String, originalDate,
+                    "B retains its timestamp")
+
+        rotation.lastUpdated = "2026-12-02T00:00:00Z"
+        rotation.credentials[0].accessToken = "fixture-b-rotated"
+        backup.accounts = [rotation]
+        let rotated = try AccountSync.importBundle(backup, dbPath: path)
+        expectEqual(rotated.updated, 1, "B's rotation wins over B's original timestamp")
+        expectEqual(poller.currentToken(for: id), rotation.credentials[0].accessToken,
+                    "B receives its rotated credential")
+
+        let freshPath = dir.appendingPathComponent("empty.db").path
+        expectEqual(try AccountSync.importBundle(metadata, dbPath: freshPath).created, 1,
+                    "a metadata-only record can restore its unoccupied organization ID")
+    }
+
+    private static func runClaudeSeatFixture(_ verify: @escaping @MainActor (URL, URLSession) async throws -> Void) {
+        withSelfTestTempDir("claude-seat-imports") { dir in
+            let loop = CFRunLoopGetCurrent()
+            var done = false
+            let task = Task {
+                let config = URLSessionConfiguration.ephemeral
+                config.protocolClasses = [ClaudeSeatFixtureProtocol.self]
+                let session = URLSession(configuration: config)
+                defer { session.invalidateAndCancel() }
+                do {
+                    try await verify(dir, session)
+                } catch {
+                    expect(false, "Claude seat import fixture threw: \(error)")
+                }
+                done = true
+                CFRunLoopStop(loop)
+            }
+            let deadline = Date(timeIntervalSinceNow: 15)
+            while !done && Date() < deadline {
+                _ = RunLoop.current.run(mode: .default, before: deadline)
+            }
+            if !done { task.cancel() }
+            expect(done, "the offline Claude seat import fixture finished")
+        }
+    }
+
+    private static func verifyClaudeTokenFileAliasCollision(in dir: URL, session: URLSession) async throws {
+        let alice = #"{"name":"blue","file":"alice.token","email":"a@example.test"}"#
+        let bob = #"{"name":"second","file":"blue.token","email":"b@example.test"}"#
+        let tokenA = ClaudeSeatFixtureProtocol.token("a")
+        let tokenB = ClaudeSeatFixtureProtocol.token("b")
+
+        func writeIndex(_ entries: [String], in directory: URL) throws {
+            let index = #"{"accounts":[\#(entries.joined(separator: ","))]}"#
+            try index.write(to: directory.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+        }
+
+        func verifySync(_ directories: [URL], scenario: String) async throws {
+            let path = dir.appendingPathComponent("\(scenario).db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let results = await poller.syncClaudeTokenFiles(directories: directories.map(\.path))
+            expectEqual(results.map(\.success), [true, true], "both indexed files import (\(scenario))")
+            let db = try openDatabase(path, readonly: true)
+            let history = try db.prepare("""
+                SELECT a.email, c.access_token, h.session_percent, h.weekly_all_percent
+                FROM accounts a JOIN oauth_credentials c ON c.account_id = a.id
+                JOIN usage_history h ON h.account_id = a.id ORDER BY a.email, h.id
+                """)
+            let rows = Array(history)
+            expectEqual(rows.compactMap { $0[0] as? String }, ["a@example.test", "b@example.test"],
+                        "each indexed seat owns one reading (\(scenario))")
+            expectEqual(rows.compactMap { $0[1] as? String }, [tokenA, tokenB],
+                        "each seat keeps its file's credential (\(scenario))")
+            expectEqual(rows.map { $0.compactMap { $0 as? Double } }, [[10, 20], [80, 90]],
+                        "each seat keeps only its own session and weekly usage (\(scenario))")
+        }
+
+        try tokenA.write(to: dir.appendingPathComponent("alice.token"), atomically: true, encoding: .utf8)
+        try tokenB.write(to: dir.appendingPathComponent("blue.token"), atomically: true, encoding: .utf8)
+        for (order, entries) in [[alice, bob], [bob, alice]].enumerated() {
+            try writeIndex(entries, in: dir)
+            try await verifySync([dir], scenario: "index-order-\(order)")
+        }
+
+        let aliceDirectory = dir.appendingPathComponent("alice")
+        let bobDirectory = dir.appendingPathComponent("bob")
+        for directory in [aliceDirectory, bobDirectory] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        }
+        try tokenA.write(to: aliceDirectory.appendingPathComponent("alice.token"), atomically: true, encoding: .utf8)
+        try tokenB.write(to: bobDirectory.appendingPathComponent("blue.token"), atomically: true, encoding: .utf8)
+        try writeIndex([alice], in: aliceDirectory)
+        try writeIndex([bob], in: bobDirectory)
+        try await verifySync([aliceDirectory, bobDirectory], scenario: "alice-directory-first")
+        try await verifySync([bobDirectory, aliceDirectory], scenario: "bob-directory-first")
+
+        // A byte-identical copy of Bob's file in an unindexed directory (first), or
+        // beside Alice's alias, must still resolve to Bob via his explicit filename.
+        let copyDirectory = dir.appendingPathComponent("copy")
+        try FileManager.default.createDirectory(at: copyDirectory, withIntermediateDirectories: false)
+        try tokenB.write(to: copyDirectory.appendingPathComponent("blue.token"), atomically: true, encoding: .utf8)
+        try await verifySync([copyDirectory, aliceDirectory, bobDirectory], scenario: "unindexed-copy-first")
+        try await verifySync([aliceDirectory, copyDirectory, bobDirectory], scenario: "unindexed-copy-middle")
+        let besideDirectory = dir.appendingPathComponent("beside")
+        try FileManager.default.createDirectory(at: besideDirectory, withIntermediateDirectories: false)
+        try tokenA.write(to: besideDirectory.appendingPathComponent("alice.token"), atomically: true, encoding: .utf8)
+        try tokenB.write(to: besideDirectory.appendingPathComponent("blue.token"), atomically: true, encoding: .utf8)
+        try writeIndex([alice], in: besideDirectory)
+        try await verifySync([besideDirectory, bobDirectory], scenario: "copy-beside-alias")
+    }
+
+    private static func verifyClaudeSeatImports(in dir: URL, session: URLSession) async throws {
+        let dbPath = dir.appendingPathComponent("usage.db").path
+        UsageStore(dbPath: dbPath).ensureDatabase()
+        let db = try openDatabase(dbPath)
+        let poller = OAuthPoller(dbPath: dbPath, apiClient: AnthropicAPIClient(session: session))
+        let a = ClaudeSeatFixtureProtocol.token("a")
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        let unknown = ClaudeSeatFixtureProtocol.token("unknown")
+        let fallback = ClaudeSeatFixtureProtocol.token("fallback")
+        let org = "org-team"
+        let emailA = "a@example.test"
+        let emailB = "b@example.test"
+
+        func storedToken(for id: String) throws -> String? {
+            try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = ?", id) as? String
+        }
+
+        func readings(for id: String) throws -> [[Double]] {
+            try db.prepare("""
+                SELECT session_percent, weekly_all_percent FROM usage_history
+                WHERE account_id = ? AND is_synthetic = 0 ORDER BY rowid
+                """).bind(id).map { $0.compactMap { $0 as? Double } }
+        }
+
+        try db.execute("""
+            CREATE TRIGGER reject_snapshot BEFORE INSERT ON probe_snapshots
+            BEGIN SELECT RAISE(ABORT, 'fixture rejects snapshot'); END
+            """)
+        let rejected = await poller.addAccountWithToken(a, email: emailA)
+        expect(rejected.error != nil, "Add Token reports a failed snapshot")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM oauth_credentials") as? Int64, 0,
+                    "a failed Add Token snapshot rolls back its credential")
+        expectEqual(try readings(for: org), [], "a failed Add Token snapshot rolls back its usage")
+        try db.execute("DROP TRIGGER reject_snapshot")
+        let added = await poller.addAccountWithToken(a, email: emailA)
+        expectEqual(added.orgId, org, "the original seat uses the bare org id")
+        let originalHistory = try readings(for: org)
+        expectEqual(originalHistory, [[10, 20]], "the original seat has its own readings")
+
+        let tokens = dir.appendingPathComponent("tokens")
+        try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: false)
+        let env = dir.appendingPathComponent("accounts.env")
+        let originalEnv = "ACCOUNT_EMAIL_1=\(emailA)\nACCOUNT_KEY_1=\(a)\nACCOUNT_EMAIL_2=\(emailB)\nACCOUNT_KEY_2=old-b\n"
+        try originalEnv.write(to: env, atomically: true, encoding: .utf8)
+        let tokenFile = tokens.appendingPathComponent("seat-b.token")
+        try b.write(to: tokenFile, atomically: true, encoding: .utf8)
+        let unlabelled = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+        expectEqual(unlabelled.first?.success, false, "an unlabelled new token cannot target an existing org")
+        expectEqual(try String(contentsOf: env, encoding: .utf8), originalEnv, "rejected sync leaves accounts.env alone")
+
+        try #"{"accounts":[{"file":"seat-b.token","email":"B@example.test"}]}"#.write(
+            to: tokens.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+        try db.execute("""
+            CREATE TRIGGER reject_new_credential BEFORE INSERT ON oauth_credentials
+            BEGIN SELECT RAISE(ABORT, 'fixture rejects credential'); END
+            """)
+        let failed = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+        expectEqual(failed.first?.success, false, "a failed credential write fails the seat import")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM accounts") as? Int64, 1,
+                    "a failed credential write rolls back the new seat")
+        expectEqual(try String(contentsOf: env, encoding: .utf8), originalEnv,
+                    "a failed credential write leaves accounts.env alone")
+        try db.execute("DROP TRIGGER reject_new_credential")
+
+        try db.execute("""
+            CREATE TRIGGER reject_snapshot BEFORE INSERT ON probe_snapshots
+            BEGIN SELECT RAISE(ABORT, 'fixture rejects snapshot'); END
+            """)
+        let rejectedFile = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+        expectEqual(rejectedFile.first?.success, false, "token-file sync reports a failed snapshot")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM accounts") as? Int64, 1,
+                    "a failed token-file snapshot rolls back the new seat")
+        expectEqual(try String(contentsOf: env, encoding: .utf8), originalEnv,
+                    "a failed token-file snapshot preserves accounts.env")
+        try db.execute("DROP TRIGGER reject_snapshot")
+
+        let imported = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+        expectEqual(imported.first?.success, true, "token-file sync imports a previously unknown named seat")
+        guard let seatB = try db.scalar("SELECT id FROM accounts WHERE lower(email) = ?", emailB) as? String,
+              seatB != org else {
+            expect(false, "token-file sync creates a separate account row")
+            return
+        }
+        expectEqual(try storedToken(for: org), a, "token-file sync keeps A's credential")
+        expectEqual(try storedToken(for: seatB), b, "token-file sync stores B's credential with B")
+        expectEqual(try readings(for: org), originalHistory, "token-file sync keeps A's history")
+        expectEqual(try readings(for: seatB), [[80, 90]], "B's reading belongs to B")
+        expectEqual(try String(contentsOf: env, encoding: .utf8), originalEnv,
+                    "the newly created seat cannot claim an unverified env key")
+        expect(imported.first?.warning?.contains("2 in accounts.env") == true,
+               "sync reports the unverified entry for B's email")
+
+        try await verifyClaudeBundleSeatImport(from: dbPath, in: dir, session: session)
+        try await verifyClaudeIndexedRotation(in: dir, session: session)
+
+        let known = await poller.addAccountWithToken(b)
+        expectEqual(known.orgId, seatB, "Add Token without email reuses the stored second seat")
+        let unknownResult = await poller.addAccountWithToken(unknown)
+        expect(unknownResult.orgId == nil && unknownResult.error?.contains("email") == true,
+               "Add Token asks for an email when a new token reports an existing org")
+        guard let selection = poller.claudeRollSelection(for: seatB) else {
+            expect(false, "Roll Token captures B's seat and credential")
+            return
+        }
+        let wrongOrg = await poller.addAccountWithToken(
+            ClaudeSeatFixtureProtocol.token("other-org"), selection: selection)
+        expect(wrongOrg.orgId == nil, "Roll Token rejects a token for another org before saving")
+        let selected = await poller.addAccountWithToken(unknown, selection: selection)
+        expectEqual(selected.orgId, seatB, "explicit seat selection permits a rotation without email")
+        let fallbackResult = await poller.addAccountWithToken(fallback, email: " B@EXAMPLE.TEST ")
+        expectEqual(fallbackResult.orgId, seatB, "count_tokens fallback uses the same named seat")
+        expectEqual(try storedToken(for: seatB), fallback, "fallback rotates B's token")
+        expectEqual(try storedToken(for: org), a, "reimport and fallback keep A's token")
+        expectEqual(try readings(for: org), originalHistory, "reimport and fallback keep A's reading")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM oauth_credentials") as? Int64, 2,
+                    "both seats retain one credential each")
+        let historyB = try readings(for: seatB)
+        expect(historyB.allSatisfy { $0 == [80, 90] }, "all of B's readings stay attributed to B")
+    }
+
+    private static func verifyClaudeClipboardSeats(in dir: URL, session: URLSession) async throws {
+        func host(_ name: String) -> OAuthPoller {
+            let path = dir.appendingPathComponent(name + ".db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            return OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        }
+        let destination = host("destination")
+        let db = try openDatabase(dir.appendingPathComponent("destination.db").path)
+        for seat in ["a", "b"] {
+            let source = host(seat)
+            let added = await source.addAccountWithToken(ClaudeSeatFixtureProtocol.token(seat))
+            expectEqual(added.orgId, "org-team", "each source starts with an unnamed first seat")
+            guard let env = source.exportAccountsEnv()?.env else {
+                expect(false, "Copy includes the unnamed seat")
+                return
+            }
+            expect(env.contains("ACCOUNT_SEAT_EMAIL_1=\n"), "Copy leaves an unknown email empty")
+            let paste = await destination.importFromEnvString(env)
+            expectEqual(paste.first?.success, seat == "a", "only the first unnamed seat can be pasted into this org")
+            if seat == "b" {
+                expect(paste.first?.error?.contains("email") == true, "ambiguous Paste asks for a seat email")
+                let legacy = env.replacingOccurrences(of: "ACCOUNT_SEAT_EMAIL_1=\n", with: "ACCOUNT_EMAIL_1=org-team\n")
+                let retry = await destination.importFromEnvString(legacy)
+                expectEqual(retry.first?.success, false, "a legacy display label is not a seat email")
+            }
+        }
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials") as? String,
+                    ClaudeSeatFixtureProtocol.token("a"), "Paste preserves A's original credential")
+        expectEqual(try db.prepare("SELECT session_percent FROM usage_history WHERE is_synthetic = 0").compactMap { $0[0] as? Double },
+                    [10], "B never contributes a reading to A")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM accounts WHERE email IS NULL") as? Int64, 1,
+                    "the destination retains the unknown email")
+        try db.run("UPDATE accounts SET email = 'org-team'")
+        try db.run("INSERT INTO accounts (id, email) VALUES ('org-team:sibling', 'org-team')")
+        UsageStore(dbPath: dir.appendingPathComponent("destination.db").path).ensureDatabase()
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM accounts") as? Int64, 2,
+                    "opening a legacy database cannot merge seats by a placeholder address")
+    }
+
+    private static func verifySeatAwareClipboardFormat(in dir: URL, session: URLSession) async throws {
+        let sourcePath = dir.appendingPathComponent("source.db").path
+        UsageStore(dbPath: sourcePath).ensureDatabase()
+        let source = OAuthPoller(dbPath: sourcePath, apiClient: AnthropicAPIClient(session: session))
+        let tokenA = ClaudeSeatFixtureProtocol.token("a")
+        let tokenB = ClaudeSeatFixtureProtocol.token("b")
+        _ = await source.addAccountWithToken(tokenA, email: "a@example.test")
+        _ = await source.addAccountWithToken(tokenB, email: "b@example.test")
+        _ = source.declareCodexIdentity(email: "codex@example.test", homeLabel: "agent3")
+        guard let export = source.exportAccountsEnv() else {
+            expect(false, "Copy emits the seeded accounts")
+            return
+        }
+        let content = export.env
+        expectEqual(export.count, 2, "Copy includes both Claude credentials")
+        expectEqual(export.identityOnly, 1, "Copy includes the Codex identity")
+        expect(AccountEnv.containsAccounts(content), "the current Paste button recognizes the clipboard")
+        expect(!content.contains("ACCOUNT_EMAIL_"), "the old Paste button does not recognize the clipboard")
+        // The pre-seat import parser requires a nonempty ACCOUNT_EMAIL_N at
+        // every index before it can read the provider or credential fields.
+        let legacyEmailKeys = content.components(separatedBy: .newlines).compactMap { line in
+            line.split(separator: "=", maxSplits: 1).first.map(String.init)
+        }
+        expect((1...99).allSatisfy { !legacyEmailKeys.contains("ACCOUNT_EMAIL_\($0)") },
+               "the old importer skips all entries, including the Codex identity")
+
+        let destinationPath = dir.appendingPathComponent("destination.db").path
+        UsageStore(dbPath: destinationPath).ensureDatabase()
+        let destination = OAuthPoller(dbPath: destinationPath, apiClient: AnthropicAPIClient(session: session))
+        let results = await destination.importFromEnvString(content)
+        expectEqual(results.map(\.success), [true, true, true], "the current receiver imports the whole clipboard")
+        expectEqual(results.filter(\.identityOnly).map(\.email), ["codex@example.test"], "Codex stays identity-only")
+        let idA = results.first { $0.email == "a@example.test" }?.accountId
+        let idB = results.first { $0.email == "b@example.test" }?.accountId
+        guard let idA, let idB, idA != idB else {
+            expect(false, "the current receiver assigns distinct Claude seat IDs")
+            return
+        }
+        expectEqual(destination.currentToken(for: idA), tokenA, "A keeps its own credential")
+        expectEqual(destination.currentToken(for: idB), tokenB, "B keeps its own credential")
+        let db = try openDatabase(destinationPath, readonly: true)
+        let history = try db.prepare("""
+            SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
+            """)
+        expectEqual(history.bind(idA).map { $0.compactMap { $0 as? Double } }, [[10, 20]],
+                    "A's history contains only A's usage")
+        expectEqual(history.bind(idB).map { $0.compactMap { $0 as? Double } }, [[80, 90]],
+                    "B's history contains only B's usage")
+    }
+
+    private static func verifyCodexPasteKeepsSharedEmailHomes(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        let store = UsageStore(dbPath: path)
+        store.ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, openAIClient: OpenAIAPIClient(session: session))
+        let labels = ["blue", "green"]
+        for (i, label) in labels.enumerated() {
+            poller.saveCodexHomeAccount(accountId: label, email: "shared@example.test", plan: "pro",
+                                        codexHome: dir.appendingPathComponent(".codex-" + label).path)
+            try db.run("INSERT INTO usage_history (account_id, timestamp, session_percent) VALUES (?, ?, ?)",
+                       label, "2026-06-01T00:00:00Z", Double(i + 1))
+        }
+        let added = await poller.addOpenAIAccount(accessToken: "fixture-access-token")
+        expectEqual(added.accountId, "acct-fixture", "a credentialed OpenAI account shares the export")
+        guard let export = poller.exportAccountsEnv() else {
+            expect(false, "Copy emits the Codex homes and credential")
+            return
+        }
+        expectEqual(poller.parseAccountPairs(export.env).compactMap { $0.token == nil ? $0.homeLabel : nil },
+                    labels, "Copy includes each registered home label")
+        let results = await poller.importFromEnvString(export.env)
+        expectEqual(results.map(\.success), [true, true, true], "Paste accepts all three exported OpenAI entries")
+        expectEqual(PasteReplacement.removeOmittedAccounts(from: store, results: results), 0,
+                    "Paste preserves every listed home when its email is shared")
+        for (i, label) in labels.enumerated() {
+            expectEqual(try db.scalar("SELECT codex_home FROM accounts WHERE id = ?", label) as? String,
+                        dir.appendingPathComponent(".codex-" + label).path, "\(label) keeps its registration")
+            expectEqual(try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ?")
+                .bind(label).compactMap { $0[0] as? Double }, [Double(i + 1)], "\(label) keeps its own history")
+        }
+    }
+
+    private static func verifyClaudePasteReplacement(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        let store = UsageStore(dbPath: path)
+        store.ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let a = ClaudeSeatFixtureProtocol.token("a")
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        let email = "b@example.test"
+        _ = await poller.addAccountWithToken(a, email: "a@example.test")
+        guard let seatB = await poller.addAccountWithToken(b, email: email).orgId else {
+            expect(false, "B has a stored credential before Paste")
+            return
+        }
+        _ = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("other-org"), email: email)
+
+        func paste(_ emailForB: String) async -> [EnvImportResult] {
+            await poller.importFromEnvString("""
+                ACCOUNT_EMAIL_1=a@example.test
+                ACCOUNT_KEY_1=\(a)
+                ACCOUNT_EMAIL_2=\(emailForB)
+                ACCOUNT_KEY_2=\(b)
+                """)
+        }
+        let conflict = await paste("outdated@example.test")
+        expectEqual(conflict.map(\.success), [true, false], "the outdated email conflicts with B's stored token")
+        expectEqual(PasteReplacement.removeOmittedAccounts(from: store, results: conflict), 0,
+                    "a partial paste defers Claude deletions")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = ?", seatB) as? String,
+                    b, "B retains its credential after a conflicting paste")
+        func history() throws -> [Double] {
+            try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ? ORDER BY id")
+                .bind(seatB).compactMap { $0[0] as? Double }
+        }
+        expectEqual(try history(), [80], "B retains its history after a conflicting paste")
+
+        let valid = await paste(email)
+        expectEqual(valid.compactMap(\.accountId), ["org-team", seatB], "Paste returns the two local seat IDs")
+        expectEqual(PasteReplacement.removeOmittedAccounts(from: store, results: valid), 1,
+                    "only the unlisted membership is removed")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = 'org-other'") as? Int64, 0,
+                    "sharing B's email does not protect a different membership")
+        expectEqual(try history(), [80, 80], "the listed B seat retains both readings")
+    }
+
+    private static func verifyPasteKeepsSeatAtIndex100(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        let store = UsageStore(dbPath: path)
+        store.ensureDatabase()
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let lastEmail = "seat-100@example.test"
+        let lastToken = ClaudeSeatFixtureProtocol.token("seat-100")
+        for i in 1..<100 {
+            let added = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("seat-\(i)"),
+                                                        email: "seat-\(i)@example.test")
+            guard added.orgId != nil else {
+                expect(false, "seed Claude seat \(i)")
+                return
+            }
+        }
+        guard let lastID = await poller.addAccountWithToken(lastToken, email: lastEmail).orgId,
+              let exported = poller.exportAccountsEnv() else {
+            expect(false, "seed seat 100 and copy the account list")
+            return
+        }
+        expectEqual(exported.count, 100, "Copy exports all 100 Claude seats")
+        expect(exported.env.contains("ACCOUNT_SEAT_EMAIL_100=\(lastEmail)\n"), "Copy lists seat 100")
+
+        let pasted = await poller.importFromEnvString(exported.env)
+        expectEqual(pasted.filter(\.success).count, 100, "Paste imports all 100 Claude seats")
+        expectEqual(pasted.last?.accountId, lastID, "Paste resolves seat 100 to its original row")
+        expectEqual(PasteReplacement.removeOmittedAccounts(from: store, results: pasted), 0,
+                    "pasting the full clipboard removes no seats")
+        expectEqual(poller.currentToken(for: lastID), lastToken, "seat 100 retains its credential")
+        let db = try openDatabase(path, readonly: true)
+        let history = try db.prepare("""
+            SELECT session_percent, weekly_all_percent FROM usage_history WHERE account_id = ? ORDER BY id
+            """).bind(lastID).map { $0.compactMap { $0 as? Double } }
+        expectEqual(history, [[80, 90], [80, 90]], "seat 100 retains its original usage reading and adds the new one")
+    }
+
+    private static func verifyRetiredSeatData(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        let store = UsageStore(dbPath: path)
+        store.ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let org = "org-team"
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        _ = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("a"), email: "a@example.test")
+        try db.execute("""
+            INSERT INTO accounts (id) VALUES ('sibling');
+            INSERT INTO token_sessions (session_id, first_message_ts, inferred_account_id)
+                VALUES ('a', '2026-06-01', 'sibling');
+            INSERT INTO token_sessions (session_id, first_message_ts, override_account_id)
+                VALUES ('b', '2026-06-01', 'sibling');
+            INSERT INTO quota_calibration_daily (day, scope, weights_version, computed_at)
+                VALUES ('2026-06-01', 'pool', 'test', 'now');
+            """)
+        func seedRetiredData() throws {
+            try db.execute("""
+                INSERT INTO claude_reset_readings VALUES ('org-team', '2026-06-02T00:00:00Z', '[{"resets_left":7}]');
+                INSERT INTO quota_calibration_daily (day, scope, account_id, points_consumed, weights_version, computed_at)
+                    VALUES ('2026-06-01', 'account', 'org-team', 7, 'test', 'now');
+                UPDATE token_sessions SET override_account_id = 'org-team' WHERE session_id = 'a';
+                UPDATE token_sessions SET inferred_account_id = 'org-team' WHERE session_id = 'b';
+                """)
+        }
+        func attributions() throws -> [[String?]] {
+            try db.prepare("""
+                SELECT session_id, inferred_account_id, override_account_id FROM token_sessions ORDER BY session_id
+                """).map { $0.map { $0 as? String } }
+        }
+        func checkRetiredDataCleared(_ operation: String) throws {
+            expectEqual(try db.scalar("SELECT COUNT(*) FROM claude_reset_readings WHERE account_id = ?", org) as? Int64,
+                        0, "\(operation) clears the retired reset reading")
+            expectEqual(try db.scalar("SELECT COUNT(*) FROM quota_calibration_daily WHERE account_id = ?", org) as? Int64,
+                        0, "\(operation) clears the retired calibration")
+            expectEqual(try attributions(), [["a", "sibling", nil], ["b", nil, "sibling"]],
+                        "\(operation) detaches both retired references while preserving each session and its other owner")
+        }
+        try seedRetiredData()
+        expectEqual(UsageStore.loadClaudeResets(db: db, accountId: org)?.grants, [.init(resetsLeft: 7)],
+                    "A starts with seven readable reset credits")
+        expect(store.deleteAccount(accountId: org), "remove the first seat")
+        try checkRetiredDataCleared("deletion")
+
+        // Recreate the dangling references that an older deletion left on disk.
+        try seedRetiredData()
+        try UsageStore.applySchema(db)
+        let replacement = await poller.addAccountWithToken(b, email: "b@example.test")
+        expectEqual(replacement.orgId, org, "B acquires the vacant org ID")
+        try checkRetiredDataCleared("allocation")
+
+        expect(UsageStore.rekeyAccount(db, from: org, to: "wrong-id"), "seed a misidentified B")
+        try seedRetiredData()
+        let grants = [ClaudeResetCredits.Grant(resetsLeft: 2)]
+        try store.saveClaudeResets(matching: "wrong-id", grants: grants, observedAt: Date(timeIntervalSince1970: 0))
+        try db.execute("""
+            INSERT INTO quota_calibration_daily (day, scope, account_id, points_consumed, weights_version, computed_at)
+                VALUES ('2026-06-01', 'account', 'wrong-id', 2, 'test', 'now');
+            UPDATE token_sessions SET override_account_id = 'wrong-id' WHERE session_id = 'b';
+            """)
+        // A rotated file prompts sync to verify B's old token and repair its row.
+        try ClaudeSeatFixtureProtocol.token("rotated-b").write(
+            to: dir.appendingPathComponent("bob.token"), atomically: true, encoding: .utf8)
+        try #"{"accounts":[{"file":"bob.token","email":"b@example.test"}]}"#.write(
+            to: dir.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+        let repaired = await poller.syncClaudeTokenFiles(directories: [dir.path])
+        expectEqual(repaired.map(\.success), [true], "token-file sync repairs the misidentified seat")
+        expectEqual(UsageStore.loadClaudeResets(db: db, accountId: org)?.grants, grants,
+                    "repair keeps B's own older reset reading")
+        expectEqual(try db.scalar("SELECT points_consumed FROM quota_calibration_daily WHERE account_id = ?", org) as? Double,
+                    2, "repair keeps B's calibration on the conflicting day")
+        expectEqual(try attributions(), [["a", "sibling", nil], ["b", nil, org]], "only B's actual transcript attribution moves")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM quota_calibration_daily WHERE account_id IS NULL") as? Int64,
+                    1, "pool calibration survives deletion, allocation and repair")
+    }
+
+    private static func verifyClaudeMembershipRotation(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("memberships.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        let other = ClaudeSeatFixtureProtocol.token("other-org")
+        _ = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("a"), email: "a@example.test")
+        let added = await poller.addAccountWithToken(b, email: "b@example.test")
+        guard let id = added.orgId, id != "org-team" else {
+            expect(false, "the source org has two seats")
+            return
+        }
+        let file = dir.appendingPathComponent("bob.token")
+        try #"{"accounts":[{"file":"bob.token","email":" B@EXAMPLE.TEST "}]}"#.write(
+            to: dir.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+        @discardableResult
+        func sync(_ token: String) async throws -> EnvImportResult? {
+            try token.write(to: file, atomically: true, encoding: .utf8)
+            let results = await poller.syncClaudeTokenFiles(directories: [dir.path])
+            expectEqual(results.first?.success, true, "indexed membership sync succeeds")
+            return results.first
+        }
+        func readings(_ id: String) throws -> [Double] {
+            try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ? AND is_synthetic = 0 ORDER BY rowid")
+                .bind(id).compactMap { $0[0] as? Double }
+        }
+        try await sync(other)
+        expectEqual(try readings(id), [80], "the new org leaves B's history on its original row")
+        expectEqual(try readings("org-other"), [40], "the new membership starts its own history")
+        guard let exported = poller.exportAccountsEnv()?.env else {
+            expect(false, "both memberships can be copied")
+            return
+        }
+        let env = dir.appendingPathComponent("accounts.env")
+        try exported.write(to: env, atomically: true, encoding: .utf8)
+        let local = dir.appendingPathComponent("accounts.local.env")
+        let unresolved = "ACCOUNT_EMAIL_7=b@example.test\nACCOUNT_KEY_7=unknown-local-key\n"
+        try unresolved.write(to: local, atomically: true, encoding: .utf8)
+        let rotated = ClaudeSeatFixtureProtocol.token("rotated-b")
+        let result = try await sync(rotated)
+        expectEqual(try String(contentsOf: env, encoding: .utf8), exported.replacingOccurrences(of: b, with: rotated),
+                    "only the original membership's key changes in accounts.env")
+        expectEqual(try String(contentsOf: local, encoding: .utf8), unresolved, "an unmatched override key stays intact")
+        expect(result?.warning?.contains("7 in accounts.local.env") == true, "sync identifies the ambiguous env entry")
+        let entries = poller.accountFileEntries().filter { $0.email == "b@example.test" }
+        expectEqual(entries.compactMap(\.token), [rotated, other, "unknown-local-key"],
+                    "launch processes both memberships and the local override without collapsing by email")
+        expectEqual(try readings(id), [80, 80], "rotation stays with B")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = 'org-other'") as? String,
+                    other, "the separate membership retains its token")
+
+        let repairDirectory = dir.appendingPathComponent("repair")
+        try FileManager.default.createDirectory(at: repairDirectory, withIntermediateDirectories: false)
+        let repairPath = repairDirectory.appendingPathComponent("usage.db").path
+        UsageStore(dbPath: repairPath).ensureDatabase()
+        let repair = OAuthPoller(dbPath: repairPath, apiClient: AnthropicAPIClient(session: session))
+        let old = try openDatabase(repairPath)
+        repair.saveCredentialForAccount(accountId: "wrong-id", email: "b@example.test", orgName: nil, plan: "Max", accessToken: b)
+        try old.run("INSERT INTO usage_history (account_id, timestamp, session_percent) VALUES ('wrong-id', '2026-09-20T00:00:00Z', 75)")
+        let repaired = await repair.syncClaudeTokenFiles(directories: [dir.path])
+        expectEqual(repaired.first?.success, true, "the stored token verifies a genuinely mis-keyed row")
+        expectEqual(try old.scalar("SELECT COUNT(*) FROM accounts WHERE id = 'wrong-id'") as? Int64, 0, "the wrong ID is retired")
+        expectEqual(try old.scalar("SELECT account_id FROM usage_history WHERE session_percent = 75") as? String,
+                    "org-team", "repair carries verified history to the reported org")
+        expect(UsageStore.rekeyAccount(old, from: "org-team", to: "wrong-id"), "seed a drifted row with the unchanged file token")
+        try old.run("UPDATE oauth_credentials SET last_error = ? WHERE account_id = 'wrong-id'",
+                    OAuthPoller.claudeOrgDriftMessage(rowId: "wrong-id", reportedOrg: "org-team"))
+        let confirmed = await repair.syncClaudeTokenFiles(directories: [dir.path])
+        expectEqual(confirmed.first?.success, true, "an observed mismatch is verified even when the file token is unchanged")
+        let unchanged = await repair.syncClaudeTokenFiles(directories: [dir.path])
+        expect(unchanged.isEmpty, "the confirmed repair restores the unchanged-token fast path")
+    }
+
+    private static func verifyClaudeEnvKeyOwnership(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        let other = ClaudeSeatFixtureProtocol.token("other-org")
+        let rotated = ClaudeSeatFixtureProtocol.token("rotated-b")
+        let named = await poller.addAccountWithToken(b, email: "b@example.test")
+        let unnamed = await poller.addAccountWithToken(other)
+        expectEqual(named.orgId, "org-team", "the named membership is registered")
+        expectEqual(unnamed.orgId, "org-other", "the other membership has no email in SQLite")
+
+        let master = dir.appendingPathComponent("accounts.env")
+        let local = dir.appendingPathComponent("accounts.local.env")
+        let masterEntries = "ACCOUNT_EMAIL_1=b@example.test\nACCOUNT_KEY_1=\(other)\n"
+        let localEntries = "ACCOUNT_EMAIL_7=b@example.test\nACCOUNT_KEY_7=\(other)\n"
+        try masterEntries.write(to: master, atomically: true, encoding: .utf8)
+        try localEntries.write(to: local, atomically: true, encoding: .utf8)
+        try #"{"accounts":[{"file":"bob.token","email":"b@example.test"}]}"#.write(
+            to: dir.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+        try rotated.write(to: dir.appendingPathComponent("bob.token"), atomically: true, encoding: .utf8)
+        let result = await poller.syncClaudeTokenFiles(directories: [dir.path])
+        expectEqual(result.first?.success, true, "the indexed membership rotates in SQLite")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = 'org-team'") as? String,
+                    rotated, "the named seat gets the rotated key")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = 'org-other'") as? String,
+                    other, "the unnamed membership keeps its stored key")
+        expectEqual(try String(contentsOf: master, encoding: .utf8), masterEntries,
+                    "email alone cannot overwrite another seat's key in accounts.env")
+        expectEqual(try String(contentsOf: local, encoding: .utf8), localEntries,
+                    "email alone cannot overwrite another seat's key in accounts.local.env")
+        let warning = result.first?.warning ?? ""
+        expect(warning.contains("1 in accounts.env") && warning.contains("7 in accounts.local.env"),
+               "rotation reports both preserved indices")
+    }
+
+    private static func verifyClaudeEnvOnlyMembership(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let indexed = ClaudeSeatFixtureProtocol.token("b")
+        let envOnly = ClaudeSeatFixtureProtocol.token("other-org")
+        let master = dir.appendingPathComponent("accounts.env")
+        let local = dir.appendingPathComponent("accounts.local.env")
+        let masterEntry = "ACCOUNT_EMAIL_1=b@example.test\nACCOUNT_KEY_1=\(envOnly)\n"
+        let localEntry = "ACCOUNT_EMAIL_7=b@example.test\nACCOUNT_KEY_7=\(envOnly)\n"
+        try masterEntry.write(to: master, atomically: true, encoding: .utf8)
+        try localEntry.write(to: local, atomically: true, encoding: .utf8)
+        try indexed.write(to: dir.appendingPathComponent("bob.token"), atomically: true, encoding: .utf8)
+        try #"{"accounts":[{"file":"bob.token","email":"B@example.test"}]}"#.write(
+            to: dir.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+
+        let result = await poller.syncClaudeTokenFiles(directories: [dir.path])
+        expectEqual(result.map(\.success), [true], "the indexed membership imports on a fresh database")
+        let warning = result.first?.warning ?? ""
+        expect(warning.contains("1 in accounts.env") && warning.contains("7 in accounts.local.env"),
+               "sync reports the preserved index in each file")
+        let repeatSync = await poller.syncClaudeTokenFiles(directories: [dir.path])
+        expect(repeatSync.isEmpty, "the next sync recognizes the indexed token")
+        expectEqual(try String(contentsOf: master, encoding: .utf8), masterEntry, "the master env key survives sync")
+        expectEqual(try String(contentsOf: local, encoding: .utf8), localEntry, "the local env key survives sync")
+        let imported = await poller.importFromEnvFile(url: master)
+        expectEqual(imported.compactMap(\.accountId), ["org-other"], "the env-only token imports as its own membership")
+        expectEqual(poller.currentToken(for: "org-team"), indexed, "SQLite retains the indexed key")
+        expectEqual(poller.currentToken(for: "org-other"), envOnly, "SQLite retains the env-only key")
+    }
+
+    private static func verifyClaudeColdEnvKeyOwnership(in dir: URL, session: URLSession) async throws {
+        let team = ClaudeSeatFixtureProtocol.token("b")
+        let other = ClaudeSeatFixtureProtocol.token("other-org")
+        for (order, tokens) in [[team, other], [other, team]].enumerated() {
+            let folder = dir.appendingPathComponent("batch-\(order)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let path = folder.appendingPathComponent("usage.db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let master = folder.appendingPathComponent("accounts.env")
+            let local = folder.appendingPathComponent("accounts.local.env")
+            let masterEntries = "ACCOUNT_EMAIL_1=b@example.test\nACCOUNT_KEY_1=\(other)\n"
+            let localEntries = "ACCOUNT_EMAIL_7=b@example.test\nACCOUNT_KEY_7=\(team)\n"
+            try masterEntries.write(to: master, atomically: true, encoding: .utf8)
+            try localEntries.write(to: local, atomically: true, encoding: .utf8)
+            try #"{"accounts":[{"file":"first.token","email":"b@example.test"},{"file":"second.token","email":"B@example.test"}]}"#.write(
+                to: folder.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+            try tokens[0].write(to: folder.appendingPathComponent("first.token"), atomically: true, encoding: .utf8)
+            try tokens[1].write(to: folder.appendingPathComponent("second.token"), atomically: true, encoding: .utf8)
+
+            let imported = await poller.syncClaudeTokenFiles(directories: [folder.path])
+            expectEqual(imported.map(\.success), [true, true], "both memberships import on a cold sync")
+            let unchanged = await poller.syncClaudeTokenFiles(directories: [folder.path])
+            expect(unchanged.isEmpty, "the next sync recognizes both stored credentials")
+            let db = try openDatabase(path)
+            let active = try db.prepare("""
+                SELECT account_id, access_token FROM oauth_credentials WHERE is_active = 1 ORDER BY account_id
+                """).map { $0.compactMap { $0 as? String } }
+            expectEqual(active, [["org-other", other], ["org-team", team]], "each membership keeps its own key in SQLite")
+            expectEqual(try String(contentsOf: master, encoding: .utf8), masterEntries,
+                        "the cold sync preserves the master membership's key in either file order")
+            expectEqual(try String(contentsOf: local, encoding: .utf8), localEntries,
+                        "the cold sync preserves the local membership's key in either file order")
+        }
+    }
+
+    private static func verifyClaudeRepairWithSibling(in dir: URL, session: URLSession) async throws {
+        let a = ClaudeSeatFixtureProtocol.token("a")
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        let rotated = ClaudeSeatFixtureProtocol.token("rotated-b")
+        for (scenario, fileToken) in [("unchanged", b), ("rotated", rotated)] {
+            let folder = dir.appendingPathComponent(scenario)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let path = folder.appendingPathComponent("usage.db").path
+            UsageStore(dbPath: path).ensureDatabase()
+            let db = try openDatabase(path)
+            let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+            let sibling = await poller.addAccountWithToken(a, email: "a@example.test")
+            expectEqual(sibling.orgId, "org-team", "the sibling keeps the bare org ID")
+            let retired = ClaudeSeatFixtureProtocol.token("retired-b")
+            poller.saveCredentialForAccount(accountId: "wrong-id", email: "b@example.test",
+                                            orgName: nil, plan: "Max", accessToken: retired)
+            poller.saveCredentialForAccount(accountId: "wrong-id", email: "b@example.test",
+                                            orgName: nil, plan: "Max", accessToken: b)
+            try db.run("UPDATE oauth_credentials SET last_error = ? WHERE account_id = 'wrong-id'",
+                       OAuthPoller.claudeOrgDriftMessage(rowId: "wrong-id", reportedOrg: "org-team"))
+            try db.run("INSERT INTO usage_history (account_id, timestamp, session_percent) VALUES ('wrong-id', '2026-09-20T00:00:00Z', 75)")
+            let observedAt = Date(timeIntervalSince1970: 1_800_000_000)
+            let siblingGrants: [ClaudeResetCredits.Grant] = [.init(resetsLeft: 1)]
+            let repairedGrants: [ClaudeResetCredits.Grant] = [.init(resetsLeft: 2)]
+            let store = UsageStore(dbPath: path)
+            try store.saveClaudeResets(matching: "org-team", grants: siblingGrants, observedAt: observedAt)
+            try store.saveClaudeResets(matching: "wrong-id", grants: repairedGrants, observedAt: observedAt)
+            try #"{"accounts":[{"file":"bob.token","email":"b@example.test"}]}"#.write(
+                to: folder.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+            try fileToken.write(to: folder.appendingPathComponent("bob.token"), atomically: true, encoding: .utf8)
+
+            let result = await poller.syncClaudeTokenFiles(directories: [folder.path])
+            expectEqual(result.first?.success, true, "the \(scenario) token repairs a seat alongside its sibling")
+            expectEqual(try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = 'wrong-id'") as? Int64, 0,
+                        "repair retires the misidentified row")
+            guard let repairedID = try db.scalar("SELECT account_id FROM usage_history WHERE session_percent = 75") as? String else {
+                expect(false, "repair preserves the seed reading")
+                continue
+            }
+            expect(repairedID.hasPrefix("org-team:seat-"), "repair carries history to the second seat's opaque ID")
+            let active = try db.prepare("""
+                SELECT account_id, access_token FROM oauth_credentials WHERE is_active = 1 ORDER BY account_id
+                """).map { $0.compactMap { $0 as? String } }
+            expectEqual(active, [["org-team", a], [repairedID, fileToken]], "each seat has one active credential")
+            let history = try db.prepare("""
+                SELECT session_percent FROM usage_history WHERE account_id = ? AND is_synthetic = 0 ORDER BY rowid
+                """)
+            expectEqual(history.bind(repairedID).compactMap { $0[0] as? Double }, [75, 80],
+                        "the repaired seat keeps both its historical and new readings")
+            expectEqual(history.bind("org-team").compactMap { $0[0] as? Double }, [10],
+                        "the sibling keeps its own history")
+            expectEqual(UsageStore.loadClaudeResets(db: db, accountId: repairedID)?.grants, repairedGrants,
+                        "the repaired seat keeps its saved grants")
+            expectEqual(UsageStore.loadClaudeResets(db: db, accountId: repairedID)?.observedAt, observedAt,
+                        "repair preserves the timestamp of the saved reading")
+            expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-team")?.grants, siblingGrants,
+                        "the sibling keeps its own saved grants")
+            expect(UsageStore.loadClaudeResets(db: db, accountId: "wrong-id") == nil,
+                   "the retired ID has no orphaned reset reading")
+            let unchanged = await poller.syncClaudeTokenFiles(directories: [folder.path])
+            expect(unchanged.isEmpty, "the repaired credential is recognized on the next sync")
+            try ClaudeSeat.checkRetiredTokenOwner(retired, accountId: repairedID, in: db)
+            let conflictingImport = await poller.addAccountWithToken(retired, email: "a@example.test")
+            expectEqual(conflictingImport.error, ClaudeSeat.IdentityError.conflictingIdentity.localizedDescription,
+                        "rekey preserves ownership of the seat's retired credential")
+        }
+    }
+
+    private static func verifyClaudeBundleSeatImport(from sourcePath: String, in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("peer.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let b = ClaudeSeatFixtureProtocol.token("b")
+        let original = await poller.addAccountWithToken(b, email: "b@example.test")
+        guard let id = original.orgId else {
+            expect(false, "created B on the peer")
+            return
+        }
+        try db.run("UPDATE accounts SET email = ' B@EXAMPLE.TEST ', last_updated = '2000-01-01T00:00:00Z' WHERE id = ?", id)
+        let otherToken = ClaudeSeatFixtureProtocol.token("other-org")
+        let otherOrg = await poller.addAccountWithToken(otherToken, email: "b@example.test")
+        expectEqual(otherOrg.orgId, "org-other", "B also holds a seat in a separate org")
+
+        var bundle = try AccountSync.exportBundle(dbPath: sourcePath)
+        let imported = try AccountSync.importBundle(bundle, dbPath: path)
+        expectEqual(imported.created, 1, "bundle creates the peer's missing seat A")
+        expectEqual(imported.updated, 1, "bundle updates B on its original peer row")
+        expectEqual(try db.scalar("SELECT email FROM accounts WHERE id = ?", id) as? String, "b@example.test",
+                    "a bare org ID on the source cannot rename the peer's first seat")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = ?", id) as? String,
+                    b, "B retains its credential under the original ID")
+        expectEqual(try db.scalar("SELECT session_percent FROM usage_history WHERE account_id = ?", id) as? Double,
+                    80, "B retains its historical reading")
+        let a = await poller.addAccountWithToken(ClaudeSeatFixtureProtocol.token("a"))
+        expect(a.orgId != nil && a.orgId != id, "A's credential resolves to a separate peer seat")
+        let history = try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ? AND is_synthetic = 0 ORDER BY rowid")
+        expectEqual(history.bind(a.orgId).compactMap { $0[0] as? Double }, [10], "A never inherits B's reading")
+        bundle.accounts.reverse()
+        let repeated = try AccountSync.importBundle(bundle, dbPath: path)
+        expectEqual(repeated.skipped, 2, "reverse-order reimport finds both existing seats")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = 'org-other'") as? String,
+                    otherToken, "reimport preserves the same email's independent seat in another org")
+
+        guard let bIndex = bundle.accounts.firstIndex(where: { $0.email == "b@example.test" }) else {
+            expect(false, "source bundle includes B")
+            return
+        }
+        let rotated = ClaudeSeatFixtureProtocol.token("bundle-rotation")
+        bundle.accounts[bIndex].email = " B@EXAMPLE.TEST "
+        bundle.accounts[bIndex].credentials[0].accessToken = rotated
+        bundle.accounts[bIndex].lastUpdated = "2099-01-01T00:00:00Z"
+        let rotation = try AccountSync.importBundle(bundle, dbPath: path)
+        expectEqual(rotation.updated, 1, "a new credential matches B by org and normalized email")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = ?", id) as? String,
+                    rotated, "bundle rotation updates the original B row")
+    }
+
+    private static func verifyClaudeIndexedRotation(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("rotation.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let db = try openDatabase(path)
+        let poller = OAuthPoller(dbPath: path, apiClient: AnthropicAPIClient(session: session))
+        let tokens = dir.appendingPathComponent("rotation-tokens")
+        try FileManager.default.createDirectory(at: tokens, withIntermediateDirectories: false)
+        let file = tokens.appendingPathComponent("bob.token")
+        try ClaudeSeatFixtureProtocol.token("b").write(to: file, atomically: true, encoding: .utf8)
+        let first = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+        expectEqual(first.first?.success, true, "the unindexed file creates the original seat")
+        guard let id = try db.scalar("SELECT id FROM accounts") as? String else { return }
+
+        try #"{"accounts":[{"file":"bob.token","email":" Bob@Example.Test "}]}"#.write(
+            to: tokens.appendingPathComponent("index.json"), atomically: true, encoding: .utf8)
+        let indexed = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+        expect(indexed.isEmpty, "learning the indexed email skips the ping and credential roll")
+        expectEqual(try db.scalar("SELECT email FROM accounts WHERE id = ?", id) as? String, "bob@example.test",
+                    "the unchanged credential identifies the newly named seat")
+        let rotated = ClaudeSeatFixtureProtocol.token("rotated-b")
+        try rotated.write(to: file, atomically: true, encoding: .utf8)
+        let result = await poller.syncClaudeTokenFiles(directories: [tokens.path])
+        expectEqual(result.first?.success, true, "the indexed file can rotate its token")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM oauth_credentials WHERE is_active = 1") as? Int64,
+                    1, "rotation leaves exactly one active credential")
+        expectEqual(try db.scalar("SELECT access_token FROM oauth_credentials WHERE account_id = ?", id) as? String,
+                    rotated, "the rotated credential belongs to the original row")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM usage_history WHERE account_id = ? AND is_synthetic = 0", id) as? Int64,
+                    2, "both token-file readings belong to the same seat")
     }
 
     private static func testClaudeAccountRekey() {
@@ -5965,24 +7726,26 @@ enum SelfTest {
                         (account_id, label, source, provider, access_token, is_active, created_at, updated_at)
                     VALUES ('org-a', 'a@example.com', 'token', 'anthropic', 'tok-test', 1, ?, ?)
                 """, stamp, stamp)
-                expect(store.claudeAccountId(matching: "A@example.com") == "org-a", "email resolves case-insensitively")
-                expect(store.claudeAccountId(matching: "nobody@example.com") == nil, "unknown account resolves to nil")
-                expect(!store.saveClaudeResets(accountId: "ghost", grants: held, observedAt: now),
-                       "an unknown account is refused")
+                do {
+                    try store.saveClaudeResets(matching: "nobody@example.com", grants: held, observedAt: now)
+                    expect(false, "an unknown account is refused")
+                } catch UsageStore.ClaudeResetImportError.accountNotFound {
+                    expect(true, "an unknown account is refused")
+                }
                 expect((try db.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64) == 0,
                        "a refused import writes nothing")
 
                 // Store `zero` first (whose fixture carries top-level and per-grant identity fields).
-                expect(store.saveClaudeResets(accountId: "org-a", grants: zero, observedAt: now), "import stores zero")
+                try store.saveClaudeResets(matching: "A@example.com", grants: zero, observedAt: now)
                 expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-a")?.grants, zero,
-                            "stored zero grants round-trip")
+                            "stored zero grants round-trip after a case-insensitive email lookup")
                 let json = (try db.scalar("SELECT grants_json FROM claude_reset_readings") as? String) ?? ""
                 for secret in ["SECRET", "acct-SECRET-456", "leak@example.com", "org-SECRET-123"] {
                     expect(!json.contains(secret), "no identity field reaches the DB (\(secret))")
                 }
 
                 // Replacing with `held` updates the single row in place.
-                expect(store.saveClaudeResets(accountId: "org-a", grants: held, observedAt: now), "import replaces")
+                try store.saveClaudeResets(matching: "org-a", grants: held, observedAt: now)
                 expectEqual(UsageStore.loadClaudeResets(db: db, accountId: "org-a")?.grants, held,
                             "replaced grants round-trip")
                 expectEqual(try db.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64, 1,
@@ -5993,8 +7756,7 @@ enum SelfTest {
                     .init(type: "weekly", resetsLeft: 1, usableNow: false),
                     .init(type: "full", resetsLeft: 1, usableNow: true),
                 ]
-                expect(store.saveClaudeResets(accountId: "org-a", grants: mixedGrants, observedAt: Date()),
-                       "mixed grants store")
+                try store.saveClaudeResets(matching: "org-a", grants: mixedGrants, observedAt: Date())
                 let rankingPath = dir.appendingPathComponent("ranking.json").path
                 RankingExporter.exportNow(dbPath: dbPath, outputPath: rankingPath)
                 let rankingRoot = try JSONSerialization.jsonObject(
@@ -6071,6 +7833,32 @@ enum SelfTest {
                     let legacyRanking = legacyDir.appendingPathComponent("ranking.json")
                     expect(FileManager.default.fileExists(atPath: legacyRanking.path),
                            "CLI import refreshes ranking.json beside --db")
+
+                    try legacyDB.run("INSERT INTO accounts (id, email) VALUES ('org-other', ' A@example.com ')")
+                    let ambiguousRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "A@example.com", "--db", legacyDBPath, "-"],
+                        input: Data(heldBody.utf8),
+                        timeout: 60
+                    )
+                    let diagnostic = String(decoding: ambiguousRun.stderr, as: UTF8.self)
+                    expect(ambiguousRun.status != 0, "an ambiguous Claude email exits non-zero")
+                    expect(diagnostic.contains("Use an account ID") && diagnostic.contains("org-legacy")
+                           && diagnostic.contains("org-other"), "the error lists the possible account IDs")
+                    expectEqual(UsageStore.loadClaudeResets(db: legacyDB, accountId: "org-legacy")?.grants, zero,
+                                "an ambiguous import leaves the existing reading intact")
+                    expect(UsageStore.loadClaudeResets(db: legacyDB, accountId: "org-other") == nil,
+                           "an ambiguous import creates no reading")
+
+                    let explicitRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "org-other", "--db", legacyDBPath, "-"],
+                        input: Data(heldBody.utf8),
+                        timeout: 60
+                    )
+                    expectEqual(explicitRun.status, 0, "an explicit ID selects the intended membership")
+                    expectEqual(UsageStore.loadClaudeResets(db: legacyDB, accountId: "org-other")?.grants, held,
+                                "the reset reading is stored under the selected membership")
                 }
             }
         } catch {
@@ -10390,9 +12178,11 @@ enum SelfTest {
             do {
                 let fixture = try calibrationFixture(dir, accounts: 2)
                 let day = "2026-09-16"
-                for index in 0..<2 {
+                let secondSeat = "acct-0:b@example.test"
+                try fixture.db.run("UPDATE accounts SET id = ? WHERE id = 'acct-1'", secondSeat)
+                for accountId in ["acct-0", secondSeat] {
                     for (step, value) in [0.0, 10.0, 20.0].enumerated() {
-                        try insertUsageRow(fixture.db, account: "acct-\(index)",
+                        try insertUsageRow(fixture.db, account: accountId,
                                            at: calibrationISO(day: day, secondsIntoDay: 600 + step * 3600),
                                            weekly: value)
                     }
@@ -10465,9 +12255,14 @@ enum SelfTest {
                        "the headline ratio is present when it is known")
 
                 let accountJSON = emitted.first {
-                    ($0["scope"] as? String) == "account" && ($0["account_id"] as? String) == "acct-1"
+                    ($0["scope"] as? String) == "account" && ($0["day"] as? String) == day
+                        && ($0["account_id"] as? String) != "acct-0"
                 }
-                expect(accountJSON != nil, "the unmapped account still gets a row")
+                let exportedSeat = accountJSON?["account_id"] as? String
+                expect(exportedSeat?.hasPrefix("account-") == true, "the second seat receives an opaque JSON id")
+                expect(!json.contains("b@example.test"), "JSON carries no seat email")
+                expect(emitted.contains { ($0["account_id"] as? String) == "acct-0" },
+                       "the bare org id is preserved")
                 expect(accountJSON?["cost_usd"] == nil,
                        "…with its unknown cost omitted rather than zeroed")
 
@@ -10480,7 +12275,12 @@ enum SelfTest {
                 let width = QuotaCalibration.csvColumns.count
                 expect(lines.allSatisfy { $0.split(separator: ",", omittingEmptySubsequences: false).count == width },
                        "every CSV row has exactly \(width) fields")
-                let accountLine = lines.first { $0.hasPrefix("\(day),account,acct-1,") }
+                expect(!csv.contains("b@example.test"), "CSV carries no seat email")
+                let accountLine = exportedSeat.flatMap { id in
+                    lines.first { $0.hasPrefix("\(day),account,\(id),") }
+                }
+                expect(accountLine != nil, "CSV and JSON share the same second-seat alias")
+                expect(rows.contains { $0.accountId == secondSeat }, "export leaves the stored seat id intact")
                 expect(accountLine?.hasSuffix(",,,,,,,,,,\(QuotaCalibration.currentWeights.version)") == true,
                        "an unknown CSV value is an EMPTY field, never 0 — got: \(accountLine ?? "nil")")
             } catch {
@@ -11034,7 +12834,7 @@ enum SelfTest {
                 expectEqual(count, 1, "only the tokened Anthropic account counts as a credentialed export")
                 expectEqual(identityOnly, 1, "the tokenless Codex account is carried as an identity-only entry")
                 expect(env.contains("one@example.com"), "export still includes the Anthropic account")
-                expect(env.contains("ACCOUNT_EMAIL_2=codex@example.com"),
+                expect(env.contains("ACCOUNT_SEAT_EMAIL_2=codex@example.com"),
                        "the Codex identity is now named in the payload rather than dropped (#135)")
                 expect(env.contains("ACCOUNT_PROVIDER_2=openai"), "the identity-only entry is tagged with its provider")
                 expect(env.contains("ACCOUNT_HOME_LABEL_2=agent3"),
@@ -11138,6 +12938,28 @@ enum SelfTest {
         }
         expectEqual(parsed[0].email, "one@example.com", "order follows the ACCOUNT_EMAIL_N index")
         expectEqual(parsed[1].email, "two@example.com", "order follows the ACCOUNT_EMAIL_N index")
+    }
+
+    private static func testParseAccountPairsSortsSparseIndices() {
+        let poller = OAuthPoller(dbPath: "/nonexistent/does-not-matter-for-parsing.db")
+        let highIndex = "100000000000000000000"
+        let parsed = poller.parseAccountPairs("""
+            ACCOUNT_SEAT_EMAIL_100=seat@example.test
+            ACCOUNT_EMAIL_100=shadowed@example.test
+            ACCOUNT_KEY_100=token-seat
+            ACCOUNT_EMAIL_\(highIndex)=last@example.test
+            ACCOUNT_KEY_\(highIndex)=token-last
+            ACCOUNT_EMAIL_9=first@example.test
+            ACCOUNT_KEY_9=token-first
+            ACCOUNT_EMAIL_09=padded@example.test
+            ACCOUNT_KEY_09=ignored
+            ACCOUNT_EMAIL_100_extra=invalid@example.test
+            ACCOUNT_KEY_100_extra=ignored
+            """)
+        expectEqual(parsed.map(\.email), ["first@example.test", "seat@example.test", "last@example.test"],
+                    "parse both email prefixes in numeric order and prefer the seat field at a shared index")
+        expectEqual(parsed.compactMap(\.token), ["token-first", "token-seat", "token-last"],
+                    "pair each accepted email index with its own token")
     }
 
     /// A new-format, mixed-provider paste round-trips through
@@ -12115,14 +13937,8 @@ enum SelfTest {
 
     // MARK: - AccountSync export invariants + ssh fan-out (#188)
 
-    /// The bundle `import` upserts **by email**, so two records sharing an
-    /// email inside one bundle would silently collide — the second landing on
-    /// the row the first just created. A build from 2026-08-03 still emitted
-    /// the host-local Codex rows, and a Codex account routinely shares its
-    /// operator's Anthropic email, so that build produced exactly such a
-    /// bundle. This pins the invariant so the regression cannot return: the
-    /// fixture below *is* the colliding pair, and the export must still come
-    /// out with unique emails and no `openai` record.
+    /// A Codex account can share its operator's Claude email. Only the
+    /// Claude record in each of these pairs should travel to another host.
     private static func testAccountSyncExportHasUniqueEmailsAndNoOpenAI() {
         withSelfTestTempDir { dir in
             do {
@@ -12164,7 +13980,7 @@ enum SelfTest {
 
                 let emails = bundle.accounts.compactMap { $0.email?.lowercased() }
                 expectEqual(emails.count, Set(emails).count,
-                            "no two exported records share an email — import upserts by email, so a duplicate would collide")
+                            "each Claude/Codex pair exports its shared email once")
                 expectEqual(bundle.accounts.first(where: { $0.id == "legacy-row" })?.provider, "anthropic",
                             "a row written without an explicit provider exports as anthropic rather than being dropped")
             } catch {
@@ -12472,9 +14288,12 @@ enum SelfTest {
             account("home", "home@example.test", .personal),
             account("zai-home", "zai@example.test", .personal, .zai),
         ]
-        let results = [EnvImportResult(email: "work@example.test", success: true, error: nil)]
+        let results = [EnvImportResult(email: "work@example.test", success: true, error: nil, accountId: "work-kept")]
         let removed = PasteReplacement.accountsToRemove(from: accounts, results: results).map { $0.id }
         expectEqual(removed, ["work-omitted"], "paste removes only the omitted work account of the same provider")
+        let unnamed = EnvImportResult(email: "", success: false, error: "seat email required")
+        expect(PasteReplacement.accountsToRemove(from: accounts, results: results + [unnamed]).isEmpty,
+               "a partially successful paste with an unnamed seat preserves existing Claude accounts")
 
         // An identity-only paste arms nothing, personal or not.
         var declared = EnvImportResult(email: "x@example.test", success: true, error: nil)
@@ -12497,7 +14316,7 @@ enum SelfTest {
                     INSERT INTO usage_history (account_id, timestamp) VALUES ('home', '2026-06-01T00:00:00Z');
                     """)
                 store.loadFromDatabase()
-                let results = [EnvImportResult(email: "work@example.test", success: true, error: nil)]
+                let results = [EnvImportResult(email: "work@example.test", success: true, error: nil, accountId: "work-kept")]
                 let candidates = PasteReplacement.accountsToRemove(from: store.accounts, results: results)
                 expectEqual(candidates.map { $0.id }.sorted(), ["gone", "home", "old-work"],
                             "all three omitted work accounts are initially eligible")
@@ -14629,6 +16448,12 @@ enum SelfTest {
 
                 // The other roll path: `accounts import` from a peer.
                 poller.recordPollFailure(dead, error: ProviderAPIError.unauthorized)
+                expect(stored("org-dead").error == nil, "a delayed 401 for the old token cannot block its replacement")
+                guard let rotated = poller.loadActiveCredentials().first(where: { $0.accountId == dead.accountId }) else {
+                    expect(false, "the rotated credential can be polled")
+                    return
+                }
+                poller.recordPollFailure(rotated, error: ProviderAPIError.unauthorized)
                 func bundle(token: String, at stamp: String) -> AccountSync.ExportBundle {
                     AccountSync.ExportBundle(
                         formatVersion: AccountSync.formatVersion,

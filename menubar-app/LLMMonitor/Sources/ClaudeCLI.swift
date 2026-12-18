@@ -60,7 +60,8 @@ enum ClaudeCLI {
                 print("Every token file is already current. Nothing to do.")
             }
             for r in results {
-                print("  \(r.success ? "ok  " : "FAIL") \(r.email)\(r.error.map { " — \($0)" } ?? "")")
+                let detail = r.error ?? r.warning
+                print("  \(r.success ? "ok  " : "FAIL") \(r.email)\(detail.map { " — \($0)" } ?? "")")
             }
             let failed = results.filter { !$0.success }.count
             print("Synced \(results.count - failed)/\(results.count) changed token file(s).")
@@ -134,10 +135,13 @@ enum ClaudeCLI {
         }
         let store = UsageStore(dbPath: resolvedDBPath)
         store.ensureDatabase()
-        guard let id = store.claudeAccountId(matching: account) else {
+        do {
+            try store.saveClaudeResets(matching: account, grants: grants, observedAt: Date())
+        } catch UsageStore.ClaudeResetImportError.accountNotFound {
             CLIArgs.fail("No Claude account matches '\(account)'. Nothing stored.")
-        }
-        guard store.saveClaudeResets(accountId: id, grants: grants, observedAt: Date()) else {
+        } catch UsageStore.ClaudeResetImportError.ambiguousAccount(let ids) {
+            CLIArgs.fail("Multiple Claude accounts match '\(account)'. Use an account ID from \(ids.joined(separator: ", ")).")
+        } catch {
             CLIArgs.fail("Could not store the reading.")
         }
         exportRanking(dbPath)

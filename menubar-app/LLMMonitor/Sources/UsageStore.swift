@@ -76,6 +76,14 @@ struct Account: Identifiable {
     var displayName: String {
         accountName ?? email ?? id
     }
+
+    /// The stored seat identity when the row's label does not show it.
+    var distinctClaudeSeatEmail: String? {
+        guard provider == .anthropic, let email,
+              let normalized = ClaudeSeat.normalizedEmail(email),
+              normalized != ClaudeSeat.normalizedEmail(displayName) else { return nil }
+        return email.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 struct UsageRecord: Identifiable {
@@ -559,6 +567,12 @@ class UsageStore: ObservableObject {
                 token_expires_at TEXT,
                 FOREIGN KEY (account_id) REFERENCES accounts(id)
             );
+            CREATE TABLE IF NOT EXISTS claude_retired_tokens (
+                fingerprint TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                PRIMARY KEY (fingerprint, account_id),
+                FOREIGN KEY (account_id) REFERENCES accounts(id)
+            );
             -- Token spend read out of Claude Code's own transcripts by
             -- `TranscriptImporter` (#197). These two tables are reproduced
             -- **byte-for-byte** from the pre-v2.0 native host's schema
@@ -654,6 +668,22 @@ class UsageStore: ObservableObject {
                 grants_json TEXT NOT NULL
             );
         """)
+
+        // Older releases could leave these references behind when a seat was
+        // removed. Clean up on deletion and on first insertion under a vacant
+        // ID, including a rekey destination. SQLite's AFTER INSERT does not
+        // fire for an upsert that updates an existing seat.
+        for (event, row) in [("DELETE", "OLD"), ("INSERT", "NEW")] {
+            try db.execute("""
+                CREATE TRIGGER IF NOT EXISTS clear_retired_seat_after_\(event)
+                AFTER \(event) ON accounts BEGIN
+                    DELETE FROM claude_reset_readings WHERE account_id = \(row).id;
+                    DELETE FROM quota_calibration_daily WHERE account_id = \(row).id;
+                    UPDATE token_sessions SET inferred_account_id = NULL WHERE inferred_account_id = \(row).id;
+                    UPDATE token_sessions SET override_account_id = NULL WHERE override_account_id = \(row).id;
+                END;
+                """)
+        }
 
         // Migration: add token_rolled_at to older DBs. `updated_at` can't serve
         // this — it's bumped on every poll — so we track token changes separately.
@@ -968,11 +998,8 @@ class UsageStore: ObservableObject {
     }
 
     /// One-time-per-launch healing pass (#45): merges account rows that
-    /// share the same `(email, provider)` pair. Matching is provider-scoped
-    /// so a Claude and a ChatGPT account under one address never merge —
-    /// same guard `resolveOpenAIAccountId` and `AccountSync.importAccount`
-    /// already apply. Idempotent: once only one row remains per (email,
-    /// provider), the grouping query below finds nothing to merge.
+    /// share an email within one provider. Claude seats must also share an
+    /// organization, as the same email may hold a seat in more than one.
     // Pure function of its argument — touches no instance/class main-actor
     // state.
     private nonisolated static func mergeDuplicateAccountsSharingEmail(_ db: Connection) {
@@ -993,13 +1020,16 @@ class UsageStore: ObservableObject {
                 guard let id = row[0] as? String,
                       let provider = row[1] as? String,
                       let email = row[2] as? String else { continue }
+                if AccountProvider(stored: provider) == .anthropic && ClaudeSeat.normalizedEmail(email) == nil { continue }
                 candidates.append(Candidate(id: id, provider: provider, email: email, lastUpdated: row[3] as? String))
             }
 
-            // Group key uses a separator that cannot appear in either field
-            // (both come from the accounts table, never user-typed free
-            // text) so an email/provider pair can't collide with another.
-            let groups = Dictionary(grouping: candidates) { "\($0.email)\u{0}\($0.provider)" }
+            let groups = Dictionary(grouping: candidates) { candidate in
+                if AccountProvider(stored: candidate.provider) == .anthropic {
+                    return [candidate.provider, candidate.email, ClaudeSeat.org(of: candidate.id)]
+                }
+                return [candidate.provider, candidate.email]
+            }
             for (_, group) in groups where group.count > 1 {
                 let survivorId = pickMergeSurvivor(group.map { (id: $0.id, lastUpdated: $0.lastUpdated) })
                 for candidate in group where candidate.id != survivorId {
@@ -1040,12 +1070,13 @@ class UsageStore: ObservableObject {
     // state.
     @discardableResult
     private nonisolated static func mergeAccountRow(
-        _ db: Connection, from loserId: String, into survivorId: String, prepareSurvivor: () throws -> Bool
+        _ db: Connection, from loserId: String, into survivorId: String,
+        inTransaction: Bool = false, prepareSurvivor: () throws -> Bool
     ) -> Bool {
         do {
-            try db.execute("BEGIN IMMEDIATE")
+            if !inTransaction { try db.execute("BEGIN IMMEDIATE") }
             guard try prepareSurvivor() else {
-                try db.execute("ROLLBACK")
+                if !inTransaction { try db.execute("ROLLBACK") }
                 return false
             }
             try db.run("UPDATE usage_history SET account_id = ? WHERE account_id = ?", survivorId, loserId)
@@ -1064,6 +1095,18 @@ class UsageStore: ObservableObject {
                 try db.run("UPDATE OR IGNORE quota_calibration_daily SET account_id = ? WHERE account_id = ?", survivorId, loserId)
                 try db.run("DELETE FROM quota_calibration_daily WHERE account_id = ?", loserId)
             }
+            if !tableColumns(db, "claude_reset_readings").isEmpty {
+                // A rekey carries the saved reading with the seat. If duplicate
+                // account rows are merged, keep the more recent reading.
+                try db.run("""
+                    INSERT INTO claude_reset_readings (account_id, observed_at, grants_json)
+                    SELECT ?, observed_at, grants_json FROM claude_reset_readings WHERE account_id = ?
+                    ON CONFLICT(account_id) DO UPDATE SET
+                        observed_at = excluded.observed_at, grants_json = excluded.grants_json
+                    WHERE excluded.observed_at > claude_reset_readings.observed_at
+                    """, survivorId, loserId)
+                try db.run("DELETE FROM claude_reset_readings WHERE account_id = ?", loserId)
+            }
 
             // Exactly one credential survives: the most recently renewed
             // between the two rows (falling back to updated_at for a
@@ -1071,6 +1114,7 @@ class UsageStore: ObservableObject {
             // row for either id is discarded rather than merged — a stale
             // token for an account that already has a fresher one is not
             // useful to keep around.
+            let tracksRetiredTokens = !tableColumns(db, "claude_retired_tokens").isEmpty
             var winnerCredentialId: Int64?
             let credStmt = try db.prepare("""
                 SELECT id FROM oauth_credentials
@@ -1082,12 +1126,25 @@ class UsageStore: ObservableObject {
                 winnerCredentialId = row[0] as? Int64
             }
             if let winnerCredentialId {
+                if tracksRetiredTokens {
+                    let retired = try db.prepare("""
+                        SELECT id FROM oauth_credentials WHERE account_id IN (?, ?) AND id != ?
+                        """).bind(survivorId, loserId, winnerCredentialId)
+                    while let row = try retired.stepRow() {
+                        if let id = row[0] as? Int64 { try ClaudeSeat.rememberRetiredCredential(id, in: db) }
+                    }
+                }
                 try db.run("UPDATE oauth_credentials SET account_id = ? WHERE id = ?",
                            survivorId, winnerCredentialId)
                 try db.run("DELETE FROM oauth_credentials WHERE account_id IN (?, ?) AND id != ?",
                            survivorId, loserId, winnerCredentialId)
             } else {
                 try db.run("DELETE FROM oauth_credentials WHERE account_id = ?", loserId)
+            }
+            if tracksRetiredTokens {
+                try db.run("UPDATE OR IGNORE claude_retired_tokens SET account_id = ? WHERE account_id = ?",
+                           survivorId, loserId)
+                try db.run("DELETE FROM claude_retired_tokens WHERE account_id = ?", loserId)
             }
 
             // The user's pinned "primary" account (if it was the row being
@@ -1096,14 +1153,14 @@ class UsageStore: ObservableObject {
                        survivorId, primaryAccountSettingKey, loserId)
 
             try db.run("DELETE FROM accounts WHERE id = ?", loserId)
-            try db.execute("COMMIT")
+            if !inTransaction { try db.execute("COMMIT") }
             FileLogger.shared.info(
                 "mergeAccountRow: merged \(loserId.prefix(8))… into \(survivorId.prefix(8))…",
                 category: "DB"
             )
             return true
         } catch {
-            try? db.execute("ROLLBACK")
+            if !inTransaction { try? db.execute("ROLLBACK") }
             FileLogger.shared.error(
                 "mergeAccountRow: merge of \(loserId.prefix(8))… into \(survivorId.prefix(8))… failed: \(error)",
                 category: "DB"
@@ -1120,11 +1177,14 @@ class UsageStore: ObservableObject {
     /// only its key is wrong. Copies the row under `newId`, then merges `oldId`
     /// into it with `mergeAccountRow`, so every account-keyed table moves in
     /// one transaction. Refuses if `newId` already exists (that is a merge of
-    /// two real accounts, not a re-key).
+    /// two real accounts, not a re-key). When the caller owns the transaction,
+    /// it must roll back if this returns false.
     @discardableResult
-    nonisolated static func rekeyAccount(_ db: Connection, from oldId: String, to newId: String) -> Bool {
+    nonisolated static func rekeyAccount(
+        _ db: Connection, from oldId: String, to newId: String, inTransaction: Bool = false
+    ) -> Bool {
         guard oldId != newId else { return false }
-        return mergeAccountRow(db, from: oldId, into: newId) {
+        return mergeAccountRow(db, from: oldId, into: newId, inTransaction: inTransaction) {
             guard (try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", newId)) as? Int64 == 0,
                   (try db.scalar("SELECT COUNT(*) FROM accounts WHERE id = ?", oldId)) as? Int64 == 1 else { return false }
             let others = tableColumns(db, "accounts").subtracting(["id"]).sorted()
@@ -1689,27 +1749,39 @@ class UsageStore: ObservableObject {
         return nil
     }
 
-    /// Store the latest pasted reading for an existing account, replacing any
-    /// earlier one. Returns false (writing nothing) for an unknown account.
-    nonisolated func saveClaudeResets(accountId: String, grants: [ClaudeResetCredits.Grant], observedAt: Date) -> Bool {
-        guard let db = try? openDatabase(dbPath),
-              let json = ClaudeResetCredits.encode(grants),
-              (try? db.scalar("SELECT 1 FROM accounts WHERE id = ?", accountId)) != nil
-        else { return false }
-        let stamp = ISO8601DateFormatter().string(from: observedAt)
-        return (try? db.run(
-            "INSERT OR REPLACE INTO claude_reset_readings (account_id, observed_at, grants_json) VALUES (?, ?, ?)",
-            accountId, stamp, json)) != nil
+    enum ClaudeResetImportError: Error {
+        case accountNotFound
+        case ambiguousAccount([String])
+        case invalidGrants
     }
 
-    /// Resolve `<id|email>` to a Claude account id, or nil.
-    nonisolated func claudeAccountId(matching key: String) -> String? {
-        guard let db = try? openDatabase(dbPath, readonly: true),
-              let stmt = try? db.prepare(
-                "SELECT id FROM accounts WHERE provider = 'anthropic' AND (id = ? OR LOWER(email) = LOWER(?)) LIMIT 1")
-        else { return nil }
-        for row in stmt.bind(key, key) { return row[0] as? String }
-        return nil
+    /// Resolve the selector and write under one lock so the seat cannot be
+    /// rekeyed or gain a sibling between the lookup and the write.
+    nonisolated func saveClaudeResets(
+        matching selector: String, grants: [ClaudeResetCredits.Grant], observedAt: Date
+    ) throws {
+        guard let json = ClaudeResetCredits.encode(grants) else { throw ClaudeResetImportError.invalidGrants }
+        let db = try openDatabase(dbPath)
+        try db.execute("BEGIN IMMEDIATE")
+        defer { try? db.execute("ROLLBACK") }
+
+        let seats = try ClaudeSeat.stored(in: db)
+        let accountId: String
+        if seats.keys.contains(selector) {
+            accountId = selector
+        } else {
+            guard let email = ClaudeSeat.normalizedEmail(selector) else {
+                throw ClaudeResetImportError.accountNotFound
+            }
+            let matches = seats.filter { ClaudeSeat.normalizedEmail($0.value) == email }.keys.sorted()
+            guard let id = matches.first else { throw ClaudeResetImportError.accountNotFound }
+            guard matches.count == 1 else { throw ClaudeResetImportError.ambiguousAccount(matches) }
+            accountId = id
+        }
+        let stamp = ISO8601DateFormatter().string(from: observedAt)
+        try db.run("INSERT OR REPLACE INTO claude_reset_readings (account_id, observed_at, grants_json) VALUES (?, ?, ?)",
+                   accountId, stamp, json)
+        try db.execute("COMMIT")
     }
 
     /// One selected `usage_history` row shared by `loadFromDatabase` and
@@ -2247,6 +2319,9 @@ class UsageStore: ObservableObject {
             // (what the popover used to do before calling this) leaves the
             // token on disk forever.
             try db.run("DELETE FROM oauth_credentials WHERE account_id = ?", accountId)
+            if !tableColumns(db, "claude_retired_tokens").isEmpty {
+                try db.run("DELETE FROM claude_retired_tokens WHERE account_id = ?", accountId)
+            }
             // Don't leave the user's "primary" pin dangling at a row that no
             // longer exists, mirroring the merge path.
             try db.run("DELETE FROM settings WHERE key = ? AND value = ?",

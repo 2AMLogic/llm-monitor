@@ -892,7 +892,7 @@ enum QuotaCalibration {
                 "points_per_account": rounded(row.pointsPerAccount, 4),
                 "weights_version": row.weightsVersion,
             ]
-            if let accountId = row.accountId { obj["account_id"] = accountId }
+            if let accountId = row.accountId { obj["account_id"] = exportAccountId(accountId) }
             // The current UTC day is only partially observed; a consumer
             // comparing it against completed days would otherwise see a step
             // change every morning.
@@ -962,7 +962,7 @@ enum QuotaCalibration {
             let fields: [String] = [
                 row.day,
                 row.scope.rawValue,
-                row.accountId ?? "",
+                row.accountId.map(exportAccountId) ?? "",
                 row.day == today ? "true" : "false",
                 format(row.pointsConsumed, 4),
                 String(row.accountsReporting),
@@ -987,6 +987,13 @@ enum QuotaCalibration {
     /// Account ids are opaque identifiers, but they are not guaranteed
     /// comma-free, and a weights version is free text — quote anything that
     /// could break the row structure.
+    /// Older seat ids can contain an email. Keep their exported alias stable
+    /// across formats while preserving opaque ids already in the database.
+    private static func exportAccountId(_ id: String) -> String {
+        guard id.contains("@") else { return id }
+        return "account-\(SHA256.hex(Data(id.utf8)))"
+    }
+
     private static func csvEscape(_ field: String) -> String {
         guard field.contains(",") || field.contains("\"") || field.contains("\n") else {
             return field

@@ -1245,12 +1245,20 @@ llm-monitor accounts import accounts.json
   provision <label>`. To carry across *which identities a host should have*
   (names only, still no credentials), use the popover's Copy/Paste — see
   [Declaring which identities a host should have](#declaring-which-identities-a-host-should-have).
-- **Idempotent, upsert-by-email:** `import` matches accounts by email
-  (falling back to id when email is absent), creates any account it doesn't
-  find locally, and updates the rest — except it **never regresses a newer
-  local record**: if the local `last_updated` is at least as recent as the
-  imported one, that account is left untouched. Safe to re-run against the
-  same file, and safe to import an older export after newer local polls.
+- **Repeat imports preserve local history.** For Claude, `import` matches
+  seats within their organization by normalized email or a known credential.
+  When adding seats locally, the first keeps the organization ID. Additional
+  seats use `<org>:seat-<sha256(normalized email)>`. The first seat can differ
+  between hosts. Each host keeps its local IDs and readings on import.
+  Upgrade the receiving host before importing, pushing, or pulling a new
+  bundle that contains Claude accounts. These bundles require seat-aware
+  imports, and upgraded hosts can still read older backups.
+  For z.ai, import matches
+  by email and falls back to the account ID. An account is updated only
+  when the imported record is newer. If an account's identity is ambiguous
+  or conflicts with a local account, import reports its ID, email when
+  available, and reason. The other records commit. Exit status 1 signals
+  that a record still needs attention.
   `--dry-run` previews the account count without writing anything, and `-` as
   the path reads the export from stdin.
 - **A fresh host needs no prior store:** `import` creates
@@ -1437,8 +1445,10 @@ creates or owns them.
 chezmoi on operator Macs), then the Loom shared pool, `~/.loom/tokens`. When
 both hold the same `<name>.token`, the first directory wins. A file is
 `<name>.token` holding a single `sk-ant-…` token; whitespace anywhere in it is
-stripped, and hidden or malformed files are skipped. The pool's `index.json`
-(`accounts[].name`/`file` → `email`), if present, supplies each name's email.
+stripped, and hidden or malformed files are skipped. The selected file's
+directory supplies its email from `index.json` (`accounts[].file` takes
+precedence over `accounts[].name`). For an unindexed copy, the app uses the
+first matching index entry in directory order.
 
 **Overrides.**
 
@@ -1455,12 +1465,25 @@ LLM_MONITOR_CLAUDE_TOKEN_DIRS=~/tokens-a:~/tokens-b llm-monitor claude sync
 ```
 
 **When it runs.** The app and the headless daemon sync at launch and on every
-poll tick. A token that is already stored is skipped without a network call,
-so the steady-state cost is reading the directories. A changed token is pinged
-once and filed under the account whose org id it reports: the credential is
-rolled in place and history is kept. If no account has that org id but the
-file's email names an account stored under a different id, that row is
-re-keyed with all of its history; otherwise a new account is created.
+poll tick. A changed token is matched to its reported organization and indexed
+seat email. An unchanged token needs another network check only if polling
+flagged an organization mismatch. If the same email appears in a new
+organization, sync keeps a separate history unless the previous credential
+also reports the new organization. In that case, the original history moves
+with the seat.
+
+Sync rotates an env entry when its email matches and its key matches the seat’s
+previously stored credential at a single index in that file. If sync cannot
+verify an entry’s key, it preserves the key and reports the index.
+
+Clipboard transfers that include Claude credentials require an LLM Monitor
+version with Claude seat support. Older versions skip the entire transfer.
+Copy Accounts leaves an unknown Claude email empty. To paste a new token for an
+existing organization, fill in `ACCOUNT_SEAT_EMAIL_N` with the seat's email. The
+app also accepts `ACCOUNT_EMAIL_N` in existing account lists and clipboard text. When
+Paste Accounts resolves all Claude entries, it removes omitted Claude work seats
+by their local account IDs. If any Claude entry fails to resolve, Paste keeps
+the existing Claude seats.
 
 **On demand.**
 

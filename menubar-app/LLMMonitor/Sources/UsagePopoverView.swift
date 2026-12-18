@@ -999,21 +999,10 @@ struct UsagePopoverView: View {
 
     // MARK: - Copy / Paste Accounts
 
-    /// True when the general pasteboard holds text with ACCOUNT_EMAIL_N /
-    /// ACCOUNT_KEY_N pairs — i.e. accounts copied from this or another instance.
-    /// The multi-provider keys #67 adds (`ACCOUNT_PROVIDER_N` etc.) are
-    /// additive to this same base pair, so no separate detection is needed
-    /// for a payload that also carries OpenAI/Codex entries.
-    ///
-    /// A payload of nothing *but* declared Codex identities (#135) carries no
-    /// `ACCOUNT_KEY_` at all — that is the point of it — so the provider key
-    /// is accepted as an alternative marker. Detection stays deliberately
-    /// loose; `parseAccountPairs` is what actually decides what a payload
-    /// contains.
+    /// Detect copied accounts, including keyless Codex identities.
     static func clipboardContainsAccounts() -> Bool {
         guard let s = NSPasteboard.general.string(forType: .string) else { return false }
-        return s.contains("ACCOUNT_EMAIL_")
-            && (s.contains("ACCOUNT_KEY_") || s.contains("ACCOUNT_PROVIDER_"))
+        return AccountEnv.containsAccounts(s)
     }
 
     /// Serialize accounts into env format and put them on the clipboard so
@@ -1063,42 +1052,7 @@ struct UsagePopoverView: View {
                     return
                 }
 
-                store.loadFromDatabase()
-
-                // Replace semantics: the pasted list is now the full set — but
-                // only for the provider(s) the paste actually described (#67).
-                // Emails come from the paste even for entries whose token
-                // failed to import, so a transient failure won't delete an
-                // account that's listed.
-                //
-                // A pre-#67, Anthropic-only paste carries no OpenAI entries,
-                // so `providersInPaste` is just {.anthropic} and OpenAI
-                // accounts are left untouched exactly as before — the
-                // provider-scoping this replaced was doing the same job less
-                // generally. Only when the paste actually carries an entry
-                // for a given provider does that provider's absent accounts
-                // get removed.
-                //
-                // **Identity-only entries (#135) do not arm replace
-                // semantics.** A declaration says "this host should have this
-                // identity"; it is not a statement that every other Codex
-                // identity here is unwanted. Letting it delete would mean a
-                // paste from a host that happens to have fewer Codex accounts
-                // silently unregisters a working, provisioned home — a
-                // destructive act the operator never asked for, to undo work
-                // (`codex provision`) that can only be redone interactively.
-                //
-                // **Personal accounts (#338) are never removed**: Copy omits
-                // them, so their absence from a paste is not a request to
-                // delete them (see `PasteReplacement`).
-                let candidates = PasteReplacement.accountsToRemove(from: store.accounts, results: results)
-                var removed = 0
-                for account in candidates {
-                    if store.deleteAccount(accountId: account.id, preservingPersonal: true) {
-                        removed += 1
-                    }
-                }
-
+                let removed = PasteReplacement.removeOmittedAccounts(from: store, results: results)
                 let removedNote = removed == 0 ? "" : " · removed \(removed)"
                 flashTransferStatus("Imported \(ok) of \(results.count)\(removedNote)")
             }
@@ -1655,10 +1609,18 @@ struct SummaryRow: View {
                 } else {
                     HStack(spacing: 4) {
                         ProviderBadge(provider: account.provider)
-                        Text(account.displayName)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .foregroundColor(isAbsent ? .secondary : .primary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(account.displayName)
+                                .foregroundColor(isAbsent ? .secondary : .primary)
+                            if let email = account.distinctClaudeSeatEmail {
+                                Text(email)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .help(email)
+                            }
+                        }
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         if account.scope == .personal {
                             Text("Personal")
                                 .font(.caption2)
@@ -2010,6 +1972,7 @@ struct AddAccountView: View {
     /// for another.
     @State private var provider: AccountProvider = .anthropic
     @State private var tokenText = ""
+    @State private var claudeEmailText = ""
     @State private var zaiKeyText = ""
     @State private var zaiLabelText = ""
     @State private var zaiEmailText = ""
@@ -2046,7 +2009,7 @@ struct AddAccountView: View {
                 Text("Bulk Import")
                     .font(.caption.bold())
                     .foregroundColor(.secondary)
-                Text("Import ACCOUNT_EMAIL_N / ACCOUNT_KEY_N pairs from a .env file")
+                Text("Import account entries from a .env file")
                     .font(.caption2)
                     .foregroundColor(.secondary)
 
@@ -2128,6 +2091,9 @@ struct AddAccountView: View {
             SecureField("sk-ant-oat01-…", text: $tokenText)
                 .textFieldStyle(.roundedBorder)
                 .font(.system(.caption, design: .monospaced))
+                .onSubmit { addToken() }
+            TextField("Seat email (for a shared organization)", text: $claudeEmailText)
+                .textFieldStyle(.roundedBorder)
                 .onSubmit { addToken() }
             addButton(isEmpty: tokenText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, action: addToken)
             note("Tokens in ~/.claude-oauth or the Loom pool (~/.loom/tokens) are picked up automatically; "
@@ -2239,18 +2205,25 @@ struct AddAccountView: View {
         let token = tokenText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { return }
 
+        let email = ClaudeSeat.normalizedEmail(claudeEmailText)
+        if email == nil && !claudeEmailText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            statusMessage = "Enter a valid seat email."
+            return
+        }
+
         isAdding = true
         statusMessage = nil
 
         store.ensureDatabase()
 
         Task {
-            let (email, error) = await oauthPoller.addAccountWithToken(token)
+            let (accountId, error) = await oauthPoller.addAccountWithToken(token, email: email)
             await MainActor.run {
                 isAdding = false
-                if let email = email {
-                    statusMessage = "Added \(email)"
+                if accountId != nil {
+                    statusMessage = "Added Claude account"
                     tokenText = ""
+                    claudeEmailText = ""
                     store.loadFromDatabase()
                     onImported?()
                 } else {

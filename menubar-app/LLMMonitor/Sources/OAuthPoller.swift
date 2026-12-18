@@ -143,6 +143,9 @@ struct EnvImportResult {
     let email: String
     let success: Bool
     let error: String?
+    var warning: String? = nil
+    /// The local account identified by a successful env import.
+    var accountId: String? = nil
     /// Which upstream this entry authenticated against. Defaults to
     /// `.anthropic` so existing call sites that predate multi-provider
     /// clipboard transfer (#67) — the file-read-error path in
@@ -159,23 +162,52 @@ struct EnvImportResult {
     var identityOnly: Bool = false
 }
 
+enum AccountEnv {
+    static let emailPrefix = "ACCOUNT_EMAIL_"
+    static let seatEmailPrefix = "ACCOUNT_SEAT_EMAIL_"
+
+    static func containsAccounts(_ content: String) -> Bool {
+        (content.contains(emailPrefix) || content.contains(seatEmailPrefix))
+            && (content.contains("ACCOUNT_KEY_") || content.contains("ACCOUNT_PROVIDER_"))
+    }
+}
+
 /// Selects removal candidates for Paste Accounts (#338). The store rechecks
 /// each candidate's scope under the write lock before deleting it.
 enum PasteReplacement {
-    /// Accounts a paste removes: those of a provider the paste described with
-    /// a credentialed entry, whose email the paste does not list. A
-    /// **personal** account is never removed — Copy deliberately omits it, so
-    /// its absence from a paste says nothing about whether it is wanted here.
+    /// A credentialed entry arms replacement for its provider. An unresolved
+    /// Claude entry could belong to any local seat, even one with a different
+    /// email. Defer Claude removals until every pasted seat has a local ID.
     static func accountsToRemove(from accounts: [Account], results: [EnvImportResult]) -> [Account] {
-        let providersInPaste = Set(results.filter { !$0.identityOnly }.map { $0.provider })
-        let pastedEmailsByProvider = Dictionary(grouping: results, by: { $0.provider })
+        var providersInPaste = Set(results.filter { !$0.identityOnly }.map(\.provider))
+        if results.contains(where: { $0.provider == .anthropic && $0.accountId == nil }) {
+            providersInPaste.remove(.anthropic)
+        }
+        let importedIds = Set(results.compactMap(\.accountId))
+        // A Codex declaration identifies homes by email and can match several
+        // registrations. Keep them all, even if the lookup returned one ID.
+        let emailProtected = results.filter { $0.accountId == nil || ($0.provider == .openai && $0.identityOnly) }
+        let protectedEmails = Dictionary(grouping: emailProtected, by: \.provider)
             .mapValues { Set($0.map { $0.email.lowercased() }) }
         return accounts.filter { account in
-            guard account.scope != .personal else { return false }
-            guard providersInPaste.contains(account.provider) else { return false }
-            let pastedEmails = pastedEmailsByProvider[account.provider] ?? []
-            return !pastedEmails.contains((account.email ?? "").lowercased())
+            guard account.scope != .personal, providersInPaste.contains(account.provider),
+                  !importedIds.contains(account.id) else { return false }
+            return protectedEmails[account.provider]?.contains((account.email ?? "").lowercased()) != true
         }
+    }
+
+    @MainActor
+    static func removeOmittedAccounts(from store: UsageStore, results: [EnvImportResult]) -> Int {
+        guard results.contains(where: \.success) else { return 0 }
+        store.loadFromDatabase()
+        let candidates = accountsToRemove(from: store.accounts, results: results)
+        var removed = 0
+        for account in candidates {
+            if store.deleteAccount(accountId: account.id, preservingPersonal: true) {
+                removed += 1
+            }
+        }
+        return removed
     }
 }
 
@@ -186,18 +218,19 @@ enum PasteReplacement {
 // `Task { @MainActor in ... }` hops that only *assert* the same invariant.
 @MainActor
 class OAuthPoller: ObservableObject {
-    private let apiClient = AnthropicAPIClient()
-    private let openAIClient = OpenAIAPIClient()
+    private let apiClient: AnthropicAPIClient
+    private let openAIClient: OpenAIAPIClient
     private let zaiClient = ZaiAPIClient()
     /// Claude rows whose org-id drift has been logged this process, so the
     /// warning is written once, not every poll.
     private var claudeDriftReported = Set<String>()
+    private nonisolated static let claudeDriftPrefix = "This token answers as org "
 
     /// The drift diagnostic for a Claude row, or nil when the token reports
     /// the row's own org (or no org at all). Pure, for the self-test.
     nonisolated static func claudeOrgDriftMessage(rowId: String, reportedOrg: String) -> String? {
-        guard !reportedOrg.isEmpty, reportedOrg != rowId else { return nil }
-        return "This token answers as org \(reportedOrg.prefix(8))…, not this account's \(rowId.prefix(8))…, "
+        guard !reportedOrg.isEmpty, reportedOrg != ClaudeSeat.org(of: rowId) else { return nil }
+        return "\(claudeDriftPrefix)\(reportedOrg.prefix(8))…, not this account's \(rowId.prefix(8))…, "
             + "so its usage is not recorded here. Put the account's token in its token file "
             + "(~/.claude-oauth or the Loom pool); the next sync re-keys or rolls the row."
     }
@@ -212,60 +245,146 @@ class OAuthPoller: ObservableObject {
     /// only safe one: `homeDirectoryForCurrentUser` ignores a `HOME` override on
     /// macOS, so redirecting via the environment silently hits the live store
     /// (issue #16).
-    init(dbPath: String? = nil) {
+    init(dbPath: String? = nil, apiClient: AnthropicAPIClient = AnthropicAPIClient(),
+         openAIClient: OpenAIAPIClient = OpenAIAPIClient()) {
         self.dbPath = dbPath ?? AppPaths.databasePath
+        self.apiClient = apiClient
+        self.openAIClient = openAIClient
     }
 
     // MARK: - Add Account with Token
 
-    /// Validate a token via a ping, identify org via headers, create/update the account.
-    /// Returns the account org ID on success. If email is provided (e.g. from .env), it's stored.
-    func addAccountWithToken(_ token: String, email: String? = nil) async -> (orgId: String?, error: String?) {
-        // Strip ALL whitespace, not just the ends: pasting a token copied from a
-        // terminal often carries embedded newlines/spaces from line-wrapping.
-        // OAuth tokens never legitimately contain whitespace, so this is safe.
-        let token = token.filter { !$0.isWhitespace }
-        guard !token.isEmpty else {
-            return (nil, "Token is empty")
+    private final class ClaudeImportBatch {
+        var seats: [String: ClaudeSeat.Selection]
+
+        init(seats: [String: ClaudeSeat.Selection]) {
+            self.seats = seats
+        }
+    }
+
+    private func beginClaudeImport(accountId: String? = nil) -> ClaudeImportBatch? {
+        do {
+            let db = try openDatabase(dbPath, readonly: true)
+            return ClaudeImportBatch(seats: try ClaudeSeat.selections(in: db, accountId: accountId))
+        } catch {
+            flog.error("Could not read Claude seats for import: \(error.localizedDescription)", category: fcat)
+            return nil
+        }
+    }
+
+    private func withWriteTransaction<T>(_ write: (Connection) throws -> T) throws -> T {
+        let db = try openDatabase(dbPath)
+        try db.execute("BEGIN IMMEDIATE")
+        do {
+            let result = try write(db)
+            try db.execute("COMMIT")
+            return result
+        } catch {
+            try? db.execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    /// Resolve the seat, upsert its credential and record the validation ping
+    /// under the same lock. Another process can delete or rotate this seat.
+    private func saveClaudeImport(
+        token: String, email: String?, source: String, ping: PingResponse?,
+        batch: ClaudeImportBatch? = nil,
+        resolve: (Connection, [String: String?], Set<String>) throws -> String
+    ) throws -> String {
+        let (accountId, savedSeat) = try withWriteTransaction { db in
+            let accounts = try ClaudeSeat.stored(in: db)
+            let tokenMatches = Set(try ClaudeSeat.stored(in: db, matchingToken: token).keys)
+
+            let id = try resolve(db, accounts, tokenMatches)
+            try ClaudeSeat.checkRetiredTokenOwner(token, accountId: id, in: db)
+            let seatEmail = ClaudeSeat.normalizedEmail(email) ?? ClaudeSeat.normalizedEmail(accounts[id] ?? nil)
+            try saveCredentialForAccount(
+                in: db, accountId: id, email: seatEmail, orgName: nil, plan: "Max",
+                accessToken: token, source: source, provider: .anthropic,
+                refreshToken: nil, tokenExpiresAt: nil)
+            if let ping { try writePing(in: db, accountId: id, ping: ping) }
+            let savedSeat = batch == nil ? nil : try ClaudeSeat.selections(in: db, accountId: id)[id]
+            return (id, savedSeat)
+        }
+        // Advance only the seat this batch committed. A fresh database snapshot
+        // would also accept other writers' changes to pending entries.
+        if let savedSeat { batch?.seats[accountId] = savedSeat }
+        return accountId
+    }
+
+    /// Validate a token and return its resolved seat id. Roll Token supplies
+    /// an explicit account selection. Env imports and Add Account can name
+    /// the seat by email.
+    func addAccountWithToken(
+        _ token: String, email: String? = nil, selection: ClaudeSeat.Selection? = nil
+    ) async -> (orgId: String?, error: String?) {
+        await importClaudeToken(token, email: email, selection: selection,
+                               batch: beginClaudeImport(accountId: selection?.accountId))
+    }
+
+    private func importClaudeToken(
+        _ token: String, email: String?, selection: ClaudeSeat.Selection? = nil, batch: ClaudeImportBatch?,
+        conflicts: Set<String> = [], checkSource: (String) throws -> Void = { _ in }
+    ) async -> (orgId: String?, error: String?) {
+        let token = ClaudeSeat.normalizedToken(token)
+        guard !token.isEmpty else { return (nil, "Token is empty") }
+        guard !conflicts.contains(token) else {
+            return (nil, ClaudeSeat.IdentityError.conflictingBatchClaims.localizedDescription)
         }
 
-        // Ping to get org ID and current usage
-        let ping: PingResponse
+        // The API identifies the org after validation. Use the seat state
+        // from when the batch began to detect changes to this entry.
+        guard let batch else {
+            return (nil, "Could not read the Claude accounts")
+        }
+        let initialSeats = batch.seats
+        if let selection, initialSeats[selection.accountId] != selection {
+            return (nil, ClaudeSeat.IdentityError.selectionChanged.localizedDescription)
+        }
+
+        let ping: PingResponse?
+        let orgId: String
         do {
-            ping = try await apiClient.pingToken(accessToken: token)
+            let reading = try await apiClient.pingToken(accessToken: token)
+            ping = reading
+            orgId = reading.organizationId
         } catch {
-            // Fall back to count_tokens for identification (no quota cost)
+            // Fall back to count_tokens for identification (no quota cost).
             do {
-                let orgId = try await apiClient.identifyToken(accessToken: token)
-                saveCredentialForAccount(
-                    accountId: orgId, email: email, orgName: nil, plan: "Max",
-                    accessToken: token, source: "token"
-                )
-                flog.info("addAccountWithToken: identified via count_tokens — org \(orgId)", category: fcat)
-                return (orgId, nil)
+                orgId = try await apiClient.identifyToken(accessToken: token)
+                ping = nil
             } catch {
                 flog.error("addAccountWithToken: both ping and identify failed: \(error.localizedDescription)", category: fcat)
                 return (nil, "Invalid token: \(error.localizedDescription)")
             }
         }
 
-        let orgId = ping.organizationId
-        guard !orgId.isEmpty else {
-            return (nil, "Could not identify account from token")
+        guard !orgId.isEmpty else { return (nil, "Could not identify account from token") }
+        do {
+            let expectedId = try selection?.accountId ?? ClaudeSeat.accountId(
+                org: orgId, email: email, existing: initialSeats.mapValues(\.email),
+                tokenMatches: ClaudeSeat.matchingToken(token, in: initialSeats))
+            let changed: ClaudeSeat.IdentityError = selection == nil ? .importChanged : .selectionChanged
+            let accountId = try saveClaudeImport(token: token, email: email, source: "token", ping: ping,
+                                                 batch: batch) { db, accounts, tokenMatches in
+                try checkSource(token)
+                guard try ClaudeSeat.selections(in: db, accountId: expectedId)[expectedId] == initialSeats[expectedId] else {
+                    throw changed
+                }
+                let id = try ClaudeSeat.accountId(
+                    org: orgId, email: email, existing: accounts,
+                    tokenMatches: tokenMatches, selectedId: selection?.accountId)
+                guard id == expectedId else { throw changed }
+                return id
+            }
+            return (accountId, nil)
+        } catch let error as ClaudeSeat.IdentityError {
+            return (nil, error.localizedDescription)
+        } catch {
+            flog.error("addAccountWithToken: could not save Claude seat: \(error.localizedDescription)", category: fcat)
+            return (nil, "Could not save the Claude account")
         }
-
-        flog.info("addAccountWithToken: org \(orgId), session: \(Int(ping.sessionPercent))%, weekly: \(Int(ping.weeklyPercent))%", category: fcat)
-
-        // Save credential and account
-        saveCredentialForAccount(
-            accountId: orgId, email: email, orgName: nil, plan: "Max",
-            accessToken: token, source: "token"
-        )
-
-        // Write the usage data we got from the ping
-        writePingToDB(accountId: orgId, ping: ping)
-
-        return (orgId, nil)
     }
 
     // MARK: - Add OpenAI / Codex Account
@@ -701,8 +820,9 @@ class OAuthPoller: ObservableObject {
 
     // MARK: - Import from .env File
 
-    /// Parse a .env file for ACCOUNT_EMAIL_N / ACCOUNT_KEY_N pairs and import each.
+    /// Import the account entries in an env file.
     func importFromEnvFile(url: URL) async -> [EnvImportResult] {
+        let batch = beginClaudeImport()
         let content: String
         do {
             content = try String(contentsOf: url, encoding: .utf8)
@@ -711,56 +831,61 @@ class OAuthPoller: ObservableObject {
             return [EnvImportResult(email: url.lastPathComponent, success: false, error: "Could not read file")]
         }
 
-        return await importFromEnvString(content)
+        return await importFromEnvString(content, batch: batch)
     }
 
-    /// Parse an env string for ACCOUNT_EMAIL_N / ACCOUNT_KEY_N pairs (plus the
-    /// additive `ACCOUNT_PROVIDER_N` / `ACCOUNT_REFRESH_N` / `ACCOUNT_EXPIRES_N`
-    /// keys #67 adds) and import each, dispatching to the provider-appropriate
-    /// add-account path.
+    /// Parse env entries and import each through its provider's add-account path.
     func importFromEnvString(_ content: String) async -> [EnvImportResult] {
+        await importFromEnvString(content, batch: beginClaudeImport())
+    }
+
+    private func importFromEnvString(_ content: String, batch: ClaudeImportBatch?) async -> [EnvImportResult] {
         let accounts = parseAccountPairs(content)
 
         if accounts.isEmpty {
-            flog.warning("importFromEnvFile: no ACCOUNT_EMAIL_N/ACCOUNT_KEY_N pairs found", category: fcat)
-            return [EnvImportResult(email: "—", success: false, error: "No ACCOUNT_EMAIL_N / ACCOUNT_KEY_N pairs found in file")]
+            flog.warning("importFromEnvFile: no account entries found", category: fcat)
+            return [EnvImportResult(email: "—", success: false, error: "No account entries found")]
         }
 
         flog.info("importFromEnvFile: found \(accounts.count) account(s)", category: fcat)
 
+        let conflicts = Self.conflictingClaudeTokens(in: accounts.filter { $0.provider == .anthropic })
         var results: [EnvImportResult] = []
         for account in accounts {
+            let accountId: String?
             let error: String?
             var identityOnly = false
             switch (account.provider, account.token) {
             case (.anthropic, let token?):
-                (_, error) = await addAccountWithToken(token, email: account.email)
+                (accountId, error) = await importClaudeToken(token, email: account.email, batch: batch, conflicts: conflicts)
             case (.openai, let token?):
-                (_, error) = await addOpenAIAccount(
+                (accountId, error) = await addOpenAIAccount(
                     accessToken: token,
                     refreshToken: account.refreshToken,
                     expiresAt: account.tokenExpiresAt
                 )
             case (.zai, let token?):
-                (_, error) = await addZaiAccount(
+                (accountId, error) = await addZaiAccount(
                     apiKey: token, email: account.email,
                     label: account.homeLabel ?? account.email
                 )
             case (.zai, nil):
                 // Identity-only declarations are a Codex concept (#135); a z.ai
                 // entry without its key has nothing to register.
+                accountId = nil
                 error = "z.ai entry carries no API key"
             case (_, nil):
                 // A declared identity: no credential to validate, so nothing
                 // is fetched or authenticated — a placeholder row is created
                 // and `codex provision` fills it in later (#135).
                 identityOnly = true
-                (_, error) = declareCodexIdentity(email: account.email, homeLabel: account.homeLabel)
+                (accountId, error) = declareCodexIdentity(email: account.email, homeLabel: account.homeLabel)
             }
             results.append(EnvImportResult(
                 email: account.email,
                 success: error == nil,
                 error: error,
+                accountId: accountId,
                 provider: account.provider,
                 identityOnly: identityOnly
             ))
@@ -769,42 +894,123 @@ class OAuthPoller: ObservableObject {
         return results
     }
 
-    // MARK: - Claude token files (chezmoi / Loom pool)
-
-    /// Whether any credential row already holds exactly `token` — the cheap
-    /// check that keeps an unchanged token file from being re-pinged.
-    private func isClaudeTokenStored(_ token: String) -> Bool {
-        guard FileManager.default.fileExists(atPath: dbPath),
-              let db = try? openDatabase(dbPath, readonly: true) else { return false }
-        return ((try? db.scalar("SELECT COUNT(*) FROM oauth_credentials WHERE access_token = ?", token)) as? Int64 ?? 0) > 0
+    private static func conflictingClaudeTokens(
+        in accounts: [ParsedAccountEntry], files: [ClaudeTokenFile] = []
+    ) -> Set<String> {
+        let envClaims = accounts.compactMap { account -> (String, String)? in
+            guard let token = account.token, let email = ClaudeSeat.normalizedEmail(account.email) else { return nil }
+            return (ClaudeSeat.normalizedToken(token), email)
+        }
+        let fileClaims = files.compactMap { file -> (String, String)? in
+            guard let email = ClaudeSeat.normalizedEmail(file.email) else { return nil }
+            return (file.token, email)
+        }
+        return ClaudeSeat.conflictingTokens(in: envClaims + fileClaims)
     }
 
-    /// Read every Claude token file (`ClaudeTokenFiles.directories`) and map
-    /// each new or rolled token onto its account, keyed on the org id the
-    /// token itself reports:
-    ///
-    /// - **roll**: that org already has a row — its credential is replaced in
-    ///   place, so its history is kept (`token_rolled_at` is stamped).
-    /// - **re-key**: no row has that org, but the file's email names an
-    ///   existing Claude row stored under another id. The stored id is wrong
-    ///   (agent-18's case in the 2026-09-26 roll); the row and all its history
-    ///   move to the reported org (`UsageStore.rekeyAccount`).
-    /// - **create**: a new account.
-    ///
-    /// An unchanged token is skipped with no network call, so this runs on
-    /// every poll tick. A token the API rejects is reported and changes
-    /// nothing. Afterwards the operator's `accounts.env` files get the new
-    /// token for every account rolled here, because loom-daemon's `tokens
-    /// bootstrap` ranks that file first and would otherwise copy revoked
-    /// tokens back over the rolled pool.
+    // MARK: - Claude token files (chezmoi / Loom pool)
+
+    /// Read the effective assignments just before saving a file-backed import.
+    /// The caller also checks that the entry it validated is still present.
+    private func currentClaudeFileClaims(for token: String, directories: [String]) throws
+        -> (accounts: [ParsedAccountEntry], files: [ClaudeTokenFile]) {
+        let accounts = accountFileEntries(logCounts: false)
+        let files = ClaudeTokenFiles.scan(directories: directories)
+        guard !Self.conflictingClaudeTokens(in: accounts, files: files).contains(token) else {
+            throw ClaudeSeat.IdentityError.conflictingBatchClaims
+        }
+        return (accounts, files)
+    }
+
+    private func checkClaudeFileClaims(for file: ClaudeTokenFile, directories: [String]) throws {
+        let claims = try currentClaudeFileClaims(for: file.token, directories: directories)
+        guard claims.files.contains(file) else { throw ClaudeTokenFiles.ChangedDuringSync(name: file.name) }
+    }
+
+    /// An unchanged file can acquire an indexed email between polls. Bind it
+    /// while the credential still identifies the row, before the next rotation.
+    private func reconcileStoredClaudeToken(_ file: ClaudeTokenFile, directories: [String]) throws -> Bool {
+        guard FileManager.default.fileExists(atPath: dbPath) else { return false }
+        let db = try openDatabase(dbPath)
+        // Keep the common read-only path free of a write lock. Closing this
+        // connection ends the snapshot on early return or error.
+        try db.execute("BEGIN")
+        let matches = try ClaudeSeat.stored(in: db, matchingToken: file.token)
+        guard !matches.isEmpty else { return false }
+        // A poll can have observed that this exact credential is filed under
+        // the wrong org. Recheck it against the live API before moving history.
+        if file.email != nil, let error = try db.scalar("""
+            SELECT last_error FROM oauth_credentials WHERE access_token = ? AND is_active = 1
+            """, file.token) as? String, error.hasPrefix(Self.claudeDriftPrefix) { return false }
+        guard let email = ClaudeSeat.normalizedEmail(file.email) else { return true }
+        guard matches.count == 1, let seat = matches.first else { throw ClaudeSeat.IdentityError.conflictingIdentity }
+        if let saved = ClaudeSeat.normalizedEmail(seat.value) {
+            guard saved == email else { throw ClaudeSeat.IdentityError.conflictingIdentity }
+            return true
+        }
+        let id = try ClaudeSeat.accountId(org: ClaudeSeat.org(of: seat.key), email: email,
+                                         existing: ClaudeSeat.stored(in: db), tokenMatches: [seat.key])
+        try checkClaudeFileClaims(for: file, directories: directories)
+        try db.run("UPDATE accounts SET email = ?, last_updated = ? WHERE id = ?",
+                   email, ISO8601DateFormatter().string(from: Date()), id)
+        try db.execute("COMMIT")
+        return true
+    }
+
+    private func uniqueActiveClaudeToken(in db: Connection, for id: String) throws -> String? {
+        let rows = try db.prepare("""
+            SELECT access_token FROM oauth_credentials WHERE account_id = ? AND is_active = 1
+            AND COALESCE(provider, 'anthropic') = 'anthropic'
+            """).bind(id)
+        guard let token = try rows.stepRow()?[0] as? String, !token.isEmpty,
+              try rows.stepRow() == nil, try ClaudeSeat.stored(in: db, matchingToken: token).count == 1 else { return nil }
+        return token
+    }
+
+    /// Two orgs can have the same member. Verify the old row's own credential
+    /// outside the write transaction and check it again under the write lock.
+    private func verifiedRekeySource(for file: ClaudeTokenFile, org: String) async throws -> (id: String, token: String)? {
+        let db = try openDatabase(dbPath, readonly: true)
+        guard let id = try ClaudeTokenFiles.rekeyCandidate(reportedOrg: org, fileEmail: file.email,
+                                                           existing: ClaudeSeat.stored(in: db)),
+              let token = try uniqueActiveClaudeToken(in: db, for: id) else { return nil }
+        if token != file.token {
+            do {
+                guard try await apiClient.identifyToken(accessToken: token) == org else { return nil }
+            } catch ProviderAPIError.unauthorized {
+                return nil
+            }
+        }
+        return (id, token)
+    }
+
+    /// Sync new and rotated tokens onto the seats named by their org and
+    /// configured email. Unchanged credentials need no network call. Update
+    /// the matching entries in accounts.env so bootstrap sees the new keys.
     @discardableResult
     func syncClaudeTokenFiles(directories: [String] = ClaudeTokenFiles.directories()) async -> [EnvImportResult] {
+        let files = ClaudeTokenFiles.scan(directories: directories)
+        guard !files.isEmpty else { return [] }
+        let conflicts = Self.conflictingClaudeTokens(in: accountFileEntries(logCounts: false), files: files)
+        return await syncClaudeTokenFiles(files, directories: directories, conflicts: conflicts)
+    }
+
+    private func syncClaudeTokenFiles(
+        _ files: [ClaudeTokenFile], directories: [String], conflicts: Set<String>
+    ) async -> [EnvImportResult] {
         var results: [EnvImportResult] = []
-        var rolledByEmail: [String: String] = [:]
-        for file in ClaudeTokenFiles.scan(directories: directories) where !isClaudeTokenStored(file.token) {
+        for file in files {
             let label = file.email ?? file.name
+            if conflicts.contains(file.token) {
+                results.append(EnvImportResult(email: label, success: false,
+                                               error: ClaudeSeat.IdentityError.conflictingBatchClaims.localizedDescription))
+                continue
+            }
             let ping: PingResponse
+            let initialSeats: [String: ClaudeSeat.Selection]
             do {
+                if try reconcileStoredClaudeToken(file, directories: directories) { continue }
+                initialSeats = try ClaudeSeat.selections(in: openDatabase(dbPath, readonly: true))
                 ping = try await apiClient.pingToken(accessToken: file.token)
             } catch {
                 let why: String
@@ -818,75 +1024,125 @@ class OAuthPoller: ObservableObject {
                 continue
             }
             let org = ping.organizationId
-            guard !org.isEmpty, FileManager.default.fileExists(atPath: dbPath),
-                  let db = try? openDatabase(dbPath) else {
+            guard !org.isEmpty else {
                 results.append(EnvImportResult(email: label, success: false, error: "token file \(file.name) reported no org id"))
                 continue
             }
-            var existingIds = Set<String>()
-            var claudeIdByEmail: [String: String] = [:]
-            if let rows = try? db.prepare(
-                "SELECT id, lower(email) FROM accounts WHERE COALESCE(provider, 'anthropic') = 'anthropic'") {
-                for row in rows {
-                    guard let id = row[0] as? String else { continue }
-                    existingIds.insert(id)
-                    if let email = row[1] as? String, claudeIdByEmail[email] == nil { claudeIdByEmail[email] = id }
+
+            let accountId: String
+            var previousKey: String?
+            do {
+                let source = try await verifiedRekeySource(for: file, org: org)
+                accountId = try saveClaudeImport(token: file.token, email: file.email, source: "token-file", ping: ping) { db, accounts, tokenMatches in
+                    try checkClaudeFileClaims(for: file, directories: directories)
+                    if let source, try uniqueActiveClaudeToken(in: db, for: source.id) != source.token {
+                        throw ClaudeTokenFiles.ChangedDuringSync(name: file.name)
+                    }
+                    let target = try ClaudeTokenFiles.resolveTarget(
+                        reportedOrg: org, fileEmail: file.email, existing: accounts,
+                        tokenMatches: tokenMatches, verifiedOldId: source?.id
+                    )
+                    let initialTarget = try? ClaudeTokenFiles.resolveTarget(
+                        reportedOrg: org, fileEmail: file.email, existing: initialSeats.mapValues(\.email),
+                        tokenMatches: ClaudeSeat.matchingToken(file.token, in: initialSeats), verifiedOldId: source?.id
+                    )
+                    guard target == initialTarget else { throw ClaudeTokenFiles.ChangedDuringSync(name: file.name) }
+
+                    let id: String
+                    let currentSeats = try ClaudeSeat.selections(in: db)
+                    switch target {
+                    case .rekey(let from, let to):
+                        guard currentSeats[from] == initialSeats[from], currentSeats[to] == initialSeats[to] else {
+                            throw ClaudeTokenFiles.ChangedDuringSync(name: file.name)
+                        }
+                        guard UsageStore.rekeyAccount(db, from: from, to: to, inTransaction: true) else {
+                            throw ClaudeSeat.IdentityError.conflictingIdentity
+                        }
+                        id = to
+                    case .roll(let account), .create(let account):
+                        guard currentSeats[account] == initialSeats[account] else {
+                            throw ClaudeTokenFiles.ChangedDuringSync(name: file.name)
+                        }
+                        id = account
+                    }
+                    previousKey = try uniqueActiveClaudeToken(in: db, for: id)
+                    if !tokenMatches.isEmpty {
+                        try db.run("""
+                            UPDATE oauth_credentials SET last_error = NULL
+                            WHERE account_id = ? AND access_token = ? AND last_error LIKE ?
+                            """, id, file.token, Self.claudeDriftPrefix + "%")
+                    }
+                    return id
                 }
+            } catch ClaudeSeat.IdentityError.emailRequired {
+                let why = "token file \(file.name) needs a seat email in index.json for an existing organization"
+                results.append(EnvImportResult(email: label, success: false, error: why))
+                continue
+            } catch {
+                results.append(EnvImportResult(email: label, success: false, error: error.localizedDescription))
+                continue
             }
-            let target = ClaudeTokenFiles.resolveTarget(
-                reportedOrg: org, fileEmail: file.email,
-                existingIds: existingIds, claudeIdByEmail: claudeIdByEmail)
-            switch target {
-            case .rekey(let from, let to):
-                guard UsageStore.rekeyAccount(db, from: from, to: to) else {
-                    results.append(EnvImportResult(email: label, success: false,
-                                                   error: "could not move \(label) to the org its token reports"))
-                    continue
-                }
-                flog.warning("syncClaudeTokenFiles: \(file.name): stored id \(from.prefix(8))… was wrong; "
-                             + "moved the account and its history to \(to.prefix(8))…, the org its token reports",
-                             category: fcat)
-            case .roll(let id):
-                // The token belongs to this org's row. If the file's email
-                // names someone else, the file is mislabelled; the org wins.
-                if let fileEmail = file.email?.lowercased(),
-                   let rowEmail = claudeIdByEmail.first(where: { $0.value == id })?.key, rowEmail != fileEmail {
-                    flog.warning("syncClaudeTokenFiles: \(file.name) is labelled \(fileEmail) but its token answers as "
-                                 + "the account \(rowEmail); storing it there", category: fcat)
-                }
-            case .create:
-                break
-            }
-            saveCredentialForAccount(
-                accountId: org, email: file.email, orgName: nil, plan: "Max",
-                accessToken: file.token, source: "token-file")
-            writePingToDB(accountId: org, ping: ping)
-            if let email = claudeIdByEmail.first(where: { $0.value == org })?.key ?? file.email?.lowercased() {
-                rolledByEmail[email] = file.token
-            }
-            flog.info("syncClaudeTokenFiles: \(file.name) → org \(org.prefix(8))… (\(target))", category: fcat)
-            results.append(EnvImportResult(email: label, success: true, error: nil))
+            let warning = updateAccountsEnvFiles(for: file, accountId: accountId, previousKey: previousKey,
+                                                 directories: directories)
+            flog.info("syncClaudeTokenFiles: \(file.name) → org \(org.prefix(8))…", category: fcat)
+            results.append(EnvImportResult(email: label, success: true, error: nil, warning: warning))
         }
-        if !rolledByEmail.isEmpty { updateAccountsEnvFiles(keysByEmail: rolledByEmail) }
         return results
     }
 
     /// Replace the rolled accounts' `ACCOUNT_KEY_N` in the master and local
     /// `accounts.env` (only lines for those emails change; the file stays
     /// `0600`, written atomically). Logs counts, never keys.
-    private func updateAccountsEnvFiles(keysByEmail: [String: String]) {
-        for path in [masterAccountsPath, localAccountsPath] {
-            guard let content = try? String(contentsOfFile: path, encoding: .utf8),
-                  let (updated, replaced) = ClaudeTokenFiles.rewriteAccountsEnv(content, keysByEmail: keysByEmail)
-            else { continue }
-            do {
-                try updated.write(toFile: path, atomically: true, encoding: .utf8)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
-                flog.info("Updated \(replaced) rolled key(s) in \((path as NSString).lastPathComponent)", category: fcat)
-            } catch {
-                flog.error("Could not update \((path as NSString).lastPathComponent): \(error.localizedDescription)", category: fcat)
+    private func updateAccountsEnvFiles(
+        for file: ClaudeTokenFile, accountId: String, previousKey: String?, directories: [String]
+    ) -> String? {
+        guard let email = ClaudeSeat.normalizedEmail(file.email) else { return nil }
+        var warnings: [String] = []
+        do {
+            // CLI and app syncs share this lock. Recheck the committed key
+            // and its source before rewriting either file.
+            let db = try openDatabase(dbPath)
+            try db.execute("BEGIN IMMEDIATE")
+            defer { try? db.execute("ROLLBACK") }
+            guard try uniqueActiveClaudeToken(in: db, for: accountId) == file.token else { return nil }
+            let seats = try ClaudeSeat.stored(in: db)
+            guard ClaudeSeat.normalizedEmail(seats[accountId] ?? nil) == email else { return nil }
+            let files = ClaudeTokenFiles.scan(directories: directories)
+            guard files.contains(file) else { return nil }
+            let otherKeys = try db.prepare("SELECT DISTINCT access_token FROM oauth_credentials WHERE account_id != ?")
+                .bind(accountId)
+            // Protect files that have yet to be processed, including unindexed
+            // ones. The batch alone cannot override a verified previous key.
+            var otherSeatKeys = Set(files.map(\.token))
+            otherSeatKeys.remove(file.token)
+            if let previousKey { otherSeatKeys.remove(previousKey) }
+            while let row = try otherKeys.stepRow() {
+                if let key = row[0] as? String { otherSeatKeys.insert(key) }
             }
+            let rotation = ClaudeTokenFiles.Rotation(
+                email: email, previousKey: previousKey, key: file.token, otherSeatKeys: otherSeatKeys)
+            for path in [masterAccountsPath, localAccountsPath] where FileManager.default.fileExists(atPath: path) {
+                do {
+                    let content = try String(contentsOfFile: path, encoding: .utf8)
+                    let (updated, replaced, ambiguous) = ClaudeTokenFiles.rewriteAccountsEnv(content, rotation: rotation)
+                    if !ambiguous.isEmpty {
+                        warnings.append("Kept unverified keys at indices \(ambiguous.joined(separator: ", ")) in \((path as NSString).lastPathComponent)")
+                    }
+                    guard replaced > 0 else { continue }
+                    try updated.write(toFile: path, atomically: true, encoding: .utf8)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+                    flog.info("Updated \(replaced) rolled key(s) in \((path as NSString).lastPathComponent)", category: fcat)
+                } catch {
+                    warnings.append("Could not update \((path as NSString).lastPathComponent): \(error.localizedDescription)")
+                }
+            }
+        } catch {
+            warnings.append("Could not verify the current seat for accounts.env: \(error.localizedDescription)")
         }
+        guard !warnings.isEmpty else { return nil }
+        let warning = warnings.joined(separator: ". ")
+        flog.warning(warning, category: fcat)
+        return warning
     }
 
     // MARK: - Loom Codex profiles (snapshot mode)
@@ -1768,16 +2024,15 @@ class OAuthPoller: ObservableObject {
         }
     }
 
-    /// Serialize active accounts into ACCOUNT_EMAIL_N / ACCOUNT_KEY_N env
-    /// format, the same base format the Bulk Import field and the account
-    /// list files accept. Returns nil if there is nothing to report at all
+    /// Serialize active accounts into the env format accepted by Bulk Import
+    /// and account list files. Claude transfers require a seat-aware receiver.
+    /// Returns nil if there is nothing to report at all
     /// (no exportable accounts and no excluded ones — so the caller can
     /// disable the Copy button). Order follows sort_order.
     ///
     /// **Every active, tokened provider round-trips (#67).** An Anthropic
-    /// entry is just `ACCOUNT_EMAIL_N` / `ACCOUNT_KEY_N`, exactly as before
-    /// this format was extended. A non-Anthropic (OpenAI/Codex) entry
-    /// additionally carries:
+    /// entry carries an email and credential. A non-Anthropic (OpenAI/Codex)
+    /// entry additionally carries:
     ///   - `ACCOUNT_PROVIDER_N` — the provider tag (e.g. `openai`)
     ///   - `ACCOUNT_REFRESH_N` — its refresh token, the credential the import
     ///     path actually needs long-term, since the access token in
@@ -1786,12 +2041,10 @@ class OAuthPoller: ObservableObject {
     ///     an importing host knows to renew proactively rather than waiting
     ///     for a 401
     ///
-    /// All three are additive keys: an old build's `parseAccountPairs()`
-    /// doesn't recognize them and ignores them, so a new-format paste into an
-    /// old build still imports the Anthropic entries unchanged and only fails
-    /// — harmlessly, no account is created — on the OpenAI ones, whose access
-    /// token doesn't authenticate against the Anthropic API an old build
-    /// assumes.
+    /// If the export contains Claude credentials, every email is written to
+    /// `ACCOUNT_SEAT_EMAIL_N`. The legacy importer requires `ACCOUNT_EMAIL_N`,
+    /// so it skips the whole transfer, including transfers with other providers.
+    /// A single Claude credential can still collide with a seat on the receiver.
     ///
     /// **A non-Anthropic account with no stored token travels as an
     /// *identity only* (#135).** #123 nulls `access_token`/`refresh_token` for
@@ -1800,7 +2053,7 @@ class OAuthPoller: ObservableObject {
     /// therefore left it out of the payload entirely. That made an identity
     /// that was never provisioned on a host indistinguishable from one that
     /// does not exist. Such a row is now emitted as:
-    ///   - `ACCOUNT_EMAIL_N` — the identity's address, the join key
+    ///   - the identity's email field, the join key
     ///   - `ACCOUNT_PROVIDER_N=openai`
     ///   - `ACCOUNT_HOME_LABEL_N` — the `<label>` half of `~/.codex-<label>`,
     ///     when the home follows that convention, so the receiving host can
@@ -1846,12 +2099,12 @@ class OAuthPoller: ObservableObject {
             // has no token, and a tokenless Anthropic entry is skipped below
             // exactly as it always was.
             let stmt = try db.prepare("""
-                SELECT COALESCE(a.email, a.account_name, c.label) AS email, c.access_token,
+                SELECT a.email, c.access_token,
                        \(hasAcctProvider ? "a.provider" : "NULL") AS provider,
                        c.refresh_token,
                        \(hasTokenExpiry ? "c.token_expires_at" : "NULL") AS token_expires_at,
                        \(hasCodexHome ? "a.codex_home" : "NULL") AS codex_home,
-                       a.account_name, a.id, \(scopeColumn)
+                       a.account_name, a.id, \(scopeColumn), c.label
                 FROM accounts a
                 LEFT JOIN oauth_credentials c ON c.account_id = a.id AND c.is_active = 1
                 ORDER BY a.sort_order, a.id
@@ -1861,6 +2114,7 @@ class OAuthPoller: ObservableObject {
             var n = 0
             var credentialed = 0
             var identityOnly = 0
+            var containsClaude = false
             var skippedPersonal = Set<String>()
             for row in stmt {
                 if AccountScope(stored: row[8] as? String) == .personal {
@@ -1878,16 +2132,19 @@ class OAuthPoller: ObservableObject {
                 // usable one is not worth emitting: `account-N` would be a
                 // fabricated join key, and the receiving host would create a
                 // placeholder nobody can match to a real account.
-                let resolvedEmail = (row[0] as? String).flatMap {
+                let storedEmail = row[0] as? String
+                let label = storedEmail ?? (row[6] as? String) ?? (row[9] as? String)
+                let resolvedEmail = provider == .anthropic ? ClaudeSeat.normalizedEmail(storedEmail) : label.flatMap {
                     $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0
                 }
                 if token == nil && resolvedEmail == nil { continue }
                 n += 1
-                let email = resolvedEmail ?? "account-\(n)"
-                lines.append("ACCOUNT_EMAIL_\(n)=\(email)")
+                let email = resolvedEmail ?? (provider == .anthropic ? "" : "account-\(n)")
+                lines.append("\(AccountEnv.emailPrefix)\(n)=\(email)")
                 if let token = token {
                     credentialed += 1
                     lines.append("ACCOUNT_KEY_\(n)=\(token)")
+                    if provider == .anthropic { containsClaude = true }
                 } else {
                     identityOnly += 1
                 }
@@ -1911,10 +2168,17 @@ class OAuthPoller: ObservableObject {
                 return skippedPersonal.isEmpty ? nil : ("", 0, 0, skippedPersonal.count)
             }
 
+            if containsClaude {
+                lines = lines.map { line in
+                    guard line.hasPrefix(AccountEnv.emailPrefix) else { return line }
+                    return AccountEnv.seatEmailPrefix + line.dropFirst(AccountEnv.emailPrefix.count)
+                }
+            }
+            let seatNotice = containsClaude ? "# Requires an LLM Monitor version with Claude seat support.\n" : ""
             let header = """
                 # LLM Monitor accounts — \(credentialed) account(s)\
                 \(identityOnly > 0 ? " + \(identityOnly) Codex identity/identities (no credential)" : "")
-                # Paste into the app (Add Account → Bulk Import) or save as ~/.llm-monitor/accounts.env
+                \(seatNotice)# Use Paste Accounts in the app or save as ~/.llm-monitor/accounts.env
 
                 """
             return (header + lines.joined(separator: "\n") + "\n", credentialed, identityOnly, skippedPersonal.count)
@@ -1976,10 +2240,9 @@ class OAuthPoller: ObservableObject {
         let homeLabel: String?
     }
 
-    /// Parse env content into ordered entries from ACCOUNT_EMAIL_N (plus
-    /// ACCOUNT_KEY_N and the additive per-index provider/refresh/expiry/
-    /// home-label keys). Gaps in numbering are skipped; order follows the
-    /// index N.
+    /// Parse env content into ordered entries from ACCOUNT_EMAIL_N or
+    /// ACCOUNT_SEAT_EMAIL_N, plus the per-index credential and provider fields.
+    /// Gaps in numbering are skipped; order follows the index N.
     ///
     /// An entry with no `ACCOUNT_KEY_N` is kept **only** for a non-Anthropic
     /// provider — that is a declared Codex identity (#135). Everything else
@@ -1995,12 +2258,23 @@ class OAuthPoller: ObservableObject {
             env[key] = value
         }
 
+        let emailPrefixes = [AccountEnv.emailPrefix, AccountEnv.seatEmailPrefix]
+        let indices = Set(env.keys.compactMap { key -> String? in
+            guard let prefix = emailPrefixes.first(where: key.hasPrefix) else { return nil }
+            let index = key.dropFirst(prefix.count)
+            guard !index.isEmpty, !index.hasPrefix("0"),
+                  index.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            return String(index)
+        }).sorted { NaturalSort.compareDigitRuns($0, $1) == .orderedAscending }
+
         var pairs: [ParsedAccountEntry] = []
-        for i in 1...99 {
-            guard let email = env["ACCOUNT_EMAIL_\(i)"], !email.isEmpty else {
-                continue  // Skip gaps — files may have non-consecutive numbering
+        for i in indices {
+            guard let field = env["\(AccountEnv.seatEmailPrefix)\(i)"] ?? env["\(AccountEnv.emailPrefix)\(i)"] else {
+                continue
             }
             let provider = AccountProvider(stored: env["ACCOUNT_PROVIDER_\(i)"])
+            let email = provider == .anthropic ? ClaudeSeat.normalizedEmail(field) ?? "" : field
+            guard provider == .anthropic || !email.isEmpty else { continue }
             let token = env["ACCOUNT_KEY_\(i)"].flatMap { $0.isEmpty ? nil : $0 }
             // Keyless is a declared identity, which only exists for a
             // non-Anthropic provider. A keyless Anthropic entry is malformed
@@ -2033,6 +2307,34 @@ class OAuthPoller: ObservableObject {
         ((dbPath as NSString).deletingLastPathComponent as NSString).appendingPathComponent("accounts.local.env")
     }
 
+    /// Read the ordered account entries, applying unambiguous local overrides.
+    func accountFileEntries(logCounts: Bool = true) -> [ParsedAccountEntry] {
+        let fm = FileManager.default
+        func entries(_ path: String, label: String) -> [ParsedAccountEntry] {
+            guard fm.fileExists(atPath: path),
+                  let content = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+            let pairs = parseAccountPairs(content)
+            if logCounts { flog.info("syncFromAccountFiles: \(label) lists \(pairs.count) account(s)", category: fcat) }
+            return pairs
+        }
+
+        var merged = entries(masterAccountsPath, label: "master")
+        let local = entries(localAccountsPath, label: "local")
+        let masterIndices = Dictionary(grouping: merged.indices, by: { merged[$0].email })
+        let overrides = Dictionary(grouping: local, by: \.email)
+        for pair in local {
+            // A repeated or absent address cannot identify an override. Let
+            // the token's verified org and seat identity resolve each entry.
+            if !pair.email.isEmpty, let indices = masterIndices[pair.email], indices.count == 1,
+               let index = indices.first, overrides[pair.email]?.count == 1, merged[index].provider == pair.provider {
+                merged[index] = pair
+            } else {
+                merged.append(pair)
+            }
+        }
+        return merged
+    }
+
     /// Load the master account list plus the local override/additions file, merge
     /// them (local overrides master for a matching email and appends new emails),
     /// and additively import each. Accounts already in the DB but absent from the
@@ -2057,27 +2359,11 @@ class OAuthPoller: ObservableObject {
     /// identity has been provisioned for real.
     @discardableResult
     func syncFromAccountFiles(includeCodexProfiles: Bool = true) async -> [EnvImportResult] {
-        let fm = FileManager.default
-        var merged: [ParsedAccountEntry] = []
-        var indexByEmail: [String: Int] = [:]
-
-        func apply(_ path: String, label: String) {
-            guard fm.fileExists(atPath: path),
-                  let content = try? String(contentsOfFile: path, encoding: .utf8) else { return }
-            let pairs = parseAccountPairs(content)
-            flog.info("syncFromAccountFiles: \(label) lists \(pairs.count) account(s)", category: fcat)
-            for pair in pairs {
-                if let existing = indexByEmail[pair.email] {
-                    merged[existing] = pair            // local overrides master token
-                } else {
-                    indexByEmail[pair.email] = merged.count
-                    merged.append(pair)                // addition, order preserved
-                }
-            }
-        }
-
-        apply(masterAccountsPath, label: "master")
-        apply(localAccountsPath, label: "local")
+        let batch = beginClaudeImport()
+        let merged = accountFileEntries()
+        let directories = ClaudeTokenFiles.directories()
+        let files = ClaudeTokenFiles.scan(directories: directories)
+        let conflicts = Self.conflictingClaudeTokens(in: merged, files: files)
 
         // z.ai keys live in their own chezmoi-managed directory rather than in
         // the account list files; sync them on the same launch cadence.
@@ -2086,12 +2372,12 @@ class OAuthPoller: ObservableObject {
             syncCodexProfiles()
         }
 
-        guard !merged.isEmpty else {
+        if merged.isEmpty {
             flog.info("syncFromAccountFiles: no account list files found", category: fcat)
-            return zaiResults + (await syncClaudeTokenFiles())
+        } else {
+            flog.info("syncFromAccountFiles: importing \(merged.count) merged account(s)", category: fcat)
         }
 
-        flog.info("syncFromAccountFiles: importing \(merged.count) merged account(s)", category: fcat)
         var results: [EnvImportResult] = []
         for pair in merged {
             // A keyless entry is a declared Codex identity (#135). Honoring it
@@ -2110,13 +2396,19 @@ class OAuthPoller: ObservableObject {
                 ))
                 continue
             }
-            let (_, error) = await addAccountWithToken(token, email: pair.email)
+            let (_, error) = await importClaudeToken(token, email: pair.email, batch: batch, conflicts: conflicts) { key in
+                let claims = try currentClaudeFileClaims(for: key, directories: directories)
+                guard claims.accounts.contains(where: { entry in
+                    entry.provider == pair.provider && entry.email == pair.email
+                        && entry.token.map(ClaudeSeat.normalizedToken) == key
+                }) else { throw ClaudeSeat.IdentityError.importChanged }
+            }
             results.append(EnvImportResult(email: pair.email, success: error == nil, error: error))
         }
         // Rolled Claude tokens (chezmoi / Loom pool) last, so a revoked key
         // still sitting in accounts.env cannot win, and the file is corrected
         // in the same pass.
-        return results + zaiResults + (await syncClaudeTokenFiles())
+        return results + zaiResults + (await syncClaudeTokenFiles(files, directories: directories, conflicts: conflicts))
     }
 
     // MARK: - Save Credential for Account
@@ -2129,76 +2421,90 @@ class OAuthPoller: ObservableObject {
     ) {
         guard FileManager.default.fileExists(atPath: dbPath) else { return }
         do {
-            let db = try openDatabase(dbPath)
-            let now = ISO8601DateFormatter().string(from: Date())
-            let label = orgName ?? email ?? accountId
-            let providerValue = provider.rawValue
-            let expiryISO = tokenExpiresAt.map { ISO8601DateFormatter().string(from: $0) }
-
-            // When the profile/caller-supplied email is unavailable, fall back to
-            // the label itself if it's a well-formed address — an account must
-            // never persist indefinitely with email = NULL just because its
-            // profile fetch failed (or was never attempted) while the label
-            // plainly carries the address (#15).
-            let resolvedEmail = email ?? (looksLikeEmailAddress(label) ? label : nil)
-
-            // Upsert account — never overwrite account_name (user may have renamed)
-            try db.run("""
-                INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider)
-                VALUES (?, ?, ?, ?, ?, COALESCE((SELECT MAX(sort_order) + 1 FROM accounts), 0), ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    email = COALESCE(excluded.email, accounts.email),
-                    plan = COALESCE(excluded.plan, accounts.plan),
-                    last_updated = excluded.last_updated,
-                    provider = excluded.provider
-            """, accountId, label, resolvedEmail, plan, now, providerValue)
-
-            // Look for existing credential for THIS account
-            let existingCred = try db.scalar(
-                "SELECT id FROM oauth_credentials WHERE account_id = ? LIMIT 1",
-                accountId
-            ) as? Int64
-            let existingToken = try db.scalar(
-                "SELECT access_token FROM oauth_credentials WHERE account_id = ? LIMIT 1",
-                accountId
-            ) as? String
-
-            if let credId = existingCred {
-                // Only stamp token_rolled_at when the token value actually changes,
-                // so the periodic .env re-sync (same token) doesn't reset the clock.
-                let tokenChanged = existingToken != accessToken
-                if tokenChanged {
-                    try db.run("""
-                        UPDATE oauth_credentials SET
-                            access_token = ?, source = ?, provider = ?,
-                            refresh_token = COALESCE(?, refresh_token),
-                            token_expires_at = ?,
-                            is_active = 1, updated_at = ?, token_rolled_at = ?,
-                            last_error = NULL
-                        WHERE id = ?
-                    """, accessToken, source, providerValue, refreshToken, expiryISO, now, now, credId)
-                    flog.info("Rolled credential for account \(accountId)", category: fcat)
-                } else {
-                    try db.run("""
-                        UPDATE oauth_credentials SET
-                            source = ?, provider = ?, is_active = 1, updated_at = ?
-                        WHERE id = ?
-                    """, source, providerValue, now, credId)
-                    flog.info("Updated credential for account \(accountId)", category: fcat)
-                }
-            } else {
-                try db.run("""
-                    INSERT INTO oauth_credentials (
-                        account_id, label, source, provider,
-                        access_token, refresh_token, token_expires_at,
-                        is_active, created_at, updated_at, token_rolled_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-                """, accountId, label, source, providerValue,
-                     accessToken, refreshToken, expiryISO, now, now, now)
-                flog.info("Created new credential for account \(accountId)", category: fcat)
+            try withWriteTransaction { db in
+                try saveCredentialForAccount(
+                    in: db, accountId: accountId, email: email, orgName: orgName, plan: plan,
+                    accessToken: accessToken, source: source, provider: provider,
+                    refreshToken: refreshToken, tokenExpiresAt: tokenExpiresAt)
             }
         } catch {
             flog.error("Failed to save credential for account: \(error.localizedDescription)", category: fcat)
+        }
+    }
+
+    private func saveCredentialForAccount(
+        in db: Connection, accountId: String, email: String?, orgName: String?, plan: String,
+        accessToken: String, source: String, provider: AccountProvider,
+        refreshToken: String?, tokenExpiresAt: Date?
+    ) throws {
+        let now = ISO8601DateFormatter().string(from: Date())
+        let label = orgName ?? email ?? accountId
+        let providerValue = provider.rawValue
+        let expiryISO = tokenExpiresAt.map { ISO8601DateFormatter().string(from: $0) }
+
+        // When the profile/caller-supplied email is unavailable, fall back to
+        // the label itself if it's a well-formed address — an account must
+        // never persist indefinitely with email = NULL just because its
+        // profile fetch failed (or was never attempted) while the label
+        // plainly carries the address (#15).
+        let emailLabel = provider == .anthropic && orgName == nil ? ClaudeSeat.org(of: label) : label
+        let resolvedEmail = email ?? (looksLikeEmailAddress(emailLabel) ? emailLabel : nil)
+
+        // Upsert account — never overwrite account_name (user may have renamed)
+        try db.run("""
+            INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider)
+            VALUES (?, ?, ?, ?, ?, COALESCE((SELECT MAX(sort_order) + 1 FROM accounts), 0), ?)
+            ON CONFLICT(id) DO UPDATE SET
+                email = COALESCE(excluded.email, accounts.email),
+                plan = COALESCE(excluded.plan, accounts.plan),
+                last_updated = excluded.last_updated,
+                provider = excluded.provider
+        """, accountId, label, resolvedEmail, plan, now, providerValue)
+
+        // Look for existing credential for THIS account
+        let existingCred = try db.scalar(
+            "SELECT id FROM oauth_credentials WHERE account_id = ? LIMIT 1",
+            accountId
+        ) as? Int64
+        let existingToken = try db.scalar(
+            "SELECT access_token FROM oauth_credentials WHERE account_id = ? LIMIT 1",
+            accountId
+        ) as? String
+
+        if let credId = existingCred {
+            // Only stamp token_rolled_at when the token value actually changes,
+            // so the periodic .env re-sync (same token) doesn't reset the clock.
+            let tokenChanged = existingToken != accessToken
+            if tokenChanged {
+                try ClaudeSeat.rememberRetiredCredential(credId, in: db)
+                try db.run("""
+                    UPDATE oauth_credentials SET
+                        access_token = ?, source = ?, provider = ?,
+                        refresh_token = COALESCE(?, refresh_token),
+                        token_expires_at = ?,
+                        is_active = 1, updated_at = ?, token_rolled_at = ?,
+                        last_error = NULL
+                    WHERE id = ?
+                """, accessToken, source, providerValue, refreshToken, expiryISO, now, now, credId)
+                flog.info("Rolled credential for account \(accountId)", category: fcat)
+            } else {
+                try db.run("""
+                    UPDATE oauth_credentials SET
+                        source = ?, provider = ?, is_active = 1, updated_at = ?
+                    WHERE id = ?
+                """, source, providerValue, now, credId)
+                flog.info("Updated credential for account \(accountId)", category: fcat)
+            }
+        } else {
+            try db.run("""
+                INSERT INTO oauth_credentials (
+                    account_id, label, source, provider,
+                    access_token, refresh_token, token_expires_at,
+                    is_active, created_at, updated_at, token_rolled_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            """, accountId, label, source, providerValue,
+                 accessToken, refreshToken, expiryISO, now, now, now)
+            flog.info("Created new credential for account \(accountId)", category: fcat)
         }
     }
 
@@ -2459,20 +2765,27 @@ class OAuthPoller: ObservableObject {
         guard FileManager.default.fileExists(atPath: dbPath) else { return }
         do {
             let db = try openDatabase(dbPath)
-            let now = ISO8601DateFormatter().string(from: Date())
-            let marker = ProviderAPIError.unauthorizedMessage
-            try db.run("""
-                UPDATE oauth_credentials SET last_error = ?, updated_at = ?
-                WHERE id = ? AND last_error IS NOT ? AND (? = ? OR last_error IS NOT ?)
-                """,
-                error, now, id, error, error, marker, marker
-            )
+            try persistCredentialError(in: db, id: id, error: error)
         } catch {
             flog.error("Failed to record credential diagnostic: \(error.localizedDescription)", category: fcat)
         }
     }
 
+    private func persistCredentialError(in db: Connection, id: Int64?, error: String) throws {
+        let now = ISO8601DateFormatter().string(from: Date())
+        let marker = ProviderAPIError.unauthorizedMessage
+        try db.run("""
+            UPDATE oauth_credentials SET last_error = ?, updated_at = ?
+            WHERE id = ? AND last_error IS NOT ? AND (? = ? OR last_error IS NOT ?)
+            """, error, now, id, error, error, marker, marker)
+    }
+
     // MARK: - Token Rolling Support
+
+    func claudeRollSelection(for accountId: String) -> ClaudeSeat.Selection? {
+        guard let db = try? openDatabase(dbPath, readonly: true) else { return nil }
+        return try? ClaudeSeat.selections(in: db, accountId: accountId)[accountId]
+    }
 
     /// The active access token currently stored for an account, if any.
     func currentToken(for accountId: String) -> String? {
@@ -2551,7 +2864,7 @@ class OAuthPoller: ObservableObject {
     /// without spending meaningful Fable quota.
     private let fableProbeInterval: TimeInterval = 1200  // 20 minutes → ~3×/hour
     private let fableProbeModel = "claude-fable-5"
-    private var lastFableProbeTimes: [String: Date] = [:]
+    private var lastFableProbeTimes: [Int64: Date] = [:]
 
     /// Poll all accounts (startup and manual refresh). Staggers next-poll times
     /// by spacing sequential calls so they naturally spread out.
@@ -2630,18 +2943,26 @@ class OAuthPoller: ObservableObject {
             // Fable is an Anthropic premium tier; other providers expose their
             // per-model sub-limits in the usage response itself.
             guard credential.provider == .anthropic else { continue }
-            guard let accountId = credential.accountId,
+            guard let id = credential.id, let accountId = credential.accountId,
                   let token = credential.accessToken else { continue }
-            let last = lastFableProbeTimes[accountId]
+            let last = lastFableProbeTimes[id]
             guard last == nil || now.timeIntervalSince(last!) >= fableProbeInterval else { continue }
 
+            probed += 1
             let (status, headers) = await apiClient.rawProbe(accessToken: token, model: fableProbeModel)
             if status > 0 {
-                archiveSnapshot(accountId: accountId, probeModel: "fable", httpStatus: status, headers: headers)
-                flog.info("Fable probe \(status) — org: \(accountId.prefix(8))... (\(headers.count) header(s))", category: fcat)
+                do {
+                    let archived = try withCurrentClaudeCredential(credential) { db in
+                        try archiveSnapshot(in: db, accountId: accountId, probeModel: "fable",
+                                            httpStatus: status, headers: headers)
+                    }
+                    guard archived else { continue }
+                    flog.info("Fable probe \(status) — org: \(accountId.prefix(8))... (\(headers.count) header(s))", category: fcat)
+                } catch {
+                    flog.error("Failed to archive Fable snapshot: \(error.localizedDescription)", category: fcat)
+                }
             }
-            lastFableProbeTimes[accountId] = Date()
-            probed += 1
+            lastFableProbeTimes[id] = Date()
         }
 
         return probed
@@ -2865,30 +3186,35 @@ class OAuthPoller: ObservableObject {
     /// as does rolling the token. Synchronous and internal (not private) so
     /// `selftest` can drive every branch without a network round-trip.
     func recordPollFailure(_ credential: OAuthCredential, error: Error) {
-        switch error {
-        case is CredentialExpiredError:
-            // The refresh path already recorded `.expired` plus an actionable
-            // message; downgrading it to the generic "revoked" would bury the
-            // reason.
-            return
-        case let missing as CredentialMissingError:
+        // The refresh path already recorded the expired credential's status.
+        if error is CredentialExpiredError { return }
+        let missing = error as? CredentialMissingError
+        let message = missing?.reason ?? error.localizedDescription
+        if credential.provider == .anthropic {
+            do {
+                let current = try withCurrentClaudeCredential(credential) { db in
+                    try persistCredentialError(in: db, id: credential.id, error: message)
+                }
+                guard current else { return }
+            } catch {
+                flog.error("Failed to record Claude poll failure: \(error.localizedDescription)", category: fcat)
+                return
+            }
+        } else if let id = credential.id {
+            persistCredentialError(id: id, error: message)
+        }
+
+        if let missing {
             // The throwing site already set `.missing` and its message in
             // memory; persist that message, never the 401 marker.
             if loggedMissingCredential.insert("\(credential.id ?? -1):\(missing.reason)").inserted {
                 flog.warning("Cannot poll \(credential.label): \(missing.reason)", category: fcat)
             }
-            if let id = credential.id {
-                persistCredentialError(id: id, error: missing.reason)
-            }
-        default:
+        } else {
             let status: TokenStatus
             if case ProviderAPIError.unauthorized = error { status = .revoked } else { status = .error }
-            let message = error.localizedDescription
             flog.error("Poll failed for \(credential.label): \(message)", category: fcat)
             updateCredentialStatus(credential, status: status, error: message)
-            if let id = credential.id {
-                persistCredentialError(id: id, error: message)
-            }
         }
     }
 
@@ -2923,6 +3249,21 @@ class OAuthPoller: ObservableObject {
         lastError = nil
     }
 
+    /// Account IDs can be reused after deletion, and a rotation keeps the
+    /// credential row ID. Check both identities and the token under the write lock.
+    private func withCurrentClaudeCredential(
+        _ credential: OAuthCredential, _ write: (Connection) throws -> Void
+    ) throws -> Bool {
+        try withWriteTransaction { db in
+            guard try db.scalar("""
+                SELECT 1 FROM oauth_credentials c JOIN accounts a ON a.id = c.account_id
+                WHERE c.id = ? AND c.account_id = ? AND c.access_token = ? AND c.is_active = 1
+                """, credential.id, credential.accountId, credential.accessToken) != nil else { return false }
+            try write(db)
+            return true
+        }
+    }
+
     private func pollAnthropic(_ credential: OAuthCredential) async throws {
         guard let token = credential.accessToken else {
             updateCredentialStatus(credential, status: .missing, error: "No access token")
@@ -2940,23 +3281,27 @@ class OAuthPoller: ObservableObject {
         // either the row's id is wrong or the token belongs to another account;
         // both used to be written here silently under the row's id (agent-18
         // in the 2026-09-26 roll). Flag it instead of attributing the reading.
-        if let message = Self.claudeOrgDriftMessage(rowId: accountId, reportedOrg: ping.organizationId) {
+        let drift = Self.claudeOrgDriftMessage(rowId: accountId, reportedOrg: ping.organizationId)
+        let current = try withCurrentClaudeCredential(credential) { db in
+            if let drift {
+                try persistCredentialError(in: db, id: credential.id, error: drift)
+            } else {
+                try writePing(in: db, accountId: accountId, ping: ping)
+                try updateCredentialLastPoll(in: db, credential: credential, error: nil)
+            }
+        }
+        guard current else { return }
+        if let message = drift {
             if claudeDriftReported.insert(accountId).inserted {
                 flog.warning("\(credential.label): \(message)", category: fcat)
-                if let id = credential.id { persistCredentialError(id: id, error: message) }
             }
             updateCredentialStatus(credential, status: .drifted, error: message)
             return
         }
         claudeDriftReported.remove(accountId)
 
-        writePingToDB(accountId: accountId, ping: ping)
-        updateCredentialLastPoll(credential, error: nil)
         updateCredentialStatus(credential, status: .valid, error: nil)
-
-        await MainActor.run {
-            self.lastError = nil
-        }
+        lastError = nil
     }
 
     /// Read one OpenAI/Codex account, preferring the transport that touches the
@@ -3717,23 +4062,24 @@ class OAuthPoller: ObservableObject {
 
     // MARK: - Write Usage Data to DB
 
-    private func writePingToDB(accountId: String, ping: PingResponse) {
+    private func writePing(in db: Connection, accountId: String, ping: PingResponse) throws {
         // `?? 0` preserves the long-standing Anthropic behavior of storing 0 for
         // an absent header. Anthropic always reports both windows in practice,
         // and existing history rows are all 0-filled, so keeping the coercion
         // here avoids introducing NULLs into a series that has never had them.
         let windows = ping.rateLimit
-        writeUsageToDB(
+        _ = try insertUsage(
+            in: db,
             accountId: accountId,
             sessionPercent: windows.session?.usedPercent ?? 0,
             weeklyPercent: windows.weekly?.usedPercent ?? 0,
             sessionReset: windows.session?.resetAtISO,
             weeklyReset: windows.weekly?.resetAtISO,
             rawFields: ping.rawHeaders,
-            probeModel: "haiku",
-            httpStatus: ping.httpStatus,
             namedLimits: windows.named
         )
+        try archiveSnapshot(in: db, accountId: accountId, probeModel: "haiku",
+                            httpStatus: ping.httpStatus, headers: ping.rawHeaders)
     }
 
     /// Persist a provider-agnostic usage reading.
@@ -3764,8 +4110,10 @@ class OAuthPoller: ObservableObject {
         )
     }
 
-    /// The single write path for both providers: one `usage_history` row plus a
-    /// verbatim `probe_snapshots` archive entry.
+    /// Store a provider snapshot as a usage reading and a raw archive entry.
+    /// Re-reading the same Codex observation skips both writes, so an idle
+    /// rollout contributes only one raw capture.
+    /// Claude imports and polls call the same inserts inside their seat transaction.
     ///
     /// `namedLimits` additionally writes one `named_limits` row per entry
     /// (OpenAI's `additional_rate_limits[]`), stamped with the same timestamp
@@ -3791,152 +4139,168 @@ class OAuthPoller: ObservableObject {
 
         do {
             let db = try openDatabase(dbPath)
-            // `observedAt` is set when the reading was *recorded* earlier than
-            // it is being read (a Codex rollout snapshot): the row, and
-            // `last_updated`, carry that instant so the staleness backstop sees
-            // the reading's real age. Re-reading the same snapshot is a no-op.
-            // One clock read for the whole write (#310): the reset-bracketing
-            // timestamps below derive from the same `Date`, so the synthetic
-            // zero row can never be *newer* than the real row — at worst they
-            // tie on a whole second, and the real row (inserted last) wins the
-            // `rowid DESC` tiebreak every "newest row" read now carries.
-            let nowDate = observedAt ?? Date()
-            // Preserve subsecond observations across every source participating
-            // in the comparison. Whole-second rows keep their canonical `...Z`
-            // spelling via `UsageRecord.preciseISO`.
-            let now = observedAt.map { rawFields["observed_at"] ?? UsageRecord.preciseISO($0) }
-                ?? ISO8601DateFormatter().string(from: nowDate)
-            var supersedesAtSameInstant = false
-            if observedAt != nil {
-                // Repeated polls of the same winner are idempotent, and a peer
-                // never displaces a usable local row at the same instant. A
-                // local winner supersedes a mirrored `peer:*` row at `now`, and
-                // any usable reading supersedes rows at `now` whose windows have
-                // all rolled over so display, ranking, and CLI all see it.
-                func hasUsableWindow(
-                    sessionPercent: Double?, weeklyPercent: Double?,
-                    sessionReset: String?, weeklyReset: String?
-                ) -> Bool {
-                    let session = sessionPercent.map {
-                        RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(sessionReset))
-                    }
-                    let weekly = weeklyPercent.map {
-                        RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(weeklyReset))
-                    }
-                    return !RateLimitSnapshot(session: session, weekly: weekly).current(at: evaluationNow).isEmpty
-                }
+            do {
+                let inserted = try insertUsage(
+                    in: db, accountId: accountId, sessionPercent: sessionPercent, weeklyPercent: weeklyPercent,
+                    sessionReset: sessionReset, weeklyReset: weeklyReset, rawFields: rawFields,
+                    namedLimits: namedLimits, observedAt: observedAt, evaluationNow: evaluationNow)
+                guard inserted else { return }
+            } catch {
+                // Other providers still archive a raw capture if the curated write fails.
+                flog.error("Failed to write usage to DB: \(error.localizedDescription)", category: fcat)
+            }
+            try archiveSnapshot(in: db, accountId: accountId, probeModel: probeModel,
+                                httpStatus: httpStatus, headers: rawFields)
+        } catch {
+            flog.error("Failed to archive \(probeModel) snapshot: \(error.localizedDescription)", category: fcat)
+        }
+    }
 
-                let incomingIsPeer = rawFields["source"]?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true
-                let incomingUsable = hasUsableWindow(
-                    sessionPercent: sessionPercent, weeklyPercent: weeklyPercent,
-                    sessionReset: sessionReset, weeklyReset: weeklyReset
-                )
-                let existingStmt = try db.prepare("""
-                    SELECT session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
-                    FROM usage_history
-                    WHERE account_id = ? AND timestamp = ? AND is_synthetic = 0
-                """)
-                var hasAny = false
-                var hasUsablePeer = false
-                var hasUsableNonPeer = false
-                for row in existingStmt.bind(accountId, now) {
-                    hasAny = true
-                    guard hasUsableWindow(
-                        sessionPercent: row[0] as? Double, weeklyPercent: row[1] as? Double,
-                        sessionReset: row[2] as? String, weeklyReset: row[3] as? String
-                    ) else { continue }
-                    let source = OpenAIUsageResponse.storedReadingSource(row[4] as? String)
-                    if source?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true {
-                        hasUsablePeer = true
-                    } else {
-                        hasUsableNonPeer = true
-                        break
-                    }
+    /// Returns false when a repeated observation should also skip the raw archive.
+    private func insertUsage(
+        in db: Connection, accountId: String, sessionPercent: Double?, weeklyPercent: Double?,
+        sessionReset: String?, weeklyReset: String?, rawFields: [String: String],
+        namedLimits: [String: RateLimitWindow], observedAt: Date? = nil, evaluationNow: Date = Date()
+    ) throws -> Bool {
+        // `observedAt` is set when the reading was *recorded* earlier than
+        // it is being read (a Codex rollout snapshot): the row, and
+        // `last_updated`, carry that instant so the staleness backstop sees
+        // the reading's real age. Re-reading the same snapshot is a no-op.
+        // One clock read for the whole write (#310): the reset-bracketing
+        // timestamps below derive from the same `Date`, so the synthetic
+        // zero row can never be *newer* than the real row — at worst they
+        // tie on a whole second, and the real row (inserted last) wins the
+        // `rowid DESC` tiebreak every "newest row" read now carries.
+        let nowDate = observedAt ?? Date()
+        // Preserve subsecond observations across every source participating
+        // in the comparison. Whole-second rows keep their canonical `...Z`
+        // spelling via `UsageRecord.preciseISO`.
+        let now = observedAt.map { rawFields["observed_at"] ?? UsageRecord.preciseISO($0) }
+            ?? ISO8601DateFormatter().string(from: nowDate)
+        var supersedesAtSameInstant = false
+        if observedAt != nil {
+            // Repeated polls of the same winner are idempotent, and a peer
+            // never displaces a usable local row at the same instant. A
+            // local winner supersedes a mirrored `peer:*` row at `now`, and
+            // any usable reading supersedes rows at `now` whose windows have
+            // all rolled over so display, ranking, and CLI all see it.
+            func hasUsableWindow(
+                sessionPercent: Double?, weeklyPercent: Double?,
+                sessionReset: String?, weeklyReset: String?
+            ) -> Bool {
+                let session = sessionPercent.map {
+                    RateLimitWindow(kind: .session, usedPercent: $0, resetAt: UsageRecord.parseISO(sessionReset))
                 }
-                if hasAny {
-                    if !incomingUsable { return }
-                    if hasUsableNonPeer || (incomingIsPeer && hasUsablePeer) { return }
-                    supersedesAtSameInstant = true
+                let weekly = weeklyPercent.map {
+                    RateLimitWindow(kind: .weekly, usedPercent: $0, resetAt: UsageRecord.parseISO(weeklyReset))
                 }
+                return !RateLimitSnapshot(session: session, weekly: weekly).current(at: evaluationNow).isEmpty
             }
 
-            let primaryPercent = [sessionPercent, weeklyPercent].compactMap { $0 }.max()
-
-            // Reset detection: a large drop in the weekly figure means the
-            // window rolled over. Only meaningful when this provider actually
-            // reports a weekly window and we are advancing in time (not
-            // superseding a same-instant row or backfilling an older fallback
-            // observation after a newer expired row).
-            if let weeklyPercent = weeklyPercent, !supersedesAtSameInstant {
-                let prevStmt = try db.prepare(
-                    "SELECT primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, timestamp FROM usage_history WHERE account_id = ? ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
-                )
-                for prev in prevStmt.bind(accountId) {
-                    if let prevDate = UsageRecord.parseISO(prev[4] as? String), prevDate > nowDate {
-                        break
-                    }
-                    let prevWeekly = (prev[2] as? Double) ?? 0
-                    if prevWeekly - weeklyPercent > 5 {
-                        // Bracket the real row, which carries `observedAt`
-                        // when the reading predates this write. Derived from
-                        // `nowDate`, never a second clock read (#310).
-                        let midpointDate = nowDate
-                        let midpointISO = ISO8601DateFormatter().string(from: midpointDate.addingTimeInterval(-1))
-
-                        try db.run(
-                            "INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1)",
-                            accountId, midpointISO,
-                            (prev[0] as? Double) ?? 0, (prev[1] as? Double) ?? 0,
-                            prevWeekly, (prev[3] as? Double) ?? 0
-                        )
-
-                        try db.run(
-                            "INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic) VALUES (?, ?, 0, 0, 0, 0, NULL, NULL, NULL, 1)",
-                            accountId, now
-                        )
-                    }
+            let incomingIsPeer = rawFields["source"]?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true
+            let incomingUsable = hasUsableWindow(
+                sessionPercent: sessionPercent, weeklyPercent: weeklyPercent,
+                sessionReset: sessionReset, weeklyReset: weeklyReset
+            )
+            let existingStmt = try db.prepare("""
+                SELECT session_percent, weekly_all_percent, session_reset, weekly_reset, raw_data
+                FROM usage_history
+                WHERE account_id = ? AND timestamp = ? AND is_synthetic = 0
+            """)
+            var hasAny = false
+            var hasUsablePeer = false
+            var hasUsableNonPeer = false
+            for row in existingStmt.bind(accountId, now) {
+                hasAny = true
+                guard hasUsableWindow(
+                    sessionPercent: row[0] as? Double, weeklyPercent: row[1] as? Double,
+                    sessionReset: row[2] as? String, weeklyReset: row[3] as? String
+                ) else { continue }
+                let source = OpenAIUsageResponse.storedReadingSource(row[4] as? String)
+                if source?.hasPrefix(CodexPeerReadings.peerSourcePrefix) == true {
+                    hasUsablePeer = true
+                } else {
+                    hasUsableNonPeer = true
                     break
                 }
             }
-
-            // Store the full captured field set (not a hand-picked subset) so
-            // the archive keeps up with new fields the provider adds.
-            let rawData = headersJSON(rawFields)
-
-            // `weekly_sonnet_percent` is dead (noticed during #196's research,
-            // cleaned up here as #199's last phase): the ping-based wire this
-            // poller reads from (see the project-level "Ping-based polling"
-            // note) carries no per-model sub-limit, so this literal `0.0` is
-            // the only value ever written here, and nothing downstream reads
-            // the column back as a real percentage — `UsageStore`'s own
-            // full-history SELECT keeps it only to preserve column order, and
-            // this file's own reset-detection read-back above (`prev[3]`)
-            // only ever carries that same `0.0` forward into the synthetic
-            // rows. The column itself stays: `applySchema` only ever adds
-            // columns (never drops one, see `addColumnIfMissing`), an older
-            // host's rows genuinely hold pre-ping-era per-model percentages,
-            // and `DROP COLUMN` is a schema migration with its own
-            // blast-radius review, not a one-line cleanup bundled into an
-            // unrelated feature's PR.
-            try db.run("""
-                INSERT INTO usage_history (
-                    account_id, timestamp, primary_percent, session_percent,
-                    weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-            """, accountId, now, primaryPercent, sessionPercent,
-               weeklyPercent, 0.0, sessionReset, weeklyReset, rawData)
-
-            UsageStore.insertNamedLimits(db, accountId: accountId, timestamp: now, named: namedLimits)
-
-            try db.run("UPDATE accounts SET last_updated = ? WHERE id = ?", now, accountId)
-
-        } catch {
-            flog.error("Failed to write usage to DB: \(error.localizedDescription)", category: fcat)
+            if hasAny {
+                if !incomingUsable { return false }
+                if hasUsableNonPeer || (incomingIsPeer && hasUsablePeer) { return false }
+                supersedesAtSameInstant = true
+            }
         }
 
-        // Archive the raw capture regardless of the curated write above.
-        archiveSnapshot(accountId: accountId, probeModel: probeModel,
-                        httpStatus: httpStatus, headers: rawFields)
+        let primaryPercent = [sessionPercent, weeklyPercent].compactMap { $0 }.max()
+
+        // Reset detection: a large drop in the weekly figure means the
+        // window rolled over. Only meaningful when this provider actually
+        // reports a weekly window and we are advancing in time (not
+        // superseding a same-instant row or backfilling an older fallback
+        // observation after a newer expired row).
+        if let weeklyPercent = weeklyPercent, !supersedesAtSameInstant {
+            let prevStmt = try db.prepare(
+                "SELECT primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, timestamp FROM usage_history WHERE account_id = ? ORDER BY julianday(timestamp) DESC, rowid DESC LIMIT 1"
+            )
+            for prev in prevStmt.bind(accountId) {
+                if let prevDate = UsageRecord.parseISO(prev[4] as? String), prevDate > nowDate {
+                    break
+                }
+                let prevWeekly = (prev[2] as? Double) ?? 0
+                if prevWeekly - weeklyPercent > 5 {
+                    // Bracket the real row, which carries `observedAt`
+                    // when the reading predates this write. Derived from
+                    // `nowDate`, never a second clock read (#310).
+                    let midpointDate = nowDate
+                    let midpointISO = ISO8601DateFormatter().string(from: midpointDate.addingTimeInterval(-1))
+
+                    try db.run(
+                        "INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 1)",
+                        accountId, midpointISO,
+                        (prev[0] as? Double) ?? 0, (prev[1] as? Double) ?? 0,
+                        prevWeekly, (prev[3] as? Double) ?? 0
+                    )
+
+                    try db.run(
+                        "INSERT INTO usage_history (account_id, timestamp, primary_percent, session_percent, weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic) VALUES (?, ?, 0, 0, 0, 0, NULL, NULL, NULL, 1)",
+                        accountId, now
+                    )
+                }
+                break
+            }
+        }
+
+        // Store the full captured field set (not a hand-picked subset) so
+        // the archive keeps up with new fields the provider adds.
+        let rawData = headersJSON(rawFields)
+
+        // `weekly_sonnet_percent` is dead (noticed during #196's research,
+        // cleaned up here as #199's last phase): the ping-based wire this
+        // poller reads from (see the project-level "Ping-based polling"
+        // note) carries no per-model sub-limit, so this literal `0.0` is
+        // the only value ever written here, and nothing downstream reads
+        // the column back as a real percentage — `UsageStore`'s own
+        // full-history SELECT keeps it only to preserve column order, and
+        // this file's own reset-detection read-back above (`prev[3]`)
+        // only ever carries that same `0.0` forward into the synthetic
+        // rows. The column itself stays: `applySchema` only ever adds
+        // columns (never drops one, see `addColumnIfMissing`), an older
+        // host's rows genuinely hold pre-ping-era per-model percentages,
+        // and `DROP COLUMN` is a schema migration with its own
+        // blast-radius review, not a one-line cleanup bundled into an
+        // unrelated feature's PR.
+        try db.run("""
+            INSERT INTO usage_history (
+                account_id, timestamp, primary_percent, session_percent,
+                weekly_all_percent, weekly_sonnet_percent, session_reset, weekly_reset, raw_data, is_synthetic
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+        """, accountId, now, primaryPercent, sessionPercent,
+           weeklyPercent, 0.0, sessionReset, weeklyReset, rawData)
+
+        UsageStore.insertNamedLimits(db, accountId: accountId, timestamp: now, named: namedLimits)
+
+        try db.run("UPDATE accounts SET last_updated = ? WHERE id = ?", now, accountId)
+        return true
     }
 
     // MARK: - Raw Snapshot Archive
@@ -3952,18 +4316,14 @@ class OAuthPoller: ObservableObject {
 
     /// Append one raw probe result to `probe_snapshots`. This is the "store
     /// everything" archive — every field, understood or not, per poll per model.
-    func archiveSnapshot(accountId: String, probeModel: String, httpStatus: Int, headers: [String: String]) {
-        guard FileManager.default.fileExists(atPath: dbPath) else { return }
-        do {
-            let db = try openDatabase(dbPath)
-            let now = ISO8601DateFormatter().string(from: Date())
-            try db.run("""
-                INSERT INTO probe_snapshots (account_id, timestamp, probe_model, http_status, headers)
-                VALUES (?, ?, ?, ?, ?)
-            """, accountId, now, probeModel, httpStatus, headersJSON(headers))
-        } catch {
-            flog.error("Failed to archive \(probeModel) snapshot: \(error.localizedDescription)", category: fcat)
-        }
+    private func archiveSnapshot(
+        in db: Connection, accountId: String, probeModel: String, httpStatus: Int, headers: [String: String]
+    ) throws {
+        let now = ISO8601DateFormatter().string(from: Date())
+        try db.run("""
+            INSERT INTO probe_snapshots (account_id, timestamp, probe_model, http_status, headers)
+            VALUES (?, ?, ?, ?, ?)
+        """, accountId, now, probeModel, httpStatus, headersJSON(headers))
     }
 
     // MARK: - Credential Status Tracking
@@ -3996,17 +4356,20 @@ class OAuthPoller: ObservableObject {
     }
 
     private func updateCredentialLastPoll(_ credential: OAuthCredential, error: String?) {
-        guard let credId = credential.id,
-              FileManager.default.fileExists(atPath: dbPath) else { return }
+        guard credential.id != nil, FileManager.default.fileExists(atPath: dbPath) else { return }
         do {
             let db = try openDatabase(dbPath)
-            let now = ISO8601DateFormatter().string(from: Date())
-            try db.run(
-                "UPDATE oauth_credentials SET last_poll_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
-                now, error, now, credId
-            )
+            try updateCredentialLastPoll(in: db, credential: credential, error: error)
         } catch {
             flog.error("Failed to update credential poll time: \(error.localizedDescription)", category: fcat)
         }
+    }
+
+    private func updateCredentialLastPoll(in db: Connection, credential: OAuthCredential, error: String?) throws {
+        let now = ISO8601DateFormatter().string(from: Date())
+        try db.run(
+            "UPDATE oauth_credentials SET last_poll_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+            now, error, now, credential.id
+        )
     }
 }
