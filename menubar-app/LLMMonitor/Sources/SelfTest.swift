@@ -2542,6 +2542,39 @@ enum SelfTest {
         expectEqual(entryRecoveryError("9"), .noKey(ref("9")), "an entry with an empty key is refused")
         expectEqual(entryRecoveryError("10"), .notSeatEntry(ref("10")), "a missing index is refused")
 
+        // A nonempty provider the app does not recognize is not Anthropic,
+        // even though the importer's own fallback would read it as one.
+        for provider in ["future-provider", "anthropicc", "Zai "] {
+            let unknown = """
+                ACCOUNT_EMAIL_3=b@example.test
+                ACCOUNT_PROVIDER_3=\(provider)
+                ACCOUNT_KEY_3=\(k1)
+                """
+            expectEqual(ClaudeTokenFiles.seatEntries(in: unknown, file: master, recovery: recovery).count, 0,
+                        "an entry with provider '\(provider)' is never listed for automatic recovery")
+            expectEqual(ClaudeTokenFiles.entryState(in: unknown, at: ref("3"), recovery: recovery), nil,
+                        "an entry with provider '\(provider)' is not the seat's")
+            do {
+                _ = try ClaudeTokenFiles.recoverAccountsEnvEntry(in: unknown, at: ref("3"), recovery: recovery)
+                expect(false, "explicit recovery of provider '\(provider)' must refuse")
+            } catch {
+                expectEqual(error as? ClaudeTokenFiles.RecoveryError, .notSeatEntry(ref("3")),
+                            "explicit recovery of provider '\(provider)' is refused")
+            }
+            let rotated = ClaudeTokenFiles.rewriteAccountsEnv(
+                unknown, rotation: .init(email: "b@example.test", previousKey: k1, key: k3, otherSeatKeys: []))
+            expectEqual(rotated.content, unknown, "rotation leaves provider '\(provider)' byte-identical")
+            expectEqual(rotated.replaced, 0, "rotation replaces nothing for provider '\(provider)'")
+        }
+        for providerLine in ["", "ACCOUNT_PROVIDER_3=\n", "ACCOUNT_PROVIDER_3=anthropic\n", "ACCOUNT_PROVIDER_3= Anthropic \n"] {
+            let legacy = "ACCOUNT_EMAIL_3=b@example.test\n\(providerLine)ACCOUNT_KEY_3=\(k1)\n"
+            expectEqual(ClaudeTokenFiles.entryState(in: legacy, at: ref("3"), recovery: recovery), .unverified,
+                        "a legacy or Anthropic entry (\(providerLine.debugDescription)) stays eligible")
+            expectEqual(try? ClaudeTokenFiles.recoverAccountsEnvEntry(in: legacy, at: ref("3"), recovery: recovery),
+                        legacy.replacingOccurrences(of: k1, with: k3),
+                        "a legacy or Anthropic entry (\(providerLine.debugDescription)) is still rewritten")
+        }
+
         let seats: [String: String?] = ["org-team": "a@example.test", "org-team:seat-b": " B@Example.Test ",
                                         "org-other": "b@example.test", "org-plain": nil]
         func seatError(_ selector: String) -> ClaudeTokenFiles.RecoveryError? {

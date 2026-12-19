@@ -237,7 +237,12 @@ enum ClaudeTokenFiles {
                 entries.keyRanges[index] = field.valueRange
             case "ACCOUNT_PROVIDER_":
                 // The last provider assignment wins, just as in the importer.
-                if AccountProvider(stored: field.value) == .anthropic {
+                // An empty value is a legacy entry with no provider. A nonempty
+                // one that is not `anthropic` (another provider, a newer
+                // version's name, a typo) is never ours to write: the
+                // importer's fallback to Anthropic must not license a rewrite.
+                let raw = field.value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if raw.isEmpty || AccountProvider(rawValue: raw) == .anthropic {
                     entries.nonAnthropic.remove(index)
                 } else {
                     entries.nonAnthropic.insert(index)
