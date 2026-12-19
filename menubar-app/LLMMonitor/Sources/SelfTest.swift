@@ -2647,10 +2647,17 @@ enum SelfTest {
         @MainActor static var beforeResponse: (() async -> Void)?
 
         override func startLoading() {
+            // Swift 6.4 region isolation flags capturing `self` directly across
+            // the MainActor Task boundary inside a URLProtocol subclass.
+            nonisolated(unsafe) let proto = self
             Task { @MainActor in
                 await Self.beforeResponse?()
-                super.startLoading()
+                proto.finishStartLoading()
             }
+        }
+
+        private func finishStartLoading() {
+            super.startLoading()
         }
     }
 
