@@ -1507,6 +1507,36 @@ atomically. This is needed because loom-daemon's `tokens bootstrap` ranks
 `accounts.env` first and would otherwise copy the revoked tokens it still holds
 back over the freshly rolled pool.
 
+**Recovering an entry that missed a rotation (`claude env reconcile`).** An env
+file can miss a rotation: SQLite holds the second key, the token file supplies
+the third, and the env entry still holds the first. Sync advances SQLite but
+cannot rotate that entry, because it no longer holds the previously stored key.
+It preserves the entry and reports its index, for example `Kept unverified keys
+at indices 3 in accounts.env`. Give that entry the seat's current key by hand:
+
+```bash
+# No selection: recovers only an entry proved to be the seat's (see below)
+llm-monitor claude env reconcile --account <id|email> [--db <path>]
+# Name the entry when more than one holds an unrecognized key
+llm-monitor claude env reconcile --account <id|email> --file accounts.env --index 3 [--db <path>]
+```
+
+The key comes from the database, where the last sync stored it, so this makes no
+network call. A stored 401 or organization mismatch prevents recovery until the
+seat has a usable credential. The entry must be an Anthropic entry for the
+seat's email, and it must not hold another seat's current or retired key.
+Without `--file` and `--index`, an entry is
+recovered only when it is the only entry for that email holding an unrecognized
+key across `accounts.env` and `accounts.local.env` **and** this host has a
+record of the seat retiring that key (the app keeps a fingerprint of each key it
+replaces). Otherwise nothing changes and each unresolved entry is listed as
+`<file>:<index>`, and the operator names the entry. The same index can occur in
+both files, so a selection always names its file. Pass an account ID, not the
+email, when two memberships share it. `--dir` and `--db` mean what they mean for
+`claude sync`; the account list files are the ones beside the database. Exit
+status: `0` recovered, already current, or nothing to recover; `1` ambiguous,
+refused, or invalid usage; `2` missing or unknown subcommand.
+
 ## Quota Calibration (`calibrate`)
 
 The two series above answer different halves of the same question. Usage polls
