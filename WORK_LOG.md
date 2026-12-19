@@ -12,6 +12,11 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-19
+
+- **PR #428**: feat: add claude env reconcile to recover stale env keys
+- **Issue #420** (closed): Recover a Claude env entry that is more than one credential rotation behind
+
 ### 2026-12-18
 
 - **PR #417**: fix: one account row per seat of a Claude org
