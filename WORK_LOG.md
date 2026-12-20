@@ -12,6 +12,10 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-20
+
+- **PR #416**: fix: export the Fable weekly bucket (7d_oi) as models.fable in ranking.json
+
 ### 2026-12-19
 
 - **PR #428**: feat: add claude env reconcile to recover stale env keys
