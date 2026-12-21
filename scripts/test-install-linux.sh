@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise upgrades without touching the user's home or systemd session.
+# Exercise fresh installs and upgrades without touching the user's home or systemd session.
 set -euo pipefail
 trap 'echo "Installer test failed on line $LINENO: $BASH_COMMAND" >&2' ERR
 installer="$(dirname "$0")/install-linux.sh"
@@ -20,7 +20,7 @@ trap cleanup EXIT
 bin="$test_home/.local/bin"
 data="$test_home/.llm-monitor"
 legacy="$test_home/.claude-monitor"
-mkdir -p "$bin" "$data" "$fixture/stubs"
+mkdir -p "$test_home" "$fixture/stubs"
 
 cat > "$fixture/stubs/systemctl" <<'STUB'
 #!/bin/sh
@@ -84,6 +84,13 @@ STUB
 cat > "$fixture/stubs/loginctl" <<'STUB'
 #!/bin/sh
 echo yes
+STUB
+
+cat > "$fixture/stubs/sudo" <<'STUB'
+#!/bin/sh
+echo "$*" >> "$HOME/sudo.log"
+echo "Unexpected sudo call: $*" >&2
+exit 77
 STUB
 chmod +x "$fixture/stubs/"*
 
@@ -163,9 +170,17 @@ run_install_expect_fail() {
     fi
 }
 
-# An older executable can have the same version and still require replacement.
+# A fresh home needs no sudo to install or rerun the identical binary.
 build_candidate "older-build"
-cp "$fixture/candidate" "$bin/llm-monitor"
+run_install
+test -x "$bin/llm-monitor"
+test -O "$bin/llm-monitor"
+run_install
+grep -Fq 'skipping reinstall' "$fixture/output"
+grep -Fq 'Nothing changed this run' "$fixture/output"
+test ! -e "$test_home/sudo.log"
+
+# An older executable can have the same version and still require replacement.
 build_candidate "build-1"
 ln -s llm-monitor "$bin/claude-monitor"
 ln -s .llm-monitor "$legacy"
