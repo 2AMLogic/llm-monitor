@@ -1642,6 +1642,9 @@ summed) or `account`:
   `--min-points` (default 5) weekly points keeps its real point count but emits
   no `…_per_point` keys at all: with a 1-point quantum, a smaller denominator
   produces a precise-looking number that is not. Tune with `--min-points`.
+  `--min-points 0` reports a ratio for any day that consumed points at all; a
+  day with **zero** points never has one, whatever the threshold — its tokens
+  and cost are still emitted, because spend over no points is not a ratio.
 - **The current UTC day carries `"partial": true`.** It is only half observed,
   so it is not comparable with completed days.
 - **Per-account token attribution is opt-in and rare.** An account row always

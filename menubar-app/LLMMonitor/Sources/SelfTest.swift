@@ -197,11 +197,14 @@ enum SelfTest {
         ("CalibrationOrdersMixedISOShapesByInstant", { testCalibrationOrdersMixedISOShapesByInstant() }),
         ("CalibrationRecomputeIsIdempotent", { testCalibrationRecomputeIsIdempotent() }),
         ("CalibrationLowSignalDayHasNoRatio", { testCalibrationLowSignalDayHasNoRatio() }),
+        ("CalibrationZeroPointDayHasNoRatioAtZeroFloor", { testCalibrationZeroPointDayHasNoRatioAtZeroFloor() }),
+        ("CalibrationStoredNonFiniteRatioReadsAsUnknown", { testCalibrationStoredNonFiniteRatioReadsAsUnknown() }),
         ("CalibrationDayWithoutTokensOmitsCostEntirely", { testCalibrationDayWithoutTokensOmitsCostEntirely() }),
         ("CalibrationAttributesTokensOnlyViaExplicitMapping", { testCalibrationAttributesTokensOnlyViaExplicitMapping() }),
         ("CalibrationExcludesNonAnthropicAccounts", { testCalibrationExcludesNonAnthropicAccounts() }),
         ("CalibrationCostWeights", { testCalibrationCostWeights() }),
         ("CalibrationExportFormats", { testCalibrationExportFormats() }),
+        ("CalibrationMinPointsRejectsNonFinite", { testCalibrationMinPointsRejectsNonFinite() }),
         ("CalibrationDayBoundariesAreUTC", { testCalibrationDayBoundariesAreUTC() }),
         ("CalibrationWindowBoundIsPrefixSafe", { testCalibrationWindowBoundIsPrefixSafe() }),
         ("CalibrationGapRestartsTheDeltaBaseline", { testCalibrationGapRestartsTheDeltaBaseline() }),
@@ -13663,6 +13666,214 @@ enum SelfTest {
         }
     }
 
+    /// The three per-point ratio columns, by their export name.
+    private static let calibrationRatioKeys = [
+        "raw_tokens_per_point", "cost_equivalent_tokens_per_point", "cost_usd_per_point",
+    ]
+
+    /// A row's three per-point ratios, in `calibrationRatioKeys` order.
+    private static func calibrationRatios(_ row: QuotaCalibration.DailyRow) -> [Double?] {
+        [row.rawTokensPerPoint, row.costEquivalentTokensPerPoint, row.costUSDPerPoint]
+    }
+
+    /// One assistant turn of 100 input + 20 output tokens (120 raw) on each of
+    /// `days`, in one session — mapped to `account` when one is given.
+    private static func insertCalibrationTurns(
+        _ db: Connection, session: String, account: String?, days: [String]
+    ) throws {
+        try db.run("""
+            INSERT INTO token_sessions (session_id, first_message_ts, override_account_id)
+            VALUES (?, ?, ?)
+        """, session, calibrationISO(day: days[0], secondsIntoDay: 0), account)
+        for day in days {
+            try db.run("""
+                INSERT INTO token_usage
+                    (session_id, timestamp, model, input_tokens, output_tokens,
+                     cache_creation_tokens, cache_read_tokens, message_uuid)
+                VALUES (?, ?, 'claude-sonnet-4-5-20250929', 100, 20, 0, 0, ?)
+            """, session, calibrationISO(day: day, secondsIntoDay: 7200), "uuid-\(session)-\(day)")
+        }
+    }
+
+    /// Asserts that `rows` export as a valid JSON document and a CSV in which
+    /// `day`'s pool row keeps its 120 raw tokens and reports no per-point
+    /// ratio. Returns the JSON document's rows for any further checks.
+    @discardableResult
+    private static func expectCalibrationExportOmitsRatios(
+        _ rows: [QuotaCalibration.DailyRow], poolDay day: String, _ label: String
+    ) throws -> [[String: Any]] {
+        // `JSONSerialization` throws on a non-finite number on Linux and
+        // *raises* on macOS, so a regression stops here as one failed check
+        // rather than taking the rest of the suite down with it.
+        guard rows.allSatisfy({ calibrationRatios($0).allSatisfy { $0?.isFinite ?? true } }) else {
+            checks += 1
+            failures.append("\(label): a non-finite ratio reached the export")
+            return []
+        }
+        let json = try QuotaCalibration.jsonString(
+            rows: rows, windowDays: 3, minPointsForRatio: 0, now: calibrationNow)
+        let parsed = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        let emitted = (parsed?["rows"] as? [[String: Any]]) ?? []
+        let poolJSON = emitted.first {
+            ($0["scope"] as? String) == "pool" && ($0["day"] as? String) == day
+        }
+        expectEqual(poolJSON?["raw_tokens"] as? Int, 120,
+                    "\(label): the JSON document keeps the day and its 120 tokens")
+        for key in calibrationRatioKeys {
+            expect(poolJSON != nil && poolJSON?[key] == nil,
+                   "\(label): JSON omits \(key) rather than emitting a number for it")
+        }
+
+        let csv = QuotaCalibration.csv(rows: rows, now: calibrationNow)
+        let fields = csv.split(separator: "\n").map(String.init)
+            .first { $0.hasPrefix("\(day),pool,") }?
+            .split(separator: ",", omittingEmptySubsequences: false).map(String.init) ?? []
+        func field(_ column: String) -> String? {
+            QuotaCalibration.csvColumns.firstIndex(of: column)
+                .flatMap { $0 < fields.count ? fields[$0] : nil }
+        }
+        expectEqual(field("raw_tokens"), "120", "\(label): the CSV row keeps its 120 tokens")
+        for key in calibrationRatioKeys {
+            expectEqual(field(key), "", "\(label): CSV leaves \(key) empty")
+        }
+        return emitted
+    }
+
+    /// A day with transcript spend but **zero** quota points has no per-point
+    /// ratio at any floor (#442). `--min-points 0` is a legitimate request —
+    /// "report a ratio however few points the day saw" — but it cannot make
+    /// zero a denominator: 120 tokens over 0 points is not a large number, it
+    /// is no number, and stored as `Inf` it made the whole JSON export fail.
+    private static func testCalibrationZeroPointDayHasNoRatioAtZeroFloor() {
+        withSelfTestTempDir("calibration-zero-points") { dir in
+            do {
+                let fixture = try calibrationFixture(dir, accounts: 1)
+                // 07-01: transcript spend and no quota sample at all.
+                // 07-02: the account reports, flat — zero points — and the
+                //        spend is mapped to it, so its account row meets the
+                //        same zero denominator the pool row does.
+                // 07-03: 2 points — under the default floor of 5, over zero.
+                let tokenOnly = "2026-07-01", flat = "2026-07-02", small = "2026-07-03"
+                let now = UsageRecord.parseISO("2026-07-03T12:00:00Z") ?? Date()
+                for (day, values) in [(flat, [10.0, 10.0, 10.0]), (small, [10.0, 11.0, 12.0])] {
+                    for (index, value) in values.enumerated() {
+                        try insertUsageRow(fixture.db, account: "acct-0",
+                                           at: calibrationISO(day: day, secondsIntoDay: 600 + index * 3600),
+                                           weekly: value)
+                    }
+                }
+                try insertCalibrationTurns(fixture.db, session: "sess-zero", account: "acct-0",
+                                           days: [tokenOnly, flat, small])
+
+                try QuotaCalibration.recompute(
+                    dbPath: fixture.path, days: 3, minPointsForRatio: 0, now: now)
+
+                // What the table holds, before any reader interprets it.
+                var zeroPointRows = 0
+                let stmt = try fixture.db.prepare("""
+                    SELECT day, scope, raw_tokens,
+                           typeof(raw_tokens_per_point),
+                           typeof(cost_equivalent_tokens_per_point),
+                           typeof(cost_usd_per_point)
+                    FROM quota_calibration_daily
+                    WHERE points_consumed = 0
+                """)
+                for row in stmt {
+                    zeroPointRows += 1
+                    let label = "\((row[0] as? String) ?? "?") \((row[1] as? String) ?? "?") row"
+                    expectEqual(row[2] as? Int64, 120, "\(label) keeps its 120 raw tokens")
+                    expectEqual((3...5).map { (row[$0] as? String) ?? "?" }, ["null", "null", "null"],
+                                "\(label) stores all three per-point ratios as SQL NULL")
+                }
+                expectEqual(zeroPointRows, 3,
+                            "07-01 pool, 07-02 pool and 07-02 account each saw zero points")
+
+                let rows = try QuotaCalibration.loadSeries(dbPath: fixture.path, days: 3, now: now)
+                let pool = Dictionary(
+                    uniqueKeysWithValues: rows.filter { $0.scope == .pool }.map { ($0.day, $0) })
+                for day in [tokenOnly, flat] {
+                    expectEqual(pool[day]?.pointsConsumed, 0.0, "\(day) consumed no points")
+                    expectEqual(pool[day]?.tokens?.raw, 120, "…and keeps its 120 tokens")
+                    expect(pool[day]?.costUSD != nil,
+                           "…and their absolute cost — only the ratios are undefined")
+                    expect(pool[day].map { calibrationRatios($0) == [nil, nil, nil] } == true,
+                           "\(day) reports no per-point ratio even at a zero floor")
+                }
+                let flatAccount = rows.first { $0.scope == .account && $0.day == flat }
+                expectEqual(flatAccount?.tokens?.raw, 120, "the mapped account row carries the spend too")
+                expect(flatAccount.map { calibrationRatios($0) == [nil, nil, nil] } == true,
+                       "…and divides by its own zero points no more than the pool does")
+
+                // Zero stays a valid floor: 2 points is under the default 5,
+                // but it is a denominator, so this day reports its ratios.
+                expectEqual(pool[small]?.pointsConsumed, 2.0, "07-03 consumed 2 points")
+                expectEqual(pool[small]?.rawTokensPerPoint, 60.0,
+                            "…and at a zero floor reports 120 tokens / 2 points")
+                expect(pool[small]?.costUSDPerPoint.map { $0.isFinite && $0 > 0 } == true,
+                       "…with a finite cost per point")
+
+                let emitted = try expectCalibrationExportOmitsRatios(
+                    rows, poolDay: tokenOnly, "token-only day")
+                let smallJSON = emitted.first {
+                    ($0["scope"] as? String) == "pool" && ($0["day"] as? String) == small
+                }
+                expectEqual(smallJSON?["raw_tokens_per_point"] as? Double, 60.0,
+                            "the positive day's ratio is in the same document")
+            } catch {
+                checks += 1
+                failures.append("calibration zero-point test threw: \(error)")
+            }
+        }
+    }
+
+    /// A database that already holds a non-finite ratio — left there by a
+    /// pre-#442 `calibrate --min-points 0` — must still export (#442).
+    /// `loadSeries` is the one read path (`--no-recompute`, the chart, the
+    /// alert), so an `Inf` there reads back as unknown exactly like NULL: the
+    /// ratio keys are omitted and the day's own counts stay visible.
+    private static func testCalibrationStoredNonFiniteRatioReadsAsUnknown() {
+        withSelfTestTempDir("calibration-stored-inf") { dir in
+            do {
+                let fixture = try calibrationFixture(dir, accounts: 0)
+                let day = "2026-07-01"
+                let now = UsageRecord.parseISO("2026-07-01T12:00:00Z") ?? Date()
+                try insertCalibrationTurns(fixture.db, session: "sess-inf", account: nil, days: [day])
+                try QuotaCalibration.recompute(dbPath: fixture.path, days: 1, now: now)
+
+                // The row the old division left behind: 120 tokens over zero
+                // points, stored as +Inf in all three ratio columns.
+                try fixture.db.run("""
+                    UPDATE quota_calibration_daily
+                    SET raw_tokens_per_point = ?, cost_equivalent_tokens_per_point = ?,
+                        cost_usd_per_point = ?
+                    WHERE day = ? AND scope = 'pool'
+                """, Double.infinity, Double.infinity, Double.infinity, day)
+                var storedInfinities = 0
+                let stmt = try fixture.db.prepare("""
+                    SELECT raw_tokens_per_point, cost_equivalent_tokens_per_point,
+                           cost_usd_per_point
+                    FROM quota_calibration_daily WHERE day = ? AND scope = 'pool'
+                """)
+                for row in stmt.bind(day) {
+                    storedInfinities += row.filter { ($0 as? Double)?.isInfinite == true }.count
+                }
+                expectEqual(storedInfinities, 3, "the fixture really holds three stored infinities")
+
+                // `--no-recompute`: read what is stored, rewrite nothing.
+                let rows = try QuotaCalibration.loadSeries(dbPath: fixture.path, days: 1, now: now)
+                let pool = rows.first { $0.scope == .pool && $0.day == day }
+                expectEqual(pool?.tokens?.raw, 120,
+                            "the affected row is still read — its day and tokens stay visible")
+                expect(pool.map { calibrationRatios($0) == [nil, nil, nil] } == true,
+                       "a stored non-finite ratio reads back as unknown, exactly like NULL")
+                try expectCalibrationExportOmitsRatios(rows, poolDay: day, "stored-infinity row")
+            } catch {
+                checks += 1
+                failures.append("calibration stored-non-finite test threw: \(error)")
+            }
+        }
+    }
+
     /// A day with points but **no** transcript coverage reports no token
     /// columns at all. Zero would read as "this quota was free", which is the
     /// inverse of the alarm this series exists to raise.
@@ -13978,6 +14189,20 @@ enum SelfTest {
                 checks += 1
                 failures.append("calibration export test threw: \(error)")
             }
+        }
+    }
+
+    private static func testCalibrationMinPointsRejectsNonFinite() {
+        expectEqual(CalibrationCLI.parseMinPoints("0"), 0, "zero stays a valid floor")
+        expectEqual(CalibrationCLI.parseMinPoints("5"), 5, "an integer threshold parses")
+        expectEqual(CalibrationCLI.parseMinPoints("2.5"), 2.5, "a fractional threshold parses")
+        expectEqual(CalibrationCLI.parseMinPoints("1e3"), 1000, "exponent notation parses")
+        for raw in ["inf", "Inf", "INF", "infinity", "Infinity", "+inf", "1e400"] {
+            expect(CalibrationCLI.parseMinPoints(raw) == nil,
+                   "'\(raw)' is not finite and is rejected")
+        }
+        for raw in ["-inf", "-infinity", "nan", "NaN", "-1", "-0.5", "abc", ""] {
+            expect(CalibrationCLI.parseMinPoints(raw) == nil, "'\(raw)' is rejected")
         }
     }
 
