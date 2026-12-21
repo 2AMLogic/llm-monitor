@@ -119,9 +119,7 @@ Present the draft and iterate until approved.
 Once approved:
 
 1. **Insert the CHANGELOG entry** directly below the top metadata block (line ~6) in `CHANGELOG.md`.
-2. **Bump version in both files:**
-   - `menubar-app/LLMMonitor/Sources/UsageStore.swift` — `AppVersion.current = "X.Y.Z"`
-   - `scripts/build-macos-app.sh` — both `CFBundleVersion` and `CFBundleShortVersionString`
+2. **Bump the version** in `menubar-app/LLMMonitor/Sources/UsageStore.swift` — `AppVersion.current = "X.Y.Z"`. It is the only version a release edits: `scripts/build-macos-app.sh` reads it back from the executable it builds and writes it into both `CFBundleVersion` and `CFBundleShortVersionString`.
 3. **Sanity-check no other file holds the old version:**
    ```bash
    grep -rn "<old-version>" --include="*.swift" --include="*.sh" --include="*.json" --include="*.md" . | grep -v ".build" | grep -v node_modules
@@ -132,7 +130,7 @@ Once approved:
    ```
 5. **Commit:**
    ```bash
-   git add CHANGELOG.md menubar-app/LLMMonitor/Sources/UsageStore.swift scripts/build-macos-app.sh
+   git add CHANGELOG.md menubar-app/LLMMonitor/Sources/UsageStore.swift
    git commit -m "Release vX.Y.Z: <one-line summary>"
    ```
 6. **Tag (annotated):**
@@ -199,7 +197,7 @@ Present:
 
 ## Important Notes
 
-- **Two version-bearing files:** `menubar-app/LLMMonitor/Sources/UsageStore.swift` (`AppVersion.current`) and `scripts/build-macos-app.sh` (CFBundleVersion + CFBundleShortVersionString). Keep them in lockstep — `UpdateChecker` compares `AppVersion.current` to GitHub's latest tag, while macOS surfaces the `CFBundleShortVersionString` in About.
+- **One version-bearing file:** `menubar-app/LLMMonitor/Sources/UsageStore.swift` (`AppVersion.current`). `scripts/build-macos-app.sh` runs the executable it just built with `--version` and stamps that value into `CFBundleVersion` and `CFBundleShortVersionString`, so the bundle cannot disagree with the binary — the in-app updater rejects a staged bundle whose `CFBundleShortVersionString` differs from the version it was offered. The script prints the version it packaged; check it against the tag.
 - **Tag format:** `vX.Y.Z` (annotated, with a one-line message).
 - **Build is local.** `.github/workflows/build.yml` only runs `swift build` on push/PR; it does not produce or attach release artifacts.
 - **`build-macos-app.sh` rewrites `AnthropicAPI.swift`** with the locally-installed `claude-code` User-Agent (npm, falling back to `claude --version`). Confirm that version is what you want to ship — if detection fails entirely the script exits non-zero instead of building silently.

@@ -51,20 +51,43 @@ fi
 # Build release version
 swift build -c release
 
+# The bundle takes its version from the executable just built, so the two
+# cannot disagree: `AppVersion.current` in UsageStore.swift is the only place a
+# release edits. `--version` prints "llm-monitor <version>" and exits before
+# any GUI startup. The in-app updater rejects a staged bundle whose
+# CFBundleShortVersionString differs from the version it was offered, so an
+# answer that is missing or malformed stops the packaging here instead of
+# shipping a guess.
+BUILT_EXECUTABLE=".build/release/LLMMonitor"
+VERSION_PATTERN='^llm-monitor ([0-9]+\.[0-9]+\.[0-9]+)$'
+if ! VERSION_OUTPUT=$("$BUILT_EXECUTABLE" --version); then
+    echo "ERROR: could not read the app version: '$BUILT_EXECUTABLE --version' failed." >&2
+    exit 1
+fi
+if [[ "$VERSION_OUTPUT" =~ $VERSION_PATTERN ]]; then
+    APP_VERSION="${BASH_REMATCH[1]}"
+else
+    echo "ERROR: could not read the app version: '$BUILT_EXECUTABLE --version' printed" >&2
+    echo "       '$VERSION_OUTPUT', expected 'llm-monitor <major>.<minor>.<patch>'." >&2
+    exit 1
+fi
+echo "App version (from the built executable): $APP_VERSION"
+
 # Create app bundle structure
 APP_BUNDLE="$BUILD_DIR/LLMMonitor.app"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Resources"
 
-# Copy executable
-cp ".build/release/LLMMonitor" "$APP_BUNDLE/Contents/MacOS/"
+# Copy executable (the same file whose version was just read)
+cp "$BUILT_EXECUTABLE" "$APP_BUNDLE/Contents/MacOS/"
 
 # Copy app icon
 cp "$APP_DIR/Assets/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/"
 
-# Create Info.plist
-cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
+# Create Info.plist. The heredoc is unquoted so both version fields expand
+# from APP_VERSION; nothing else in it is subject to expansion.
+cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -78,9 +101,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <key>CFBundleDisplayName</key>
     <string>LLM Monitor</string>
     <key>CFBundleVersion</key>
-    <string>2.2.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.2.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleIconFile</key>

@@ -74,7 +74,7 @@
 
 ## Version Management
 
-- App version: `AppVersion.current` in `UsageStore.swift` + `CFBundleVersion`/`CFBundleShortVersionString` in `build-macos-app.sh`
+- App version: `AppVersion.current` in `UsageStore.swift` is the only place a release edits. `build-macos-app.sh` runs the executable it just built with `--version` and writes that value into both `CFBundleVersion` and `CFBundleShortVersionString`; it fails the packaging when the output is not `llm-monitor <major>.<minor>.<patch>`. `scripts/test-build-macos-app.sh` covers this with a stubbed build on any host (CI runs it in `build-macos`), and `--real` packages a real release build on macOS, which CI runs only on request (`gh workflow run build.yml --ref <branch> -f packaging_test=true`).
 - User-Agent version: `claudeCodeUserAgent` constant in `AnthropicAPI.swift` (auto-updated at build time)<!-- BEGIN LOOM ORCHESTRATION -->
 This repository uses [Loom](https://github.com/rjwalters/loom) for AI-powered development orchestration — see the Loom repository for the full guide (roles, labels, worktrees, configuration). When installed, Loom also writes a locally-substituted copy of that guide to `.loom/CLAUDE.md`.
 <!-- END LOOM ORCHESTRATION -->
