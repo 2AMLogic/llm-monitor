@@ -1,5 +1,7 @@
 # LLM Monitor - Development Notes
 
+Write this file one sentence per line, indenting continuation lines to the list item's text, so that parallel PRs editing different sentences of one entry merge cleanly; `scripts/check-claude-md-lines.sh` caps the line length in CI.
+
 ## Build & Install
 
 - Build with: `./scripts/build-macos-app.sh`
