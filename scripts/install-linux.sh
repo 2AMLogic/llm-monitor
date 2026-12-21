@@ -261,7 +261,12 @@ log "Staged binary: $NEW_VERSION"
 # --- Step 3: install the binary (upgrade-in-place / no-op detection) ------
 
 maybe_sudo() {
-    if [[ -w "$INSTALL_DIR" ]] || { [[ ! -e "$INSTALL_DIR" ]] && [[ -w "$(dirname "$INSTALL_DIR")" ]]; }; then
+    # On a first install, even the prefix may need to be created.
+    local dir="$INSTALL_DIR"
+    while [[ ! -e "$dir" ]]; do
+        dir=$(dirname -- "$dir")
+    done
+    if [[ -w "$dir" && -x "$dir" ]]; then
         "$@"
     else
         log "'$PREFIX' is not writable by $(whoami) — using sudo for this step." >&2

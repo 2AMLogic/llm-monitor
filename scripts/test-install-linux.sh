@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise upgrades without touching the user's home or systemd session.
+# Exercise fresh installs and upgrades without touching the user's home or systemd session.
 set -euo pipefail
 trap 'echo "Installer test failed on line $LINENO: $BASH_COMMAND" >&2' ERR
 installer="$(dirname "$0")/install-linux.sh"
@@ -20,7 +20,7 @@ trap cleanup EXIT
 bin="$test_home/.local/bin"
 data="$test_home/.llm-monitor"
 legacy="$test_home/.claude-monitor"
-mkdir -p "$bin" "$data" "$fixture/stubs"
+mkdir -p "$test_home" "$fixture/stubs"
 
 cat > "$fixture/stubs/systemctl" <<'STUB'
 #!/bin/sh
@@ -84,6 +84,13 @@ STUB
 cat > "$fixture/stubs/loginctl" <<'STUB'
 #!/bin/sh
 echo yes
+STUB
+
+cat > "$fixture/stubs/sudo" <<'STUB'
+#!/bin/sh
+echo "$*" >> "$HOME/sudo.log"
+echo "Unexpected sudo call: $*" >&2
+exit 77
 STUB
 chmod +x "$fixture/stubs/"*
 
@@ -156,16 +163,35 @@ run_install() {
 }
 
 run_install_expect_fail() {
-    if HOME="$test_home" PATH="$fixture/stubs:$PATH" bash "$installer" --binary "$fixture/candidate" > "$fixture/output" 2>&1; then
+    if HOME="$test_home" PATH="$fixture/stubs:$PATH" bash "$installer" --binary "$fixture/candidate" "$@" > "$fixture/output" 2>&1; then
         echo "Expected installer to fail, but it succeeded:" >&2
         cat "$fixture/output" >&2
         exit 1
     fi
 }
 
-# An older executable can have the same version and still require replacement.
+# A fresh home needs no sudo to install or rerun the identical binary.
 build_candidate "older-build"
-cp "$fixture/candidate" "$bin/llm-monitor"
+run_install
+test -x "$bin/llm-monitor"
+test -O "$bin/llm-monitor"
+run_install
+grep -Fq 'skipping reinstall' "$fixture/output"
+grep -Fq 'Nothing changed this run' "$fixture/output"
+test ! -e "$test_home/sudo.log"
+
+# A prefix the user cannot create still goes through sudo (root bypasses the
+# permission check, so the decision cannot be exercised as root).
+if [[ "$(id -u)" != 0 ]]; then
+    mkdir "$fixture/protected"
+    chmod 555 "$fixture/protected"
+    run_install_expect_fail --prefix "$fixture/protected/opt"
+    grep -Fxq "mkdir -p $fixture/protected/opt/bin" "$test_home/sudo.log"
+    test ! -e "$fixture/protected/opt"
+    chmod 755 "$fixture/protected"
+fi
+
+# An older executable can have the same version and still require replacement.
 build_candidate "build-1"
 ln -s llm-monitor "$bin/claude-monitor"
 ln -s .llm-monitor "$legacy"
