@@ -93,6 +93,10 @@ enum QuotaCalibration {
     /// itself is real and worth keeping), but every `…PerPoint` column is NULL.
     ///
     /// 5.0 caps the quantization error of the ratio at ±10%.
+    ///
+    /// A caller may lower the floor all the way to 0, which reports a ratio
+    /// for any day that consumed points at all. It never licenses dividing by
+    /// zero: a day with no points has no ratio at any floor (see `makeRow`).
     static let defaultMinPointsForRatio: Double = 5.0
 
     /// How far back before the window start to read source rows purely to seed
@@ -599,8 +603,13 @@ enum QuotaCalibration {
         let aggregate = (tokens?.isEmpty == false) ? tokens : nil
         let costEquivalent = aggregate.map { weights.costEquivalentTokens(usd: $0.costUSD) }
 
-        // Ratios additionally require a denominator worth dividing by.
-        let usable = (aggregate != nil && pointsConsumed >= minPointsForRatio)
+        // Ratios additionally require a denominator worth dividing by: at or
+        // above the floor, and positive whatever the floor is. A floor of 0
+        // (`--min-points 0`) asks for a ratio on any day that consumed points
+        // at all; it does not make zero a denominator (#442). A token-only
+        // day's spend over no points is unknown, not infinite.
+        let usable = (aggregate != nil
+            && pointsConsumed > 0 && pointsConsumed >= minPointsForRatio)
 
         return DailyRow(
             day: day, scope: scope, accountId: accountId,
@@ -869,9 +878,9 @@ enum QuotaCalibration {
                 tokens: tokens,
                 costUSD: doubleValue(row[11]),
                 costEquivalentTokens: doubleValue(row[10]),
-                rawTokensPerPoint: doubleValue(row[12]),
-                costEquivalentTokensPerPoint: doubleValue(row[13]),
-                costUSDPerPoint: doubleValue(row[14]),
+                rawTokensPerPoint: ratioValue(row[12]),
+                costEquivalentTokensPerPoint: ratioValue(row[13]),
+                costUSDPerPoint: ratioValue(row[14]),
                 weightsVersion: (row[15] as? String) ?? "",
                 computedAt: (row[16] as? String) ?? ""))
         }
@@ -1250,6 +1259,19 @@ enum QuotaCalibration {
         if let v = value as? Double { return v }
         if let v = value as? Int64 { return Double(v) }
         return nil
+    }
+
+    /// A stored per-point ratio, or nil when the column holds no number.
+    ///
+    /// NULL is the stored form of "unknown", and a non-finite value reads
+    /// back the same way (#442): a row written before a ratio required a
+    /// positive denominator can hold `Inf` where a token-only day was divided
+    /// by its zero points. That is not a ratio, and passed through it would
+    /// make the whole JSON document unserializable, so one such row would
+    /// take every other day's export down with it.
+    private static func ratioValue(_ value: Any?) -> Double? {
+        guard let ratio = doubleValue(value), ratio.isFinite else { return nil }
+        return ratio
     }
 
     private static func rounded(_ value: Double, _ places: Int) -> Double {
