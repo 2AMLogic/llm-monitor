@@ -198,6 +198,7 @@ enum SelfTest {
         ("CalibrationExcludesNonAnthropicAccounts", { testCalibrationExcludesNonAnthropicAccounts() }),
         ("CalibrationCostWeights", { testCalibrationCostWeights() }),
         ("CalibrationExportFormats", { testCalibrationExportFormats() }),
+        ("CalibrationMinPointsRejectsNonFinite", { testCalibrationMinPointsRejectsNonFinite() }),
         ("CalibrationDayBoundariesAreUTC", { testCalibrationDayBoundariesAreUTC() }),
         ("CalibrationWindowBoundIsPrefixSafe", { testCalibrationWindowBoundIsPrefixSafe() }),
         ("CalibrationGapRestartsTheDeltaBaseline", { testCalibrationGapRestartsTheDeltaBaseline() }),
@@ -13792,6 +13793,20 @@ enum SelfTest {
                 checks += 1
                 failures.append("calibration export test threw: \(error)")
             }
+        }
+    }
+
+    private static func testCalibrationMinPointsRejectsNonFinite() {
+        expectEqual(CalibrationCLI.parseMinPoints("0"), 0, "zero stays a valid floor")
+        expectEqual(CalibrationCLI.parseMinPoints("5"), 5, "an integer threshold parses")
+        expectEqual(CalibrationCLI.parseMinPoints("2.5"), 2.5, "a fractional threshold parses")
+        expectEqual(CalibrationCLI.parseMinPoints("1e3"), 1000, "exponent notation parses")
+        for raw in ["inf", "Inf", "INF", "infinity", "Infinity", "+inf", "1e400"] {
+            expect(CalibrationCLI.parseMinPoints(raw) == nil,
+                   "'\(raw)' is not finite and is rejected")
+        }
+        for raw in ["-inf", "-infinity", "nan", "NaN", "-1", "-0.5", "abc", ""] {
+            expect(CalibrationCLI.parseMinPoints(raw) == nil, "'\(raw)' is rejected")
         }
     }
 
