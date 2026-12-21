@@ -20,7 +20,12 @@ import Foundation
 ///   skipping them drops real spend. Sidechain records count too.
 /// * **The scan is incremental.** A full re-read every poll is not viable
 ///   against a tree with ~10^5 transcripts. A file is opened only when its
-///   mtime is newer than the stamp recorded for it.
+///   mtime is newer than the stamp recorded for it. A transcript that was
+///   read successfully and carried no usage-bearing record records its stamp
+///   in `token_scan_stamps` (#441) rather than `token_sessions`, which stays
+///   reserved for transcripts with usage; without that stamp the same empty
+///   file would take a per-run budget slot on every run, and a budgeted run
+///   could never advance past it to the older spend behind it.
 /// * **`inferred_account_id` stays NULL.** The old "whichever account was
 ///   polled most recently before the session started" inference is close to
 ///   uniform noise with ~20 staggered accounts, and transcripts carry no
@@ -104,7 +109,9 @@ enum TranscriptImporter {
     /// gets logged and printed.
     ///
     /// `filesRead` is the incrementality signal: a second run over an
-    /// unchanged tree must report `filesScanned > 0, filesRead == 0`.
+    /// unchanged tree must report `filesScanned > 0, filesRead == 0` — for
+    /// a tree of usage-free transcripts as much as for one with spend, since
+    /// a successful read of either records a stamp (#441).
     struct ImportStats: Sendable, Equatable {
         /// Transcript files found in the tree (stat'd, not opened).
         var filesScanned = 0
@@ -118,6 +125,9 @@ enum TranscriptImporter {
         var filesFailed = 0
         /// `token_sessions` rows inserted or updated.
         var sessionsWritten = 0
+        /// `token_scan_stamps` rows inserted or updated (#441): files read
+        /// successfully that carried no usage-bearing record.
+        var usageFreeStampsWritten = 0
         /// `token_usage` rows actually inserted (the UNIQUE constraint on
         /// `message_uuid` swallows re-imports, so this is *new* rows only).
         var messagesImported = 0
@@ -131,6 +141,7 @@ enum TranscriptImporter {
                 + (filesDeferred > 0 ? ", deferred \(filesDeferred)" : "")
                 + (filesFailed > 0 ? ", failed \(filesFailed)" : "")
                 + ", \(sessionsWritten) session(s), \(messagesImported) new message(s) of \(messagesSeen) seen"
+                + (usageFreeStampsWritten > 0 ? ", \(usageFreeStampsWritten) usage-free file(s) stamped" : "")
         }
     }
 
@@ -189,15 +200,10 @@ enum TranscriptImporter {
         guard !candidates.isEmpty else { return stats }
 
         // 2. Drop the files whose recorded stamp already covers their mtime.
+        //    The stamp is the newest one either table holds for the file.
         let stamps = loadStamps(db)
         candidates = candidates.filter { candidate in
-            guard let stamp = stamps[candidate.sessionKey] else { return true }
-            // A different project directory under the same session key means
-            // the stamp describes a *different* file (session ids are UUIDs,
-            // so this is vanishingly rare — but "skip" would silently drop a
-            // whole transcript, which is not a failure worth risking).
-            guard stamp.projectPath == candidate.projectPath else { return true }
-            guard let importedAt = stamp.importedAt else { return true }
+            guard let importedAt = stamps[FileKey(candidate)] else { return true }
             return candidate.modified.timeIntervalSince(importedAt) > mtimeTolerance
         }
         stats.filesSkipped = stats.filesScanned - candidates.count
@@ -210,7 +216,9 @@ enum TranscriptImporter {
             candidates = Array(candidates.prefix(fileBudget))
         }
 
-        // 4. Read and write, in bounded transactions.
+        // 4. Read and write, in bounded transactions. A file that could not be
+        //    opened never reaches a batch, so it records no stamp and the next
+        //    run retries it.
         var batch: [ParsedFile] = []
         batch.reserveCapacity(filesPerTransaction)
         for candidate in candidates {
@@ -220,10 +228,6 @@ enum TranscriptImporter {
             }
             stats.filesRead += 1
             stats.messagesSeen += parsed.messages.count
-            // A file with no usage-bearing record (a transcript that is all
-            // user turns, or an empty file) gets no session row — matching the
-            // legacy importer, which required a first-message timestamp.
-            guard !parsed.messages.isEmpty else { continue }
             batch.append(parsed)
             if batch.count >= filesPerTransaction {
                 try commit(batch, to: db, stats: &stats)
@@ -305,12 +309,42 @@ enum TranscriptImporter {
 
     // MARK: - Stamps
 
-    private struct Stamp {
-        let importedAt: Date?
-        let projectPath: String?
+    /// A transcript file's identity, as both stamp tables record it: the
+    /// `token_sessions` key plus the project directory it was found under.
+    /// The same session key under a different project directory is a
+    /// different file, so its stamp must not cover this one (session ids are
+    /// UUIDs, so a shared key is vanishingly rare — but "skip" would silently
+    /// drop a whole transcript, which is not a failure worth risking).
+    private struct FileKey: Hashable {
+        let sessionKey: String
+        let projectPath: String
+
+        init(sessionKey: String, projectPath: String) {
+            self.sessionKey = sessionKey
+            self.projectPath = projectPath
+        }
+
+        init(_ candidate: Candidate) {
+            self.init(sessionKey: candidate.sessionKey, projectPath: candidate.projectPath)
+        }
     }
 
-    /// `session_id → (last_import_ts, project_path)` for every known session.
+    /// One stamp row, as `loadStamps` reads it. nil when the row names no
+    /// project directory or carries no readable stamp: such a row identifies
+    /// no file, so it never covers one.
+    private static func stampRow(_ row: [Any?]) -> (key: FileKey, importedAt: Date)? {
+        guard let sessionKey = row[0] as? String,
+              let projectPath = row[1] as? String,
+              let stamp = row[2] as? String,
+              let importedAt = UsageRecord.parseISO(stamp) else { return nil }
+        return (FileKey(sessionKey: sessionKey, projectPath: projectPath), importedAt)
+    }
+
+    /// The newest stamp recorded for each file identity, across both tables:
+    /// `token_sessions.last_import_ts` covers a transcript that has usage,
+    /// `token_scan_stamps.last_import_ts` one read successfully with none
+    /// (#441). Each table is read independently, so a database missing one
+    /// degrades to re-reading only the files that table covered.
     ///
     /// `last_import_ts` is written as the **observed mtime of the file at the
     /// moment it was read**, not the wall clock of the import. Both are ISO
@@ -319,17 +353,21 @@ enum TranscriptImporter {
     /// skipped); storing the mtime instead closes the race where a file
     /// appended *during* the read would otherwise be stamped as fully
     /// imported.
-    private static func loadStamps(_ db: Connection) -> [String: Stamp] {
-        var stamps: [String: Stamp] = [:]
-        guard let stmt = try? db.prepare(
-            "SELECT session_id, last_import_ts, project_path FROM token_sessions"
-        ) else { return stamps }
-        for row in stmt {
-            guard let key = row[0] as? String else { continue }
-            stamps[key] = Stamp(
-                importedAt: UsageRecord.parseISO(row[1] as? String),
-                projectPath: row[2] as? String
-            )
+    private static func loadStamps(_ db: Connection) -> [FileKey: Date] {
+        var stamps: [FileKey: Date] = [:]
+        let sources = [
+            // Transcripts that carry usage.
+            "SELECT session_id, project_path, last_import_ts FROM token_sessions",
+            // Transcripts read successfully with no usage-bearing record.
+            "SELECT session_id, project_path, last_import_ts FROM token_scan_stamps",
+        ]
+        for sql in sources {
+            guard let stmt = try? db.prepare(sql) else { continue }
+            for row in stmt {
+                guard let stamp = stampRow(row) else { continue }
+                if let known = stamps[stamp.key], known >= stamp.importedAt { continue }
+                stamps[stamp.key] = stamp.importedAt
+            }
         }
         return stamps
     }
@@ -460,7 +498,9 @@ enum TranscriptImporter {
 
         guard let firstTimestamp = first, let lastTimestamp = last else {
             // No usage-bearing record: still a successful read (so the caller
-            // counts it as read, not failed) with nothing to write.
+            // counts it as read, not failed) with nothing to put in
+            // `token_sessions` — the caller records a scan stamp for the
+            // file instead (#441).
             return ParsedFile(
                 candidate: candidate, parentSessionId: nil, messages: [],
                 firstTimestamp: "", lastTimestamp: "",
@@ -484,13 +524,23 @@ enum TranscriptImporter {
     // MARK: - Writing
 
     /// Writes one batch inside a single transaction, rolling back as a unit on
-    /// failure — the shape `UsageStore.mergeAccountRow` established.
+    /// failure — the shape `UsageStore.mergeAccountRow` established. A file
+    /// with usage gets its `token_sessions` row; one read successfully with
+    /// none gets only a scan stamp (#441), so `token_sessions` stays reserved
+    /// for transcripts with usage while the empty file's read still counts.
     private static func commit(_ batch: [ParsedFile], to db: Connection, stats: inout ImportStats) throws {
         var sessionsWritten = 0
+        var usageFreeStampsWritten = 0
         var messagesImported = 0
         do {
             try db.execute("BEGIN")
 
+            let upsertScanStamp = try db.prepare("""
+                INSERT INTO token_scan_stamps (session_id, project_path, last_import_ts)
+                VALUES (?, ?, ?)
+                ON CONFLICT(session_id, project_path) DO UPDATE SET
+                    last_import_ts = excluded.last_import_ts
+            """)
             let upsertSession = try db.prepare("""
                 INSERT INTO token_sessions (
                     session_id, project_path, first_message_ts, last_message_ts,
@@ -524,6 +574,18 @@ enum TranscriptImporter {
 
             for file in batch {
                 let key = file.candidate.sessionKey
+                // No usage-bearing record: a session row requires a
+                // first-message timestamp, so stamp the file instead.
+                guard !file.messages.isEmpty else {
+                    try runStatement(upsertScanStamp, [
+                        key,
+                        file.candidate.projectPath,
+                        isoString(file.candidate.modified)
+                    ])
+                    usageFreeStampsWritten += 1
+                    continue
+                }
+
                 let before = scalarCount(countMessages, key)
 
                 try runStatement(upsertSession, [
@@ -562,6 +624,7 @@ enum TranscriptImporter {
             throw ImportError.database("\(error)")
         }
         stats.sessionsWritten += sessionsWritten
+        stats.usageFreeStampsWritten += usageFreeStampsWritten
         stats.messagesImported += messagesImported
     }
 
