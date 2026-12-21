@@ -14,6 +14,10 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ### 2026-12-21
 
+- **PR #463**: fix: fold the transcript home redactor into redactHomePaths(inText:)
+- **PR #458**: fix: require a positive denominator for calibration per-point ratios
+- **Issue #454** (closed): Fold TranscriptImporter.redactPath into redactHomePaths(inText:): two free-text home redactors, each missing a case the other handles
+- **Issue #442** (closed): Keep calibration ratios undefined on days with zero quota points
 - **PR #470**: fix: reject non-finite --min-points values in calibrate CLI
 - **PR #448**: fix: list imported Claude resets before the first usage poll
 - **PR #466**: fix: restart the calibration delta baseline after a reading gap
