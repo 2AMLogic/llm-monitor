@@ -1,12 +1,4 @@
 import Foundation
-// `kill` / `SIGKILL` are POSIX, not Foundation: Linux's swift-corelibs-foundation
-// does not re-export them, so the platform module has to be imported explicitly
-// for the headless build (same reason `SubprocessIO.swift` does).
-#if canImport(Glibc)
-import Glibc
-#elseif canImport(Darwin)
-import Darwin
-#endif
 
 /// Loom's **live** Codex availability check, read as a freshness source for the
 /// pooled profiles `CodexProfiles` otherwise only ever sees through rollout
@@ -357,13 +349,16 @@ enum LoomAccountsCheck {
     /// check` exits 1 when no Codex account is currently dispatchable, which is
     /// a perfectly good report about a fully-consumed pool — refusing to read it
     /// would blind this app to exactly the accounts an operator most wants to
-    /// see.
+    /// see. `Captured.status` is therefore never consulted: a timeout (a nil
+    /// status) and a signalled child are judged exactly like exit 1, by whether
+    /// their stdout decodes.
     ///
     /// `nonisolated` and `async`: it runs off the main actor by construction,
     /// and the wait for the child suspends with `Task.sleep` rather than calling
     /// `Process.waitUntilExit()` (which spins a CFRunLoop and hangs when called
     /// off the main thread — the same rule `CodexAppServerClient.waitForExit`
-    /// follows).
+    /// follows). The spawn, both drains and that wait are
+    /// `SubprocessIO.runCapturing`'s, spelled once for every one-shot helper.
     static func run(
         binary: String,
         workspace: String,
@@ -371,56 +366,12 @@ enum LoomAccountsCheck {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         now: Date = Date()
     ) async -> Report? {
-        // Nothing is ever written to this child's stdin (it is wired to
-        // /dev/null below), so the SIGPIPE trap does not apply here — but the
-        // guard is process-wide, idempotent and free, and installing it at every
-        // spawn site keeps the invariant one rule instead of a per-site
-        // judgement call (#202).
-        SubprocessIO.ignoreSIGPIPE()
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: binary)
-        process.arguments = arguments(workspace: workspace)
-        process.environment = childEnvironment(environment: environment)
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-        process.standardInput = FileHandle.nullDevice
-
-        // Both streams drained concurrently on their own threads: reading one to
-        // EOF first would deadlock against a child that fills the other's 64 KiB
-        // pipe buffer, and `accounts check` is chatty on stderr.
-        let outDrain = PipeDrain(outPipe.fileHandleForReading)
-        let errDrain = PipeDrain(errPipe.fileHandleForReading)
-
-        do {
-            try process.run()
-        } catch {
-            await outDrain.finishAndClose(timeout: 1)
-            await errDrain.finishAndClose(timeout: 1)
-            return nil
-        }
-
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning {
-            if Date() >= deadline {
-                process.terminate()
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                break
-            }
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-
-        // The child is gone (or killed), so both write ends are closed and the
-        // drains are about to see EOF. Poll for that rather than blocking this
-        // cooperative-pool thread on `waitForEOF()`; once `isFinished` is true
-        // the accessor returns without waiting.
-        await outDrain.finishAndClose(timeout: 5)
-        await errDrain.finishAndClose(timeout: 5)
-        guard outDrain.isFinished else { return nil }
-        return decode(outDrain.waitForEOF(), fallbackObservedAt: now, now: now)
+        guard let captured = await SubprocessIO.runCapturing(
+            executable: binary,
+            arguments: arguments(workspace: workspace),
+            environment: childEnvironment(environment: environment),
+            timeout: timeout
+        ) else { return nil }
+        return decode(captured.stdout, fallbackObservedAt: now, now: now)
     }
 }

@@ -1,12 +1,4 @@
 import Foundation
-// `kill` / `SIGKILL` are POSIX, not Foundation: Linux's swift-corelibs-foundation
-// does not re-export them, so the platform module has to be imported explicitly
-// for the headless build (same reason `LoomAccountsCheck.swift` does).
-#if canImport(Glibc)
-import Glibc
-#elseif canImport(Darwin)
-import Darwin
-#endif
 
 /// Codex readings mirrored from **peer hosts** over the existing ssh channel
 /// (#320) — the third read-only source in `pollCodexSnapshot`'s newer-wins
@@ -279,15 +271,19 @@ enum CodexPeerReadings {
     ///
     /// Exit status 0 (normal termination) is required before accepting stdout:
     /// a failing ssh child (e.g. exit 255 after a broken connection) must not
-    /// have its output trusted over local sources. Nothing is ever written to
-    /// this child's stdin (it is wired to /dev/null below), so the SIGPIPE trap
-    /// cannot fire — but the guard is process-wide, idempotent and free, and
-    /// installing it at every spawn site keeps the invariant one rule instead
-    /// of a per-site judgement call (#202).
+    /// have its output trusted over local sources. `Captured.succeeded` is that
+    /// one rule: a child killed at the deadline has no status and a signalled
+    /// one reports its signal number, so neither can read as success, and both
+    /// discard even a complete document. Nothing is ever written to this
+    /// child's stdin (it is wired to /dev/null), so the SIGPIPE trap cannot
+    /// fire — but the guard is process-wide, idempotent and free, and
+    /// `SubprocessIO.runCapturing` installs it at every spawn site, keeping the
+    /// invariant one rule instead of a per-site judgement call (#202).
     ///
     /// `async` with `Task.sleep` waits (never `Process.waitUntilExit()`, which
     /// spins a CFRunLoop and hangs off the main thread — the same rule
-    /// `LoomAccountsCheck.run` and `CodexAppServerClient` follow).
+    /// `LoomAccountsCheck.run` and `CodexAppServerClient` follow). The spawn,
+    /// both drains and that wait are `runCapturing`'s (#202, #358).
     static func run(
         host: String,
         sshBinary: String,
@@ -296,47 +292,11 @@ enum CodexPeerReadings {
         timeout: TimeInterval = defaultTimeout,
         now: Date = Date()
     ) async -> Document? {
-        SubprocessIO.ignoreSIGPIPE()
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: sshBinary)
-        process.arguments = sshOptions + [host, remoteReadingsCommand(remoteBinary: remoteBinary)]
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        process.standardOutput = outPipe
-        process.standardError = errPipe
-        process.standardInput = FileHandle.nullDevice
-
-        let outDrain = PipeDrain(outPipe.fileHandleForReading)
-        let errDrain = PipeDrain(errPipe.fileHandleForReading)
-
-        do {
-            try process.run()
-        } catch {
-            await outDrain.finishAndClose(timeout: 1)
-            await errDrain.finishAndClose(timeout: 1)
-            return nil
-        }
-
-        let deadline = Date().addingTimeInterval(timeout)
-        var timedOut = false
-        while process.isRunning {
-            if Date() >= deadline {
-                timedOut = true
-                process.terminate()
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                break
-            }
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-
-        await outDrain.finishAndClose(timeout: 5)
-        await errDrain.finishAndClose(timeout: 5)
-        guard !timedOut, !process.isRunning,
-              process.terminationReason == .exit, process.terminationStatus == 0,
-              outDrain.isFinished else { return nil }
-        return decode(outDrain.waitForEOF(), host: host, now: now)
+        guard let captured = await SubprocessIO.runCapturing(
+            executable: sshBinary,
+            arguments: sshOptions + [host, remoteReadingsCommand(remoteBinary: remoteBinary)],
+            timeout: timeout
+        ), captured.succeeded else { return nil }
+        return decode(captured.stdout, host: host, now: now)
     }
 }
