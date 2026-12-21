@@ -35,9 +35,8 @@ import Foundation
 /// counters, model name, uuid, timestamp and session id — `message.content`
 /// has no representation in the type at all, so there is no path by which a
 /// message body could reach the database or `debug.log`. Log lines carry
-/// counts; paths are collapsed through `redactHomePaths(inText:)` — the one
-/// free-text home redactor the package has — because a transcript path names a
-/// user and a project.
+/// counts. Stored project paths use `redactHomePath(_:)`, diagnostics use
+/// `redactHomePaths(inText:)`, and per-file stamps store a path digest.
 ///
 /// ## Isolation
 ///
@@ -57,18 +56,8 @@ enum TranscriptImporter {
     /// first run while the backlog drains over subsequent ones. `0` = no cap.
     static let defaultFileBudget = 2000
 
-    /// How much newer than its stamp a file's mtime must be to count as
-    /// changed.
-    ///
-    /// Not zero, because the stamp is an ISO 8601 string with millisecond
-    /// precision while a filesystem mtime carries sub-millisecond precision:
-    /// serializing truncates, so an exact `>` comparison would re-read every
-    /// file on every run and the scan would not be incremental at all. Two
-    /// milliseconds covers the round-trip loss with room to spare. The cost is
-    /// that a write landing within 2 ms *after* the read would not be noticed
-    /// until the file changes again — which cannot happen in practice, since
-    /// reading the file takes longer than that.
-    private static let mtimeTolerance: TimeInterval = 0.002
+    /// The legacy ISO 8601 stamp rounds the observed mtime to milliseconds.
+    private static let legacyMtimeTolerance: TimeInterval = 0.002
 
     /// Files per write transaction. One transaction for the whole run would
     /// make a large backfill all-or-nothing (and hold a write lock for its
@@ -190,16 +179,10 @@ enum TranscriptImporter {
         guard !candidates.isEmpty else { return stats }
 
         // 2. Drop the files whose recorded stamp already covers their mtime.
-        let stamps = loadStamps(db)
+        let stamps = try loadStamps(db, candidates: candidates)
         candidates = candidates.filter { candidate in
-            guard let stamp = stamps[candidate.sessionKey] else { return true }
-            // A different project directory under the same session key means
-            // the stamp describes a *different* file (session ids are UUIDs,
-            // so this is vanishingly rare — but "skip" would silently drop a
-            // whole transcript, which is not a failure worth risking).
-            guard stamp.projectPath == candidate.projectPath else { return true }
-            guard let importedAt = stamp.importedAt else { return true }
-            return candidate.modified.timeIntervalSince(importedAt) > mtimeTolerance
+            guard let modified = stamps[candidate.pathDigest] else { return true }
+            return candidate.modified.timeIntervalSince1970 > modified
         }
         stats.filesSkipped = stats.filesScanned - candidates.count
 
@@ -248,10 +231,10 @@ enum TranscriptImporter {
         /// `.jsonl`, exactly as the legacy importer keyed it. For a top-level
         /// transcript that *is* the Claude session id; for a subagent file it
         /// is `agent-<hash>` (whose parent session is recorded separately, see
-        /// `parent_session_id`). Keying per file — rather than merging
-        /// subagents into their parent row — is what makes `last_import_ts`
-        /// a per-file stamp, which is what makes the scan incremental.
+        /// `parent_session_id`).
         let sessionKey: String
+        /// Distinguishes source files without storing an unredacted path.
+        let pathDigest: Data
         /// `~/.claude/projects/<project-dir>` with the home directory
         /// collapsed to `~`, matching the legacy column's contents.
         let projectPath: String
@@ -281,6 +264,7 @@ enum TranscriptImporter {
             found.append(Candidate(
                 url: url,
                 sessionKey: name,
+                pathDigest: Data(SHA256.digest(Data(url.standardizedFileURL.path.utf8))),
                 projectPath: projectPath(of: url, under: rootURL),
                 modified: modified
             ))
@@ -298,39 +282,42 @@ enum TranscriptImporter {
         let fileComponents = url.standardizedFileURL.pathComponents
         guard fileComponents.count > rootComponents.count,
               Array(fileComponents.prefix(rootComponents.count)) == rootComponents else {
-            return redactHomePaths(inText: url.deletingLastPathComponent().path)
+            return redactHomePath(url.deletingLastPathComponent().path)
         }
         let projectDir = fileComponents[rootComponents.count]
-        return redactHomePaths(inText: root.appendingPathComponent(projectDir).path)
+        return redactHomePath(root.appendingPathComponent(projectDir).path)
     }
 
     // MARK: - Stamps
 
-    private struct Stamp {
-        let importedAt: Date?
-        let projectPath: String?
-    }
-
-    /// `session_id → (last_import_ts, project_path)` for every known session.
-    ///
-    /// `last_import_ts` is written as the **observed mtime of the file at the
-    /// moment it was read**, not the wall clock of the import. Both are ISO
-    /// 8601 strings, so a legacy database's wall-clock stamps keep working
-    /// (they are always ≥ the mtime they covered, so those files stay
-    /// skipped); storing the mtime instead closes the race where a file
-    /// appended *during* the read would otherwise be stamped as fully
-    /// imported.
-    private static func loadStamps(_ db: Connection) -> [String: Stamp] {
-        var stamps: [String: Stamp] = [:]
-        guard let stmt = try? db.prepare(
-            "SELECT session_id, last_import_ts, project_path FROM token_sessions"
-        ) else { return stamps }
+    private static func loadStamps(_ db: Connection, candidates: [Candidate]) throws -> [Data: TimeInterval] {
+        var stamps: [Data: TimeInterval] = [:]
+        lazy var bySession = Dictionary(grouping: candidates, by: \.sessionKey)
+        let stmt = try db.prepare("""
+            SELECT f.path_digest, f.modified, s.session_id, s.project_path, s.parent_session_id, s.last_import_ts
+            FROM token_sessions s LEFT JOIN transcript_import_stamps f ON f.session_id = s.session_id
+            """)
         for row in stmt {
-            guard let key = row[0] as? String else { continue }
-            stamps[key] = Stamp(
-                importedAt: UsageRecord.parseISO(row[1] as? String),
-                projectPath: row[2] as? String
-            )
+            if let digest = row[0] as? Data, let modified = row[1] as? Double {
+                stamps[digest] = modified
+                continue
+            }
+            // A pre-upgrade row has no digest. Its "~" meant this account's
+            // home. Honor it only for a unique candidate at the original
+            // top-level or subagent location. Re-read ambiguous or relocated
+            // files, and refresh project paths that still contain a username.
+            guard let key = row[2] as? String, let files = bySession[key], files.count == 1,
+                  let file = files.first, let project = row[3] as? String, project == file.projectPath,
+                  let imported = UsageRecord.parseISO(row[5] as? String) else { continue }
+            var directory = URL(fileURLWithPath: (project as NSString).expandingTildeInPath)
+            if let parent = row[4] as? String {
+                directory.appendPathComponent(parent)
+                directory.appendPathComponent("subagents")
+            }
+            let legacyPath = directory.appendingPathComponent(key + ".jsonl").standardizedFileURL.path
+            if legacyPath == file.url.standardizedFileURL.path {
+                stamps[file.pathDigest] = imported.timeIntervalSince1970 + legacyMtimeTolerance
+            }
         }
         return stamps
     }
@@ -522,6 +509,10 @@ enum TranscriptImporter {
             """)
             let countMessages = try db.prepare(
                 "SELECT COUNT(*) FROM token_usage WHERE session_id = ?")
+            let stampFile = try db.prepare("""
+                INSERT INTO transcript_import_stamps (session_id, path_digest, modified) VALUES (?, ?, ?)
+                ON CONFLICT(session_id, path_digest) DO UPDATE SET modified = excluded.modified
+                """)
 
             for file in batch {
                 let key = file.candidate.sessionKey
@@ -555,6 +546,7 @@ enum TranscriptImporter {
                     ])
                 }
                 messagesImported += max(0, scalarCount(countMessages, key) - before)
+                try runStatement(stampFile, [key, file.candidate.pathDigest, file.candidate.modified.timeIntervalSince1970])
             }
 
             try db.execute("COMMIT")

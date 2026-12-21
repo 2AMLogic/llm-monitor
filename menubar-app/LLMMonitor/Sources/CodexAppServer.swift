@@ -93,9 +93,8 @@ func redactHomePath(_ path: String) -> String {
 /// `redactHomePath` for free-form text — a child process's stderr, an error
 /// message that quotes a database path — where a home-directory path can appear
 /// anywhere in the string rather than *being* the string. Collapses this
-/// process's own home and any `/Users/<name>` or `/home/<name>` prefix to `~`,
-/// so text that is about to be logged, stored in `token_sessions.project_path`
-/// or persisted to `oauth_credentials.last_error` never carries a username.
+/// process's own home and any `/Users/<name>` or `/home/<name>` prefix to `~`
+/// in text that is about to be logged or persisted to `oauth_credentials.last_error`.
 ///
 /// This is the package's **only** free-text home redactor (#454): the Codex and
 /// Docker error paths, the transcript importer and the quota calibration all
@@ -111,13 +110,20 @@ func redactHomePath(_ path: String) -> String {
 /// `home` is a parameter only so `selftest` can exercise a home it does not
 /// have; every production caller takes the default.
 func redactHomePaths(inText text: String, home: String = NSHomeDirectory()) -> String {
-    var out = text
-    if !home.isEmpty, home != "/" { out = out.replacingOccurrences(of: home, with: "~") }
-    if let regex = try? NSRegularExpression(pattern: #"(?:/Users|/home)/[^/\s'"`]+"#) {
-        let range = NSRange(out.startIndex..., in: out)
-        out = regex.stringByReplacingMatches(in: out, range: range, withTemplate: "~")
+    // A diagnostic can quote a path, assign it to a key or print a file URL.
+    // A slash in the middle of an existing path does not start a new one.
+    let start = #"(?:^|(?<=[\s'"`“‘(\[={:;,])|(?<=file://))"#
+    // Keep trailing diagnostic punctuation, including a colon after a bare
+    // home. Punctuation inside an account name still belongs to that name.
+    let end = #"(?=/|$|[\s'"`”’]|[)\]},;:.]+(?=\s|$))"#
+    var homes = #"(?:/Users|/home)/[^/\s'"`“”‘’]+?"#
+    if !home.isEmpty, home != "/" {
+        let literalHome = NSRegularExpression.escapedPattern(for: home)
+        homes = literalHome + "|" + homes
     }
-    return out
+    let pattern = start + "(?:" + homes + ")" + end
+    let regex = try! NSRegularExpression(pattern: pattern)
+    return regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "~")
 }
 
 // MARK: - Version diagnostics

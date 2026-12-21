@@ -179,6 +179,7 @@ enum SelfTest {
         ("TranscriptSchemaPreservesLegacyRows", { testTranscriptSchemaPreservesLegacyRows() }),
         ("TranscriptImportOverFixtureTree", { testTranscriptImportOverFixtureTree() }),
         ("TranscriptImportIsIncrementalAndIdempotent", { testTranscriptImportIsIncrementalAndIdempotent() }),
+        ("TranscriptImportDistinguishesSources", { testTranscriptImportDistinguishesSources() }),
         ("TranscriptImportPersistsNoMessageContent", { testTranscriptImportPersistsNoMessageContent() }),
         ("TranscriptImportBudgetDefersRemainder", { testTranscriptImportBudgetDefersRemainder() }),
         ("TranscriptImportMissingRootIsTyped", { testTranscriptImportMissingRootIsTyped() }),
@@ -12114,6 +12115,13 @@ enum SelfTest {
                 expectEqual(second.messagesImported, 0, "a re-run imports no rows")
                 expectEqual(second.sessionsWritten, 0, "a re-run rewrites no sessions")
 
+                // A database from before per-source stamps has only the legacy
+                // session rows. The standard project and subagent layouts still
+                // identify all three unchanged files without opening them.
+                try openDatabase(dbPath).execute("DROP TABLE transcript_import_stamps")
+                let legacy = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 0)
+                expectEqual(legacy.filesSkipped, 3, "pre-upgrade stamps still skip matching top-level and subagent files")
+
                 let db = try openDatabase(dbPath, readonly: true)
                 expectEqual(try db.scalar("SELECT COUNT(*) FROM token_usage") as? Int64, 4,
                             "the re-run neither duplicated nor lost rows")
@@ -12145,6 +12153,47 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("transcript incremental import test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testTranscriptImportDistinguishesSources() {
+        withSelfTestTempDir("transcript-sources") { dir in
+            do {
+                let root = dir.appendingPathComponent("backups/home")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let mtime = Date().addingTimeInterval(-3600)
+                @MainActor func addFile(_ directory: String, uuid: String) throws {
+                    let line = assistantLine(uuid: uuid, timestamp: "2026-09-17T10:00:00Z", sessionId: "session-1")
+                    try writeTranscript(root.appendingPathComponent("\(directory)/session-1.jsonl"),
+                                        lines: [line], modified: mtime)
+                }
+                try addFile("project-a", uuid: "message-a")
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                try addFile("project-b", uuid: "message-b")
+                let second = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                expectEqual(second.filesRead, 1, "a same-name file with the same mtime in a second project is new")
+                let db = try openDatabase(dbPath, readonly: true)
+                func uuids() throws -> [String] {
+                    try db.prepare("SELECT message_uuid FROM token_usage ORDER BY message_uuid")
+                        .compactMap { $0[0] as? String }
+                }
+                expectEqual(try uuids(), ["message-a", "message-b"], "both projects' messages survive the second sync")
+                expectEqual(try db.scalar("SELECT project_path FROM token_sessions") as? String,
+                            redactHomePath(root.appendingPathComponent("project-b").path),
+                            "the stored project path preserves the interior backups/home directory")
+
+                // Both files belong to project-b, so even a correctly redacted
+                // project_path and the session basename cannot tell them apart.
+                try addFile("project-b/nested", uuid: "message-c")
+                let third = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(third.messagesImported, 1, "a different file sharing the display path gets its own stamp")
+                expectEqual(try uuids(), ["message-a", "message-b", "message-c"], "all three sources contributed usage")
+                let last = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                expectEqual(last.filesSkipped, 3, "all three unchanged sources are now skipped")
+            } catch {
+                checks += 1
+                failures.append("transcript source identity test threw: \(error)")
             }
         }
     }
@@ -12258,8 +12307,7 @@ enum SelfTest {
         }
     }
 
-    /// `redactHomePaths(inText:)` is what keeps a username out of `debug.log`,
-    /// out of `token_sessions.project_path` and out of
+    /// `redactHomePaths(inText:)` keeps a username out of `debug.log` and
     /// `oauth_credentials.last_error`, both for a bare path and for a path
     /// quoted inside a longer error message. The inputs are built from
     /// `homeDirectoryForCurrentUser` on purpose: that is what the default
@@ -12296,6 +12344,15 @@ enum SelfTest {
         expectEqual(redactHomePaths(inText: "open /srv/svc/.codex/auth.json: EACCES", home: "/srv/svc"),
                     "open ~/.codex/auth.json: EACCES",
                     "a passed-in home outside /Users and /home collapses to ~")
+        expectEqual(redactHomePaths(inText: "Scanning /home/al-review/.claude/projects", home: "/home/al"),
+                    "Scanning ~/.claude/projects", "a sibling's entire account name is redacted")
+        expectEqual(redactHomePaths(inText: "/srv/svc-old/file", home: "/srv/svc"),
+                    "/srv/svc-old/file", "the own home must match a whole path component")
+        expectEqual(redactHomePaths(inText: "file:///Users/al.review/log (from /srv/svc): denied", home: "/srv/svc"),
+                    "file://~/log (from ~): denied", "file URLs and punctuated home paths redact in diagnostics")
+        expectEqual(redactHomePaths(inText: "open /mnt/backups/home/al/log or /mnt/Users/other/file", home: "/home/al"),
+                    "open /mnt/backups/home/al/log or /mnt/Users/other/file",
+                    "home directory names inside an unrelated path are preserved")
     }
 
     /// The transcript root honors Claude Code's own `CLAUDE_CONFIG_DIR` and
