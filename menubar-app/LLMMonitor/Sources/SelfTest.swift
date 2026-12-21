@@ -181,6 +181,7 @@ enum SelfTest {
         ("TranscriptImportIsIncrementalAndIdempotent", { testTranscriptImportIsIncrementalAndIdempotent() }),
         ("TranscriptImportPersistsNoMessageContent", { testTranscriptImportPersistsNoMessageContent() }),
         ("TranscriptImportBudgetDefersRemainder", { testTranscriptImportBudgetDefersRemainder() }),
+        ("TranscriptImportBudgetAdvancesPastUsageFreeFiles", { testTranscriptImportBudgetAdvancesPastUsageFreeFiles() }),
         ("TranscriptImportMissingRootIsTyped", { testTranscriptImportMissingRootIsTyped() }),
         ("TranscriptPathRedaction", { testTranscriptPathRedaction() }),
         ("TranscriptRootResolution", { testTranscriptRootResolution() }),
@@ -12357,6 +12358,114 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("transcript budget test threw: \(error)")
+            }
+        }
+    }
+
+    /// A file read successfully with no usage-bearing record records a scan
+    /// stamp (#441). It gets no `token_sessions` row — that table stays
+    /// reserved for transcripts with usage — and before the stamp existed
+    /// every run therefore saw the file as unread. Newest-first under a
+    /// budget of one, the same user-only transcript took the only slot on
+    /// every run and the older file carrying real spend was never reached.
+    private static func testTranscriptImportBudgetAdvancesPastUsageFreeFiles() {
+        withSelfTestTempDir("token-ingest-usage-free") { dir in
+            do {
+                let root = dir.appendingPathComponent("projects")
+                let baseTime = Date().addingTimeInterval(-7200)
+                let project = root.appendingPathComponent("-home-fixture-project-c")
+
+                // The newer file is a single user turn; the older one carries
+                // the 120 tokens of spend a budgeted run has to reach.
+                let userOnly = project.appendingPathComponent("sess-user-only.jsonl")
+                let userTurn = userLine(uuid: "u-solo", timestamp: "2026-09-17T12:00:00.000Z",
+                                        sessionId: "sess-user-only")
+                try writeTranscript(userOnly, lines: [userTurn], modified: baseTime.addingTimeInterval(3600))
+                try writeTranscript(
+                    project.appendingPathComponent("sess-spend.jsonl"),
+                    lines: [assistantLine(uuid: "a-spend", timestamp: "2026-09-17T11:00:00.000Z",
+                                          sessionId: "sess-spend", input: 100, output: 20,
+                                          cacheCreation: 0, cacheRead: 0)],
+                    modified: baseTime)
+                let dbPath = dir.appendingPathComponent("usage.db").path
+
+                let first = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(first.filesRead, 1, "the budget of one goes to the newest file")
+                expectEqual(first.filesDeferred, 1, "the older file is deferred, not dropped")
+                expectEqual(first.messagesImported, 0, "the newest file carries no usage")
+                expectEqual(first.sessionsWritten, 0, "a transcript without usage gets no session row")
+                expectEqual(first.usageFreeStampsWritten, 1, "the usage-free read records a scan stamp")
+
+                let second = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(second.filesRead, 1, "the stamped file no longer takes the slot: the older file is read")
+                expectEqual(second.filesSkipped, 1, "the unchanged usage-free file is skipped on its stamp")
+                expectEqual(second.filesDeferred, 0, "nothing is left behind")
+                expectEqual(second.messagesImported, 1, "the deferred spend is imported on the next run")
+
+                let third = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(third.filesRead, 0, "an unchanged tree opens nothing once every file is stamped")
+                expectEqual(third.filesSkipped, 2, "both files are skipped, the usage-free one included")
+
+                let db = try openDatabase(dbPath, readonly: true)
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM token_usage") as? Int64, 1,
+                            "exactly one token_usage row — the spend, imported once")
+                expectEqual(try db.scalar(
+                    "SELECT input_tokens + output_tokens FROM token_usage WHERE message_uuid = 'a-spend'"
+                ) as? Int64, 120, "the imported row is the older file's assistant turn")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM token_sessions") as? Int64, 1,
+                            "session rows stay reserved for transcripts with usage")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM token_scan_stamps") as? Int64, 1,
+                            "one scan stamp, for the user-only transcript")
+                expectEqual(try db.scalar("SELECT session_id FROM token_scan_stamps") as? String,
+                            "sess-user-only", "the stamp is keyed on the file that carried no usage")
+
+                // A change that leaves the file usage-free opens it once more
+                // and refreshes the same stamp row rather than adding another.
+                try writeTranscript(
+                    userOnly,
+                    lines: [userTurn,
+                            userLine(uuid: "u-solo-2", timestamp: "2026-09-17T12:15:00.000Z",
+                                     sessionId: "sess-user-only")],
+                    modified: baseTime.addingTimeInterval(5400))
+                let restamped = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(restamped.filesRead, 1, "a changed usage-free file is opened on its newer mtime")
+                expectEqual(restamped.filesSkipped, 1, "the untouched file is still skipped")
+                expectEqual(restamped.usageFreeStampsWritten, 1, "the read is stamped again")
+                expectEqual(restamped.sessionsWritten, 0, "still no session row for a transcript without usage")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM token_scan_stamps") as? Int64, 1,
+                            "the stamp row is updated in place, never duplicated")
+
+                // Append a usage-bearing turn: the scan stamp must no longer
+                // cover the file, and the new turn must land exactly once.
+                try writeTranscript(
+                    userOnly,
+                    lines: [userTurn,
+                            userLine(uuid: "u-solo-2", timestamp: "2026-09-17T12:15:00.000Z",
+                                     sessionId: "sess-user-only"),
+                            assistantLine(uuid: "a-late", timestamp: "2026-09-17T12:30:00.000Z",
+                                          sessionId: "sess-user-only", input: 30, output: 7)],
+                    modified: baseTime.addingTimeInterval(7200))
+                let fourth = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(fourth.filesRead, 1, "the appended file is opened on its newer mtime")
+                expectEqual(fourth.filesSkipped, 1, "the untouched file is still skipped")
+                expectEqual(fourth.messagesImported, 1, "the appended turn is imported exactly once")
+                expectEqual(fourth.sessionsWritten, 1, "a file that now has usage gets its session row")
+                expectEqual(fourth.usageFreeStampsWritten, 0, "a read that found usage records no scan stamp")
+
+                let fifth = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(fifth.filesRead, 0, "the tree is unchanged again: nothing is opened")
+                expectEqual(fifth.messagesImported, 0, "nothing is imported a second time")
+                let after = try openDatabase(dbPath, readonly: true)
+                expectEqual(try after.scalar("SELECT COUNT(*) FROM token_usage") as? Int64, 2,
+                            "two token_usage rows in total")
+                expectEqual(try after.scalar(
+                    "SELECT COUNT(*) FROM token_usage WHERE message_uuid = 'a-late'") as? Int64, 1,
+                    "the appended turn exists exactly once")
+                expectEqual(try after.scalar("SELECT COUNT(*) FROM token_sessions") as? Int64, 2,
+                            "both transcripts with usage have a session row")
+            } catch {
+                checks += 1
+                failures.append("transcript usage-free budget test threw: \(error)")
             }
         }
     }

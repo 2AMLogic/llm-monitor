@@ -863,7 +863,7 @@ against `/v1/messages`.
 ┌──────────────────────────────────────────────────────────────────────────┐
 │  SQLite — ~/.llm-monitor/usage.db                                     │
 │    accounts │ oauth_credentials │ usage_history │ settings               │
-│    token_sessions │ token_usage  (transcript token counters)             │
+│    token_sessions │ token_usage │ token_scan_stamps (transcript ingest)  │
 │    (accounts.provider / oauth_credentials.provider tag the upstream)     │
 └────────────────────────────────┬─────────────────────────────────────────┘
                                  │ read by
@@ -1415,12 +1415,17 @@ and file contents; the importer decodes only counters, so nothing else can
 reach the database or `debug.log`.
 
 **Incremental by design.** A fleet host can hold 10⁵ transcripts. A file is
-opened only when its mtime is newer than the stamp recorded for it
-(`token_sessions.last_import_ts`), so a re-run over an unchanged tree reads
-nothing. Each run opens at most 2000 files, newest first, and reports how many
-it deferred; re-run (or pass `--all`) to drain a backlog. Imports are
-idempotent — `token_usage.message_uuid` is UNIQUE, so re-importing a file that
-grew by one record inserts exactly that one record.
+opened only when its mtime is newer than the stamp recorded for it, so a
+re-run over an unchanged tree reads nothing. A transcript with usage keeps its
+stamp on its `token_sessions` row (`last_import_ts`); one that was read
+successfully and had no usage-bearing record (a user-only or empty transcript)
+keeps it in `token_scan_stamps` instead. That table is what lets a budgeted
+run advance past such a file to the older spend behind it instead of spending
+every run's slot on the same empty file. Each run opens at most 2000 files,
+newest first, and reports how many it deferred; re-run (or pass `--all`) to
+drain a backlog. Imports are idempotent — `token_usage.message_uuid` is
+UNIQUE, so re-importing a file that grew by one record inserts exactly that
+one record.
 
 **Attribution is deliberately absent.** `inferred_account_id` is left NULL.
 Transcripts carry no account identity at all, and the pre-v2.0 importer's
