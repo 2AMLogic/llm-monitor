@@ -26,7 +26,9 @@ import Foundation
 /// 101 distinct values observed over a multi-week window), so **one weekly
 /// point is the measurement quantum**. Consumption for a day is the sum of the
 /// *positive* deltas between consecutive samples, which discards the drop to
-/// zero at a weekly reset while keeping every real increment.
+/// zero at a weekly reset while keeping every real increment. A delta counts
+/// only between samples from the same or adjacent UTC days, so a day never
+/// carries a gap's worth of accumulation (see `dailyPoints`).
 ///
 /// Two details make that sum correct rather than approximately correct:
 ///
@@ -98,15 +100,19 @@ enum QuotaCalibration {
     static let defaultMinPointsForRatio: Double = 5.0
 
     /// How far back before the window start to read source rows purely to seed
-    /// the first in-window delta.
+    /// the first in-window delta, and the longest gap a delta may span.
     ///
     /// The first sample of the window's first day needs its predecessor to
     /// produce a delta, and that predecessor is on the previous day. One day of
     /// lookback covers the 10-minute poll cadence with four orders of magnitude
-    /// to spare. If the host was offline for longer than that, the opening
-    /// delta of the window is dropped rather than attributing a multi-day
-    /// accumulation to a single day — the conservative choice, and the one that
-    /// keeps the series from showing a fake spike on the day a host came back.
+    /// to spare. `dailyPoints` applies the same boundary to every day of the
+    /// series, not only the window's first: a positive delta counts only
+    /// against a predecessor from the same or the immediately preceding UTC
+    /// day, and an account returning from a longer gap restarts from its first
+    /// reading. Otherwise the returning day absorbs the whole gap's
+    /// accumulation, and whether it does depends on the window requested
+    /// (#452) — the conservative choice that keeps the series from showing a
+    /// fake spike on the day a host came back.
     private static let seedLookbackDays = 1
 
     static var defaultDBPath: String {
@@ -651,6 +657,12 @@ enum QuotaCalibration {
     /// night before lands on the new day. That is the only choice that keeps
     /// each day's figure derivable from that day's own rows plus one
     /// predecessor, which is what makes the trailing-window recompute stable.
+    ///
+    /// That predecessor must be from the same or the immediately preceding UTC
+    /// day (see `seedLookbackDays`). An account that has not been read for
+    /// longer restarts from its first reading after the gap: the day it
+    /// returns still counts it as reporting, and only the readings after that
+    /// first one produce deltas.
     static func dailyPoints(db: Connection, window: Window) throws -> PointsSeries {
         var series = PointsSeries()
         guard !tableColumns(db, "usage_history").isEmpty else { return series }
@@ -710,6 +722,12 @@ enum QuotaCalibration {
                 // that day, even if it consumed nothing.
                 series.byDay[day, default: DayPoints()].reportingAccounts.insert(accountId)
                 guard let last = previous else { continue }
+                // A predecessor counts only from this or the immediately
+                // preceding UTC day — the seed boundary, applied to every day
+                // (#452). After a longer gap a reading cannot say when in the
+                // gap the points went, so it starts a new baseline instead.
+                let gapDays = utcDayStart(sample.at).timeIntervalSince(utcDayStart(last.at)) / 86400
+                guard gapDays <= Double(seedLookbackDays) else { continue }
                 let delta = sample.percent - last.percent
                 // Negative deltas are resets (or a provider correction) and are
                 // discarded; the synthetic carry-forward row is what makes the

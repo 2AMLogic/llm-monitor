@@ -140,6 +140,7 @@ enum SelfTest {
         ("CodexAppServerRedaction", { testCodexAppServerRedaction() }),
         ("CodexSnapshotOfflinePathWritesNoLog", { testCodexSnapshotOfflinePathWritesNoLog() }),
         ("CodexBinaryResolution", { testCodexBinaryResolution() }),
+        ("HelperBinaryResolution", { testHelperBinaryResolution() }),
         ("CodexProvisionArgParsing", { testCodexProvisionArgParsing() }),
         ("CodexProvisionIdentityConflict", { testCodexProvisionIdentityConflict() }),
         ("CodexHomeIdentityGuard", { testCodexHomeIdentityGuard() }),
@@ -200,6 +201,7 @@ enum SelfTest {
         ("CalibrationExportFormats", { testCalibrationExportFormats() }),
         ("CalibrationDayBoundariesAreUTC", { testCalibrationDayBoundariesAreUTC() }),
         ("CalibrationWindowBoundIsPrefixSafe", { testCalibrationWindowBoundIsPrefixSafe() }),
+        ("CalibrationGapRestartsTheDeltaBaseline", { testCalibrationGapRestartsTheDeltaBaseline() }),
         ("CalibrationSchemaMigrationAndUniqueness", { testCalibrationSchemaMigrationAndUniqueness() }),
         ("CalibrationStepChangeAlertFiresOnceOnReferenceSeries", { testCalibrationStepChangeAlertFiresOnceOnReferenceSeries() }),
         ("CalibrationStepChangeAlertIgnoresSubThresholdMove", { testCalibrationStepChangeAlertIgnoresSubThresholdMove() }),
@@ -10131,6 +10133,113 @@ enum SelfTest {
         }
     }
 
+    /// The one lookup behind `CodexBinary.resolve`,
+    /// `LoomAccountsCheck.resolveBinary`, `CodexQuotaContainer.resolveDocker`
+    /// and `AccountSyncRemote.resolveSSHBinary` (#462): the rules no wrapper
+    /// pinned on its own, then each wrapper's wiring. A synthetic `widget`
+    /// tool keeps every shared-lookup answer independent of what the build
+    /// host has installed.
+    private static func testHelperBinaryResolution() {
+        withSelfTestTempDir("helper-bin") { dir in
+            do {
+                let stubBody = "#!/bin/sh\nexit 0\n"
+                let home = dir.appendingPathComponent("home").path
+                let toolsBin = (home as NSString).appendingPathComponent("tools/bin")
+                let pathBin = (home as NSString).appendingPathComponent("pathbin")
+                let onPath = (home as NSString).appendingPathComponent("on-path")
+                for directory in [toolsBin, pathBin, onPath] {
+                    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+                }
+                let inTools = try writeStub(in: URL(fileURLWithPath: toolsBin), name: "widget", body: stubBody)
+                let inPathBin = try writeStub(in: URL(fileURLWithPath: pathBin), name: "widget", body: stubBody)
+                let inOnPath = try writeStub(in: URL(fileURLWithPath: onPath), name: "widget", body: stubBody)
+                func lookup(_ environment: [String: String], fallbacks: [String] = []) -> String? {
+                    SubprocessIO.resolve(
+                        "widget", overrideName: "WIDGET_BIN", fallbackDirectories: fallbacks, environment: environment)
+                }
+
+                // A `~/` directory is resolved against the supplied HOME. No
+                // copy of the lookup pinned this before the four were folded.
+                expectEqual(lookup(["HOME": home], fallbacks: ["~/tools/bin"]), inTools,
+                            "a ~/ fallback resolves against the supplied HOME")
+                expectEqual(lookup([:], fallbacks: ["~/tools/bin"]), nil,
+                            "a ~/ fallback is skipped when HOME is unset")
+                expectEqual(lookup(["HOME": "  "], fallbacks: ["~/tools/bin"]), nil,
+                            "a ~/ fallback is skipped when HOME is blank")
+                expectEqual(lookup(["HOME": home], fallbacks: ["", "/nowhere", "~/pathbin", "~/tools/bin"]), inPathBin,
+                            "fallbacks are probed in list order and an empty entry is skipped")
+
+                expectEqual(lookup(["HOME": home, "PATH": onPath], fallbacks: ["~/tools/bin"]), inOnPath,
+                            "a PATH hit is preferred over a fallback hit")
+                expectEqual(lookup(["HOME": home, "PATH": "~/pathbin"], fallbacks: ["~/tools/bin"]), inPathBin,
+                            "a ~/ PATH entry resolves against HOME and precedes the fallbacks")
+
+                let overrideKey = "LLM_MONITOR_WIDGET_BIN"
+                expectEqual(
+                    lookup([overrideKey: inTools, "PATH": onPath], fallbacks: ["~/pathbin"]), inTools,
+                    "the override wins over PATH and the fallbacks")
+                expectEqual(lookup([overrideKey: "  \(inPathBin)  "]), inPathBin,
+                            "a padded override is trimmed and still wins")
+                expectEqual(lookup([overrideKey: "", "HOME": home], fallbacks: ["~/tools/bin"]), inTools,
+                            "an empty override counts as unset")
+                expectEqual(lookup([overrideKey: "   ", "HOME": home], fallbacks: ["~/tools/bin"]), inTools,
+                            "a blank override counts as unset")
+                expectEqual(lookup([overrideKey: dir.appendingPathComponent("absent").path, "PATH": onPath]), nil,
+                            "a broken override fails loudly rather than falling back to PATH")
+                expectEqual(lookup(["CLAUDE_MONITOR_WIDGET_BIN": inPathBin]), nil,
+                            "the pre-rename CLAUDE_MONITOR_ prefix is ignored (#210)")
+
+                // Each wrapper hands the lookup its own name, override key and
+                // fallback list. What the per-tool checks pinned for one or
+                // two of them holds for all four; each answer is decided
+                // before the tool's absolute fallbacks are reached, so the
+                // build host's own installs cannot change it.
+                let wrappers: [(name: String, overrideKey: String, resolve: @MainActor ([String: String]) -> String?)] = [
+                    ("codex", CodexBinary.overrideEnvKey, { CodexBinary.resolve(environment: $0) }),
+                    ("loom-daemon", LoomAccountsCheck.overrideEnvKey, { LoomAccountsCheck.resolveBinary(environment: $0) }),
+                    ("docker", CodexQuotaContainer.overrideEnvKey, { CodexQuotaContainer.resolveDocker(environment: $0) }),
+                    ("ssh", AccountSyncRemote.sshOverrideEnvKey, { AccountSyncRemote.resolveSSHBinary(environment: $0) }),
+                ]
+                for wrapper in wrappers {
+                    let stub = try writeStub(in: dir, name: wrapper.name, body: stubBody)
+                    let plain = dir.appendingPathComponent("plain-\(wrapper.name)").path
+                    try FileManager.default.createDirectory(atPath: plain, withIntermediateDirectories: true)
+                    let notExecutable = (plain as NSString).appendingPathComponent(wrapper.name)
+                    try Data("not executable".utf8).write(to: URL(fileURLWithPath: notExecutable))
+
+                    expectEqual(wrapper.resolve(["PATH": dir.path]), stub,
+                                "\(wrapper.name): a PATH entry resolves to an absolute path")
+                    expect(wrapper.resolve(["PATH": plain]) != notExecutable,
+                           "\(wrapper.name): a present-but-not-executable file is not a usable candidate")
+                    expectEqual(wrapper.resolve([wrapper.overrideKey: stub, "PATH": "/nowhere"]), stub,
+                                "\(wrapper.name): the override constant wins over PATH")
+                    expectEqual(
+                        wrapper.resolve([wrapper.overrideKey: dir.appendingPathComponent("absent").path, "PATH": dir.path]),
+                        nil, "\(wrapper.name): a broken override never falls back to PATH")
+                }
+
+                // A production fallback list that leads with `~/`, so no
+                // absolute entry can answer first.
+                let localBin = (home as NSString).appendingPathComponent(".local/bin")
+                try FileManager.default.createDirectory(atPath: localBin, withIntermediateDirectories: true)
+                let daemon = try writeStub(in: URL(fileURLWithPath: localBin), name: "loom-daemon", body: stubBody)
+                expectEqual(LoomAccountsCheck.resolveBinary(environment: ["HOME": home]), daemon,
+                            "loom-daemon: its own fallback list resolves ~/.local/bin against HOME")
+
+                // The one behaviour the fold changed (#462): the ssh copy had
+                // no `~/` handling, so a literal `~/` PATH entry was tried as
+                // a relative path. It now follows the rule the other three
+                // always had.
+                let ssh = try writeStub(in: URL(fileURLWithPath: pathBin), name: "ssh", body: stubBody)
+                expectEqual(AccountSyncRemote.resolveSSHBinary(environment: ["PATH": "~/pathbin", "HOME": home]), ssh,
+                            "ssh: a ~/ PATH entry resolves against HOME, as for the other three tools")
+            } catch {
+                checks += 1
+                failures.append("helper binary resolution test threw: \(error)")
+            }
+        }
+    }
+
     /// `codex provision <label>` (#133) collapses home-create + login +
     /// register into one command. The interactive `codex login --device-auth`
     /// step itself has nothing to unit-test offline, but the argument
@@ -13112,6 +13221,91 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("calibration ISO-shape ordering test threw: \(error)")
+            }
+        }
+    }
+
+    /// A positive delta counts only against a predecessor from the same or the
+    /// immediately preceding UTC day: the window's seed-day rule, applied to
+    /// every day of the series instead of only its first (#452).
+    ///
+    /// Before, the predecessor was the account's previous row wherever it fell,
+    /// so the day an account returned from a multi-day gap absorbed the whole
+    /// gap's accumulation — and the answer depended on the window requested.
+    /// 20% on 12-12, then 80% and 83% on 12-16, read as 3 points in a one-day
+    /// recompute (the 20% row sits outside the seed lookback) and as 63 points
+    /// in a 14-day one (80 − 20, then 83 − 80).
+    ///
+    /// The other two accounts pin what the rule must keep counting: a pair
+    /// straddling midnight is adjacent days, so its delta still counts, and a
+    /// reset followed by fresh consumption still accumulates.
+    private static func testCalibrationGapRestartsTheDeltaBaseline() {
+        withSelfTestTempDir("calibration-gap") { dir in
+            do {
+                let fixture = try calibrationFixture(dir, accounts: 3)
+
+                // 20% on 12-12, nothing on 12-13…12-15, then 80% and 83% on
+                // 12-16. The returning reading is the new baseline.
+                try insertUsageRow(fixture.db, account: "acct-0",
+                                    at: calibrationISO(day: "2026-12-12", secondsIntoDay: 9_000), weekly: 20)
+                try insertUsageRow(fixture.db, account: "acct-0",
+                                    at: calibrationISO(day: "2026-12-16", secondsIntoDay: 9_000), weekly: 80)
+                try insertUsageRow(fixture.db, account: "acct-0",
+                                    at: calibrationISO(day: "2026-12-16", secondsIntoDay: 11_000), weekly: 83)
+
+                // One adjacent-day pair spanning midnight: 23:50 on 12-09,
+                // 00:10 on 12-10.
+                try insertUsageRow(fixture.db, account: "acct-1",
+                                    at: calibrationISO(day: "2026-12-09", secondsIntoDay: 86_200), weekly: 10)
+                try insertUsageRow(fixture.db, account: "acct-1",
+                                    at: calibrationISO(day: "2026-12-10", secondsIntoDay: 600), weekly: 14)
+
+                // A reset, then fresh consumption, on 12-08 — the poller's
+                // three-row reset sequence, as in the tie-break test above.
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 36_000), weekly: 95)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 36_300), weekly: 97)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 39_599), weekly: 97,
+                                    synthetic: true)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 39_600), weekly: 0,
+                                    synthetic: true)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 39_600), weekly: 2)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 43_200), weekly: 5)
+
+                let now = UsageRecord.parseISO("2026-12-16T12:00:00Z") ?? Date()
+                for days in [1, 14] {
+                    try QuotaCalibration.recompute(dbPath: fixture.path, days: days, now: now)
+                    let rows = try QuotaCalibration.loadSeries(dbPath: fixture.path, days: days, now: now)
+                    let label = "\(days)-day window"
+                    let returned = rows.filter { $0.day == "2026-12-16" }
+                    expectEqual(returned.count, 2, "\(label): 12-16 has one pool row and one account row")
+                    let pool = returned.first { $0.scope == .pool }
+                    expectEqual(pool?.pointsConsumed, 3.0,
+                                 "\(label): the returning day contributes 83 - 80 = 3 points to the pool")
+                    expectEqual(pool?.accountsReporting, 1, "\(label): the returning account is reporting")
+                    let account = returned.first { $0.scope == .account }
+                    expectEqual(account?.accountId, "acct-0", "\(label): only the returning account has a row")
+                    expectEqual(account?.pointsConsumed, 3.0,
+                                 "\(label): the returning day contributes 3 points to the account")
+
+                    guard days == 14 else { continue }
+                    let byDay = Dictionary(uniqueKeysWithValues:
+                        rows.filter { $0.scope == .pool }.map { ($0.day, $0) })
+                    expectEqual(byDay["2026-12-08"]?.pointsConsumed, 7.0,
+                                "a reset followed by fresh consumption still accumulates: (97 - 95) + (2 - 0) + (5 - 2)")
+                    expectEqual(byDay["2026-12-10"]?.pointsConsumed, 4.0,
+                                "an adjacent-day pair spanning midnight still counts: 14 - 10")
+                    expectEqual(byDay["2026-12-12"]?.pointsConsumed, 0.0,
+                                "the day before the gap reports without consuming: 20 is its first reading")
+                }
+            } catch {
+                checks += 1
+                failures.append("calibration gap test threw: \(error)")
             }
         }
     }
