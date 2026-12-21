@@ -1600,6 +1600,11 @@ summed) or `account`:
   spike. `weekly_all_percent` is integer-valued on a real host, so **one weekly
   point is the measurement quantum** — which is why a per-point ratio only
   makes sense over a day or more, never over a single poll sample.
+- **A delta only counts against a reading from the same or the previous UTC
+  day.** An account that stops reporting for longer restarts from its first
+  reading after the gap: that day still counts it in `accounts_reporting`, but
+  the gap's accumulation is never booked to the day it came back. A day's
+  points therefore come out the same whatever `--days` window recomputed them.
 - **The account denominator moves.** Accounts get added, retired, or simply
   fail to poll, so a bare pool total is not comparable across days. Every pool
   row carries `accounts_reporting` and `points_per_account` alongside the raw
