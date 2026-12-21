@@ -199,6 +199,7 @@ enum SelfTest {
         ("CalibrationExportFormats", { testCalibrationExportFormats() }),
         ("CalibrationDayBoundariesAreUTC", { testCalibrationDayBoundariesAreUTC() }),
         ("CalibrationWindowBoundIsPrefixSafe", { testCalibrationWindowBoundIsPrefixSafe() }),
+        ("CalibrationGapRestartsTheDeltaBaseline", { testCalibrationGapRestartsTheDeltaBaseline() }),
         ("CalibrationSchemaMigrationAndUniqueness", { testCalibrationSchemaMigrationAndUniqueness() }),
         ("CalibrationStepChangeAlertFiresOnceOnReferenceSeries", { testCalibrationStepChangeAlertFiresOnceOnReferenceSeries() }),
         ("CalibrationStepChangeAlertIgnoresSubThresholdMove", { testCalibrationStepChangeAlertIgnoresSubThresholdMove() }),
@@ -13218,6 +13219,91 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("calibration ISO-shape ordering test threw: \(error)")
+            }
+        }
+    }
+
+    /// A positive delta counts only against a predecessor from the same or the
+    /// immediately preceding UTC day: the window's seed-day rule, applied to
+    /// every day of the series instead of only its first (#452).
+    ///
+    /// Before, the predecessor was the account's previous row wherever it fell,
+    /// so the day an account returned from a multi-day gap absorbed the whole
+    /// gap's accumulation — and the answer depended on the window requested.
+    /// 20% on 12-12, then 80% and 83% on 12-16, read as 3 points in a one-day
+    /// recompute (the 20% row sits outside the seed lookback) and as 63 points
+    /// in a 14-day one (80 − 20, then 83 − 80).
+    ///
+    /// The other two accounts pin what the rule must keep counting: a pair
+    /// straddling midnight is adjacent days, so its delta still counts, and a
+    /// reset followed by fresh consumption still accumulates.
+    private static func testCalibrationGapRestartsTheDeltaBaseline() {
+        withSelfTestTempDir("calibration-gap") { dir in
+            do {
+                let fixture = try calibrationFixture(dir, accounts: 3)
+
+                // 20% on 12-12, nothing on 12-13…12-15, then 80% and 83% on
+                // 12-16. The returning reading is the new baseline.
+                try insertUsageRow(fixture.db, account: "acct-0",
+                                    at: calibrationISO(day: "2026-12-12", secondsIntoDay: 9_000), weekly: 20)
+                try insertUsageRow(fixture.db, account: "acct-0",
+                                    at: calibrationISO(day: "2026-12-16", secondsIntoDay: 9_000), weekly: 80)
+                try insertUsageRow(fixture.db, account: "acct-0",
+                                    at: calibrationISO(day: "2026-12-16", secondsIntoDay: 11_000), weekly: 83)
+
+                // One adjacent-day pair spanning midnight: 23:50 on 12-09,
+                // 00:10 on 12-10.
+                try insertUsageRow(fixture.db, account: "acct-1",
+                                    at: calibrationISO(day: "2026-12-09", secondsIntoDay: 86_200), weekly: 10)
+                try insertUsageRow(fixture.db, account: "acct-1",
+                                    at: calibrationISO(day: "2026-12-10", secondsIntoDay: 600), weekly: 14)
+
+                // A reset, then fresh consumption, on 12-08 — the poller's
+                // three-row reset sequence, as in the tie-break test above.
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 36_000), weekly: 95)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 36_300), weekly: 97)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 39_599), weekly: 97,
+                                    synthetic: true)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 39_600), weekly: 0,
+                                    synthetic: true)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 39_600), weekly: 2)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 43_200), weekly: 5)
+
+                let now = UsageRecord.parseISO("2026-12-16T12:00:00Z") ?? Date()
+                for days in [1, 14] {
+                    try QuotaCalibration.recompute(dbPath: fixture.path, days: days, now: now)
+                    let rows = try QuotaCalibration.loadSeries(dbPath: fixture.path, days: days, now: now)
+                    let label = "\(days)-day window"
+                    let returned = rows.filter { $0.day == "2026-12-16" }
+                    expectEqual(returned.count, 2, "\(label): 12-16 has one pool row and one account row")
+                    let pool = returned.first { $0.scope == .pool }
+                    expectEqual(pool?.pointsConsumed, 3.0,
+                                 "\(label): the returning day contributes 83 - 80 = 3 points to the pool")
+                    expectEqual(pool?.accountsReporting, 1, "\(label): the returning account is reporting")
+                    let account = returned.first { $0.scope == .account }
+                    expectEqual(account?.accountId, "acct-0", "\(label): only the returning account has a row")
+                    expectEqual(account?.pointsConsumed, 3.0,
+                                 "\(label): the returning day contributes 3 points to the account")
+
+                    guard days == 14 else { continue }
+                    let byDay = Dictionary(uniqueKeysWithValues:
+                        rows.filter { $0.scope == .pool }.map { ($0.day, $0) })
+                    expectEqual(byDay["2026-12-08"]?.pointsConsumed, 7.0,
+                                "a reset followed by fresh consumption still accumulates: (97 - 95) + (2 - 0) + (5 - 2)")
+                    expectEqual(byDay["2026-12-10"]?.pointsConsumed, 4.0,
+                                "an adjacent-day pair spanning midnight still counts: 14 - 10")
+                    expectEqual(byDay["2026-12-12"]?.pointsConsumed, 0.0,
+                                "the day before the gap reports without consuming: 20 is its first reading")
+                }
+            } catch {
+                checks += 1
+                failures.append("calibration gap test threw: \(error)")
             }
         }
     }
