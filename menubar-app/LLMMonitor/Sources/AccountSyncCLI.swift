@@ -252,6 +252,11 @@ enum AccountSyncCLI {
 
     // MARK: - list (#297)
 
+    private struct ListEntry {
+        let poolInput: PoolAccountInput
+        let claudeResets: ClaudeResetCredits.Reading?
+    }
+
     /// Read-only per-provider pool summary: one table per provider, each with
     /// the same usable/exhausted/next-reset tally the macOS popover's provider
     /// tabs show (`ProviderPoolSummary`). Status comes from
@@ -304,27 +309,30 @@ enum AccountSyncCLI {
             CLIArgs.fail("Could not open '\(dbPath)': \(error.localizedDescription)")
         }
 
-        // Status (and only status) comes from `RankingExporter.statusReading`
-        // — exactly what `ranking.json` exports — so "usable" means the same
-        // thing on both surfaces. The usage figures and reset credits both
-        // come from `store.latestUsage`'s own row (#305), so one advice call
-        // never mixes two `usage_history` rows.
-        let inputs = store.accounts.map { account -> PoolAccountInput in
-            PoolAccountInput(
-                account: account,
-                usage: store.latestUsage[account.id],
-                status: RankingExporter.statusReading(db: db, accountId: account.id, provider: account.provider).status
+        let entries = store.accounts.map { account in
+            let reading = RankingExporter.statusReading(db: db, accountId: account.id, provider: account.provider)
+            let usage = store.latestUsage[account.id]
+            // Keep a polled row's usage and credits together. Before the first
+            // poll, the exporter already has the independent Claude observation.
+            let claudeResets = if let usage {
+                usage.claudeResets
+            } else {
+                account.provider == .anthropic ? reading.claudeResets : nil
+            }
+            return ListEntry(
+                poolInput: PoolAccountInput(account: account, usage: usage, status: reading.status),
+                claudeResets: claudeResets
             )
         }
 
         var providers = AccountProvider.allCases.filter { provider in
-            inputs.contains { $0.account.provider == provider }
+            entries.contains { $0.poolInput.account.provider == provider }
         }
         if let filter = providerFilter {
             providers = providers.filter { $0 == filter }
         }
         if asJSON {
-            printListJSON(inputs.filter { providers.contains($0.account.provider) })
+            printListJSON(entries.filter { providers.contains($0.poolInput.account.provider) })
             exit(0)
         }
         guard !providers.isEmpty else {
@@ -337,13 +345,13 @@ enum AccountSyncCLI {
         }
 
         for provider in providers {
-            let rows = inputs.filter { $0.account.provider == provider }
-            let tally = ProviderPoolSummary.tally(rows)
+            let rows = entries.filter { $0.poolInput.account.provider == provider }
+            let tally = ProviderPoolSummary.tally(rows.map(\.poolInput))
             print("")
             print("\(provider.displayName) — \(ProviderPoolSummary.summaryLine(tally)) (\(tally.total) configured)")
             print("  " + pad("ACCOUNT", 26) + pad("SCOPE", 10) + pad("STATUS", 13) + pad("HEADROOM", 9) + pad("NEXT RESET", 27) + "RESET ADVICE")
-            for input in rows {
-                print("  " + listRow(input, poolTally: tally))
+            for entry in rows {
+                print("  " + listRow(entry, poolTally: tally))
             }
         }
         print("")
@@ -353,39 +361,42 @@ enum AccountSyncCLI {
     /// `accounts list --json` (#285, #338): one object per account with its
     /// scope and reset state. `reset_credits` is omitted when unknown, never
     /// zeroed; the `resets` line is the same shared wording the table prints.
-    private static func printListJSON(_ inputs: [PoolAccountInput]) {
+    private static func printListJSON(_ entries: [ListEntry]) {
         let now = Date()
-        let tallies = ProviderPoolSummary.tallyByProvider(inputs)
+        let tallies = ProviderPoolSummary.tallyByProvider(entries.map(\.poolInput))
         var out: [[String: Any]] = []
-        for input in inputs {
+        for entry in entries {
+            let input = entry.poolInput
             var obj: [String: Any] = [
                 "account": input.account.displayName,
                 "provider": input.account.provider.rawValue,
                 "scope": input.account.scope.rawValue,
             ]
-            if let usage = input.usage {
-                let r = ResetAdvisor.resets(for: usage, now: now)
-                var credits: [String: Any] = [:]
-                if let c = r.count { credits["available_count"] = c }
-                if let u = r.usableNow { credits["usable_now"] = u }
-                if let e = r.endsAt { credits["ends_at"] = ISO8601DateFormatter().string(from: e) }
-                if let claude = usage.claudeResets {
-                    credits["observed_at"] = ISO8601DateFormatter().string(from: claude.observedAt)
-                    if ClaudeResetCredits.isStale(claude, now: now) { credits["stale"] = true }
-                    credits["grants"] = claude.grants.map { g -> [String: Any] in
-                        var d: [String: Any] = [:]
-                        if let v = g.type { d["type"] = v }
-                        if let v = g.resetsLeft { d["resets_left"] = v }
-                        if let v = g.endsAt { d["ends_at"] = v }
-                        return d
-                    }
+            let r = ResetAdvisor.resets(
+                claudeResets: entry.claudeResets, codexCredits: input.usage?.resetCredits, now: now
+            )
+            var credits: [String: Any] = [:]
+            if let c = r.count { credits["available_count"] = c }
+            if let u = r.usableNow { credits["usable_now"] = u }
+            if let e = r.endsAt { credits["ends_at"] = ISO8601DateFormatter().string(from: e) }
+            if let claude = entry.claudeResets {
+                credits["observed_at"] = ISO8601DateFormatter().string(from: claude.observedAt)
+                if ClaudeResetCredits.isStale(claude, now: now) { credits["stale"] = true }
+                credits["grants"] = claude.grants.map { g -> [String: Any] in
+                    var d: [String: Any] = [:]
+                    if let v = g.type { d["type"] = v }
+                    if let v = g.resetsLeft { d["resets_left"] = v }
+                    if let v = g.endsAt { d["ends_at"] = v }
+                    return d
                 }
-                if !credits.isEmpty { obj["reset_credits"] = credits }
+            }
+            if !credits.isEmpty { obj["reset_credits"] = credits }
+            if let usage = input.usage {
                 obj["resets"] = ResetAdvisor.displayLine(
                     record: usage, poolTally: tallies[input.account.provider], now: now
                 ) ?? ResetAdvisor.State.none.jsonKey
             } else {
-                obj["resets"] = "resets: unknown"
+                obj["resets"] = ClaudeResetCredits.summaryLine(entry.claudeResets, now: now)
             }
             out.append(obj)
         }
@@ -413,17 +424,19 @@ enum AccountSyncCLI {
     /// readings are named for what they are rather than passing silently as
     /// their last exported status.
     private static func listRow(
-        _ input: PoolAccountInput,
+        _ entry: ListEntry,
         poolTally: ProviderPoolSummary.Tally
     ) -> String {
+        let input = entry.poolInput
         let identity = pad(input.account.displayName, 26) + pad(input.account.scope.rawValue, 10)
         if input.account.isAbsent {
             return identity + pad(CodexCLI.absentLabel, 13) + pad("—", 9)
                 + pad("—", 27) + "—"
         }
         guard let usage = input.usage else {
+            let resets = entry.claudeResets.map { ClaudeResetCredits.summaryLine($0) } ?? "—"
             return identity + pad("no reading", 13) + pad("—", 9)
-                + pad("—", 27) + "—"
+                + pad("—", 27) + resets
         }
         let stale = AccountFreshness.isStale(lastUpdated: usage.timestamp, pollInterval: 600)
         let status = stale ? "stale" : (input.status ?? "unknown")
