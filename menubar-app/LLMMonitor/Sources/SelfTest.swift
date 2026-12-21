@@ -1798,10 +1798,20 @@ enum SelfTest {
     /// is alive, and when the launcher fails it must restore the previous
     /// bundle, relaunch it, record why, and drop the pending record. Runs
     /// the real script body under `/bin/sh` with a controllable launcher.
+    /// Each bundle carries a `marker` file naming its version, so which
+    /// version ended up installed is read back rather than assumed.
     private static func testUpdateHandoffScript() {
         struct Layout {
             let installed: String, backup: String, failure: String, pending: String, log: String, confirm: String
             let token = "abcd1234"
+            /// The version the installed bundle and the backup are marked with.
+            let newVersion = "9.9.9", previousVersion = "9.9.8"
+            /// The record the install wrote before anything moved.
+            var record: UpdateHandoff.Pending {
+                UpdateHandoff.Pending(installedPath: installed, token: token, expectedVersion: newVersion)
+            }
+            /// The directory both bundles sit in.
+            var directory: URL { URL(fileURLWithPath: installed).deletingLastPathComponent() }
         }
         func withLayout(launcherExit: Int, confirms: Bool = true, _ body: (Layout, String) throws -> Void) {
             withSelfTestTempDir("handoff") { dir in
@@ -1814,13 +1824,11 @@ enum SelfTest {
                         pending: dir.appendingPathComponent("pending.json").path,
                         log: dir.appendingPathComponent("launches.log").path,
                         confirm: dir.appendingPathComponent(UpdateHandoff.confirmFileName).path)
-                    for (path, marker) in [(layout.installed, "new"), (layout.backup, "old")] {
+                    for (path, version) in [(layout.installed, layout.newVersion), (layout.backup, layout.previousVersion)] {
                         try fm.createDirectory(atPath: path, withIntermediateDirectories: true)
-                        try Data(marker.utf8).write(to: URL(fileURLWithPath: path + "/marker"))
+                        try Data(version.utf8).write(to: URL(fileURLWithPath: path + "/marker"))
                     }
-                    try UpdateHandoff.writePending(
-                        UpdateHandoff.Pending(installedPath: layout.installed, token: layout.token,
-                                              expectedVersion: "9.9.9"), to: layout.pending)
+                    try UpdateHandoff.writePending(layout.record, to: layout.pending)
                     let launcher = try writeStub(in: dir, name: "launcher", body: """
                         #!/bin/sh
                         echo "$1" >> '\(layout.log)'
@@ -1840,12 +1848,23 @@ enum SelfTest {
             (FileManager.default.contents(atPath: layout.log).flatMap { String(data: $0, encoding: .utf8) } ?? "")
                 .split(separator: "\n").map(String.init)
         }
-        func run(_ layout: Layout, _ launcher: String, pid: String, polls: String) throws -> Int32 {
-            let result = try AccountSyncRemote.runProcess(
-                executable: "/bin/sh",
-                arguments: ["-c", UpdateHandoff.relaunchScript, "handoff", pid, layout.installed, layout.backup,
-                            layout.failure, launcher, polls, "0.05", layout.pending, layout.confirm, layout.token],
-                timeout: 30)
+        /// A rollback sets the installed bundle aside until the backup has
+        /// taken its place; nothing of that copy may remain afterwards.
+        func setAsideLeftovers(_ layout: Layout) -> [String] {
+            (try? FileManager.default.contentsOfDirectory(atPath: layout.directory.path))?
+                .filter { $0.contains(".unconfirmed-") } ?? ["<unreadable>"]
+        }
+        /// Run the real helper. `pathPrefix` is put ahead of `PATH` for the
+        /// script, which is how a scenario substitutes a failing tool.
+        func run(_ layout: Layout, _ launcher: String, pid: String, polls: String,
+                 pathPrefix: String? = nil) throws -> Int32 {
+            let arguments = [pid, layout.installed, layout.backup, layout.failure, launcher, polls, "0.05",
+                             layout.pending, layout.confirm, layout.token]
+            let words = pathPrefix.map { prefix in
+                ["-c", "PATH=\"$1:$PATH\"; shift; exec /bin/sh -c \"$0\" handoff \"$@\"",
+                 UpdateHandoff.relaunchScript, prefix] + arguments
+            } ?? ["-c", UpdateHandoff.relaunchScript, "handoff"] + arguments
+            let result = try AccountSyncRemote.runProcess(executable: "/bin/sh", arguments: words, timeout: 30)
             expect(!result.timedOut, "the handoff script finishes")
             return result.status
         }
@@ -1858,15 +1877,23 @@ enum SelfTest {
         }()
 
         // 1. Old process gone, launch succeeds: new bundle stays, backup kept
-        //    for the new app to confirm, nothing recorded as failed.
+        //    for the new app to confirm, nothing recorded as failed. The new
+        //    app's startup then confirms and releases the backup.
         withLayout(launcherExit: 0) { layout, launcher in
             let status = try run(layout, launcher, pid: exitedPid, polls: "5")
             expectEqual(status, 0, "a clean handoff exits 0")
             expectEqual(launches(layout), [layout.installed], "the new bundle is launched exactly once")
-            expectEqual(marker(layout.installed), "new", "the new bundle stays installed")
+            expectEqual(marker(layout.installed), layout.newVersion, "the new bundle stays installed")
             expect(FileManager.default.fileExists(atPath: layout.backup), "the backup waits for the new app to confirm")
             expect(!FileManager.default.fileExists(atPath: layout.failure), "no failure recorded")
             expect(UpdateHandoff.readPending(at: layout.pending) != nil, "the pending record stays until confirmation")
+            expectEqual(
+                UpdateHandoff.confirmAndReleaseBackup(
+                    layout.record, pendingPath: layout.pending, confirmPath: layout.confirm),
+                .released, "the confirmed install releases its backup")
+            expectEqual(marker(layout.installed), layout.newVersion, "releasing the backup leaves the new bundle installed")
+            expect(!FileManager.default.fileExists(atPath: layout.backup), "the released backup is gone")
+            expect(UpdateHandoff.readPending(at: layout.pending) == nil, "the record is dropped with the backup")
         }
 
         // 2. Old process still alive after the poll budget: nothing launches,
@@ -1875,8 +1902,9 @@ enum SelfTest {
             let status = try run(layout, launcher, pid: String(getpid()), polls: "3")
             expectEqual(status, 1, "a never-exiting parent fails the handoff")
             expectEqual(launches(layout), [], "the launcher is never reached while the old process lives")
-            expectEqual(marker(layout.installed), "old", "the previous bundle is restored at the installed path")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the previous bundle is restored at the installed path")
             expect(!FileManager.default.fileExists(atPath: layout.backup), "the backup was moved back")
+            expect(setAsideLeftovers(layout).isEmpty, "the rolled-back bundle is removed once the previous one is back")
             expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
                         "the running app did not quit, so the update was rolled back",
                         "the rollback reason is recorded")
@@ -1888,8 +1916,9 @@ enum SelfTest {
         withLayout(launcherExit: 1) { layout, launcher in
             let status = try run(layout, launcher, pid: exitedPid, polls: "5")
             expectEqual(status, 1, "a failed launch fails the handoff")
-            expectEqual(marker(layout.installed), "old", "the previous bundle is restored after a failed launch")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the previous bundle is restored after a failed launch")
             expect(!FileManager.default.fileExists(atPath: layout.backup), "the backup was moved back")
+            expect(setAsideLeftovers(layout).isEmpty, "the rolled-back bundle is removed once the previous one is back")
             expectEqual(launches(layout), [layout.installed, layout.installed],
                         "the new bundle is tried, then the restored previous bundle is relaunched")
             expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
@@ -1903,7 +1932,7 @@ enum SelfTest {
         withLayout(launcherExit: 0, confirms: false) { layout, launcher in
             let status = try run(layout, launcher, pid: exitedPid, polls: "4")
             expectEqual(status, 1, "an unconfirmed launch fails the handoff")
-            expectEqual(marker(layout.installed), "old", "the previous bundle is restored when startup is never confirmed")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the previous bundle is restored when startup is never confirmed")
             expect(!FileManager.default.fileExists(atPath: layout.backup), "the backup was moved back")
             expectEqual(launches(layout), [layout.installed, layout.installed],
                         "the unconfirmed bundle is tried, then the previous bundle is relaunched")
@@ -1915,7 +1944,7 @@ enum SelfTest {
 
         // 5. A confirmation carrying another install's token does not count.
         withLayout(launcherExit: 0, confirms: false) { layout, _ in
-            let stub = try writeStub(in: URL(fileURLWithPath: layout.installed).deletingLastPathComponent(), name: "wrong-token-launcher", body: """
+            let stub = try writeStub(in: layout.directory, name: "wrong-token-launcher", body: """
                 #!/bin/sh
                 echo "$1" >> '\(layout.log)'
                 printf '%s' 'ffffffff' > '\(layout.confirm)'
@@ -1923,17 +1952,92 @@ enum SelfTest {
                 """)
             let status = try run(layout, stub, pid: exitedPid, polls: "4")
             expectEqual(status, 1, "another install's confirmation does not satisfy the helper")
-            expectEqual(marker(layout.installed), "old", "the previous bundle is restored")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the previous bundle is restored")
         }
 
-        // 6. A restore that cannot happen keeps the pending record that names
-        //    the backup.
+        // 6. A rollback with no backup to restore from: the installed bundle
+        //    stays recoverable, the failure is reported, and the record that
+        //    names the missing backup survives until the installed version
+        //    releases it at its next launch.
         withLayout(launcherExit: 1) { layout, launcher in
             try FileManager.default.removeItem(atPath: layout.backup)
             let status = try run(layout, launcher, pid: exitedPid, polls: "3")
             expectEqual(status, 1, "an unrestorable launch failure still fails the handoff")
+            expectEqual(marker(layout.installed), layout.newVersion,
+                        "the installed bundle stays in place when there is no backup to restore")
+            expectEqual(launches(layout), [layout.installed], "nothing is relaunched when no previous bundle exists")
+            expect(setAsideLeftovers(layout).isEmpty, "the installed bundle is returned, not left set aside")
+            expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                        "the updated app could not be launched and the previous version could not be restored; the updated version is still installed",
+                        "the failed rollback is reported")
             expect(UpdateHandoff.readPending(at: layout.pending) != nil,
                    "the record survives when the backup could not be moved back")
+            expectEqual(
+                UpdateHandoff.confirmAndReleaseBackup(
+                    layout.record, pendingPath: layout.pending, confirmPath: layout.confirm),
+                .released, "a record whose backup is already gone is released at the next launch")
+            expect(UpdateHandoff.readPending(at: layout.pending) == nil, "the released record is dropped")
+        }
+
+        // 7. A backup that exists but cannot be moved back (a stubbed `mv`
+        //    refuses that one move): the installed bundle is set aside first
+        //    and returned when the backup cannot take its place, so the
+        //    updated version stays recoverable, the backup stays, and the
+        //    failure is reported.
+        withLayout(launcherExit: 1) { layout, launcher in
+            let bin = layout.directory.appendingPathComponent("stub-bin", isDirectory: true)
+            try FileManager.default.createDirectory(atPath: bin.path, withIntermediateDirectories: true)
+            _ = try writeStub(in: bin, name: "mv", body: """
+                #!/bin/sh
+                if [ "$1" = '\(layout.backup)' ]; then exit 1; fi
+                for real in /bin/mv /usr/bin/mv; do
+                  [ -x "$real" ] && exec "$real" "$@"
+                done
+                exit 127
+                """)
+            let status = try run(layout, launcher, pid: exitedPid, polls: "3", pathPrefix: bin.path)
+            expectEqual(status, 1, "a backup that cannot be moved back still fails the handoff")
+            expectEqual(marker(layout.installed), layout.newVersion,
+                        "the installed bundle stays in place when the backup cannot be moved back")
+            expectEqual(marker(layout.backup), layout.previousVersion, "the unmovable backup is left where it was")
+            expectEqual(launches(layout), [layout.installed], "nothing is relaunched while no previous bundle is installed")
+            expect(setAsideLeftovers(layout).isEmpty, "the installed bundle is returned, not left set aside")
+            expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                        "the updated app could not be launched and the previous version could not be restored; the updated version is still installed",
+                        "the failed rollback is reported")
+            expect(UpdateHandoff.readPending(at: layout.pending) != nil,
+                   "the record survives when the backup could not be moved back")
+        }
+
+        // 8. The new app reaches startup but cannot write its confirmation
+        //    (the confirmation path is taken by a directory). The backup and
+        //    the record stay, so the helper, which never sees the token, can
+        //    still put the previous version back.
+        withLayout(launcherExit: 0, confirms: false) { layout, launcher in
+            try FileManager.default.createDirectory(atPath: layout.confirm, withIntermediateDirectories: true)
+            try Data("occupied".utf8).write(to: URL(fileURLWithPath: layout.confirm + "/occupied"))
+            expectEqual(
+                UpdateHandoff.confirmAndReleaseBackup(
+                    layout.record, pendingPath: layout.pending, confirmPath: layout.confirm),
+                .confirmationFailed, "a confirmation that cannot be written is reported")
+            expect(FileManager.default.fileExists(atPath: layout.backup),
+                   "the backup stays when the confirmation could not be written")
+            expectEqual(UpdateHandoff.readPending(at: layout.pending), layout.record,
+                        "the record stays when the confirmation could not be written")
+            expect(FileManager.default.fileExists(atPath: layout.confirm + "/occupied"),
+                   "a failed confirmation write leaves the path as it found it")
+            let status = try run(layout, launcher, pid: exitedPid, polls: "4")
+            expectEqual(status, 1, "an install that cannot confirm fails the handoff")
+            expectEqual(marker(layout.installed), layout.previousVersion,
+                        "the helper restores the previous version after a failed confirmation")
+            expect(!FileManager.default.fileExists(atPath: layout.backup), "the backup was moved back")
+            expectEqual(launches(layout), [layout.installed, layout.installed],
+                        "the unconfirmed bundle is tried, then the previous bundle is relaunched")
+            expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                        "the updated app did not finish starting; the previous version was restored",
+                        "the missing confirmation is recorded")
+            expect(UpdateHandoff.readPending(at: layout.pending) == nil, "the pending record is dropped")
+            expect(setAsideLeftovers(layout).isEmpty, "the rolled-back bundle is removed once the previous one is back")
         }
     }
 

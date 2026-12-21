@@ -26,6 +26,16 @@ import Foundation
 ///    helper now waits (bounded) for the new app to confirm it reached
 ///    startup, by writing this install's token to `update-confirmed`; with
 ///    no confirmation it restores and relaunches the previous bundle.
+///
+/// A fourth, found before the first release (#450): both ends of that
+/// confirmation could leave no bundle at all. The new app's startup dropped
+/// the backup and the pending record whether or not its confirmation was
+/// written, and the helper's rollback deleted the installed bundle before it
+/// knew the backup could take its place. Now the startup releases the backup
+/// only after the confirmation is written (`confirmAndReleaseBackup`), and
+/// the rollback sets the installed bundle aside and returns it if the backup
+/// cannot replace it, so completing or rolling back an update always leaves
+/// one bundle in place.
 enum UpdateHandoff {
 
     static let pendingFileName = "update-pending.json"
@@ -114,6 +124,43 @@ enum UpdateHandoff {
         try Data(token.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 
+    // MARK: Startup release
+
+    /// How the new install's startup left its recovery backup (#450).
+    enum Settlement: Equatable {
+        /// Confirmed, and the backup and its record are gone.
+        case released
+        /// Confirmed, but the backup could not be removed: the record stays
+        /// so the next launch retries instead of orphaning the backup.
+        case backupKept
+        /// The confirmation could not be written. Nothing else was touched:
+        /// the backup and its record stay for the helper's rollback.
+        case confirmationFailed
+    }
+
+    /// The startup side of the handoff, run by the install a pending record
+    /// names once it reaches startup: write this transaction's confirmation,
+    /// and only when that write succeeded release the backup and drop the
+    /// record. The helper restores the previous version *from that backup*
+    /// when it never sees the confirmation, so a backup released after a
+    /// failed write left it nothing to put back in place of the bundle it
+    /// removed.
+    static func confirmAndReleaseBackup(
+        _ pending: Pending, pendingPath: String, confirmPath: String
+    ) -> Settlement {
+        do {
+            try writeConfirmation(token: pending.token, to: confirmPath)
+        } catch {
+            return .confirmationFailed
+        }
+        let fm = FileManager.default
+        guard let backup = pending.backupPath,
+              !fm.fileExists(atPath: backup) || (try? fm.removeItem(atPath: backup)) != nil
+        else { return .backupKept }
+        clearPending(at: pendingPath)
+        return .released
+    }
+
     // MARK: Failure file
 
     /// Read-and-remove the failure the helper recorded, if any. One line,
@@ -145,11 +192,26 @@ enum UpdateHandoff {
     /// restored and relaunched, exit 1). Every failure writes one line to
     /// `$4`. The pending record is dropped only when the backup it names has
     /// been moved back into place: an unrestored backup keeps its record.
+    ///
+    /// A rollback removes the installed bundle only after the backup has
+    /// taken its place (#450). `restore` first moves the installed bundle
+    /// aside, then moves the backup into the vacated path, and only then
+    /// removes the set-aside copy; when the backup cannot take its place
+    /// (it is gone, or cannot be moved) the set-aside copy is moved back, so
+    /// the updated bundle stays installed and recoverable. The set-aside
+    /// path is derived from `$2` and `${10}` beside the backup and is unique
+    /// per transaction.
     static let relaunchScript = """
         pid=$1; installed=$2; backup=$3; failure=$4; launcher=$5
         max=$6; delay=$7; pending=$8; confirm=$9; token=${10}
+        setaside="${installed%/*}/.${installed##*/}.unconfirmed-$token"
         restore() {
-          rm -rf "$installed" && mv "$backup" "$installed"
+          mv "$installed" "$setaside" || return 1
+          if ! mv "$backup" "$installed"; then
+            mv "$setaside" "$installed"
+            return 1
+          fi
+          rm -rf "$setaside"
         }
         polls=0
         while kill -0 "$pid" 2>/dev/null; do
@@ -159,7 +221,7 @@ enum UpdateHandoff {
               printf '%s\n' 'the running app did not quit, so the update was rolled back' > "$failure"
               rm -f "$pending"
             else
-              printf '%s\n' 'the running app did not quit and the previous version could not be restored; the backup is beside the installed app' > "$failure"
+              printf '%s\n' 'the running app did not quit and the previous version could not be restored; the updated version is still installed' > "$failure"
             fi
             exit 1
           fi
@@ -187,7 +249,7 @@ enum UpdateHandoff {
           rm -f "$pending"
           "$launcher" "$installed"
         else
-          printf '%s and the previous version could not be restored; the backup is beside the installed app\n' "$why" > "$failure"
+          printf '%s and the previous version could not be restored; the updated version is still installed\n' "$why" > "$failure"
         fi
         exit 1
         """

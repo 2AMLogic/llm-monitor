@@ -488,11 +488,13 @@ final class AppUpdater {
     }
 
     /// Post-update cleanup at GUI launch: drop any staging directory a
-    /// failed or crashed attempt left in the data directory, remove the
+    /// failed or crashed attempt left in the data directory, release the
     /// previous-version backup **only if this process is the confirmed new
     /// install** (`UpdateHandoff.backupToRemove`: running at the installed
-    /// path, at the expected version), and return the failure the relaunch
-    /// helper recorded, if any, so the caller can show it.
+    /// path, at the expected version) *and* its startup confirmation was
+    /// written (`UpdateHandoff.confirmAndReleaseBackup`), and return the
+    /// failure the relaunch helper recorded, if any, so the caller can show
+    /// it.
     @discardableResult
     static func cleanUpAfterUpdate() -> String? {
         let fm = FileManager.default
@@ -501,17 +503,28 @@ final class AppUpdater {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return failure }
         let pendingPath = AppPaths.path(UpdateHandoff.pendingFileName)
         if let pending = UpdateHandoff.readPending(at: pendingPath),
-           let backup = UpdateHandoff.backupToRemove(
+           UpdateHandoff.backupToRemove(
                pending: pending,
                runningBundlePath: Bundle.main.bundleURL.path,
-               runningVersion: AppVersion.current) {
-            // Tell the helper this install started, then drop the backup.
-            // A failed deletion keeps the record so the next launch retries
-            // instead of orphaning the backup.
-            try? UpdateHandoff.writeConfirmation(
-                token: pending.token, to: AppPaths.path(UpdateHandoff.confirmFileName))
-            if !fm.fileExists(atPath: backup) || (try? fm.removeItem(atPath: backup)) != nil {
-                UpdateHandoff.clearPending(at: pendingPath)
+               runningVersion: AppVersion.current) != nil {
+            // Tell the helper this install started, then drop the backup. A
+            // confirmation that could not be written keeps the backup and
+            // the record, so the helper can still roll back (#450); a failed
+            // deletion keeps the record so the next launch retries instead
+            // of orphaning the backup.
+            switch UpdateHandoff.confirmAndReleaseBackup(
+                pending, pendingPath: pendingPath,
+                confirmPath: AppPaths.path(UpdateHandoff.confirmFileName)) {
+            case .released:
+                break
+            case .backupKept:
+                flog.warning(
+                    "self-update confirmed, but the previous version's backup could not be removed; the next launch retries",
+                    category: "Update")
+            case .confirmationFailed:
+                flog.warning(
+                    "self-update: the startup confirmation could not be written, so the recovery backup and its record stay for the relaunch helper to roll back",
+                    category: "Update")
             }
         }
         return failure
