@@ -1813,6 +1813,7 @@ enum SelfTest {
             }
             /// The directory both bundles sit in.
             var directory: URL { URL(fileURLWithPath: installed).deletingLastPathComponent() }
+            var setAside: String { directory.appendingPathComponent(".LLMMonitor.app.unconfirmed-\(token)").path }
         }
         func withLayout(launcherExit: Int, confirms: Bool = true, _ body: (Layout, String) throws -> Void) {
             withSelfTestTempDir("handoff") { dir in
@@ -1849,8 +1850,7 @@ enum SelfTest {
             (FileManager.default.contents(atPath: layout.log).flatMap { String(data: $0, encoding: .utf8) } ?? "")
                 .split(separator: "\n").map(String.init)
         }
-        /// A rollback sets the installed bundle aside until the backup has
-        /// taken its place; nothing of that copy may remain afterwards.
+        /// Entries left behind by a rollback that set the installed bundle aside.
         func setAsideLeftovers(_ layout: Layout) -> [String] {
             (try? FileManager.default.contentsOfDirectory(atPath: layout.directory.path))?
                 .filter { $0.contains(".unconfirmed-") } ?? ["<unreadable>"]
@@ -2039,6 +2039,60 @@ enum SelfTest {
                         "the missing confirmation is recorded")
             expect(UpdateHandoff.readPending(at: layout.pending) == nil, "the pending record is dropped")
             expect(setAsideLeftovers(layout).isEmpty, "the rolled-back bundle is removed once the previous one is back")
+        }
+
+        // 9. Only the backup remains when rollback begins.
+        withLayout(launcherExit: 1) { layout, launcher in
+            try FileManager.default.removeItem(atPath: layout.installed)
+            let status = try run(layout, launcher, pid: exitedPid, polls: "1")
+            expectEqual(status, 1, "the original launch failed")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the backup fills the empty installed path")
+            expectEqual(launches(layout), [layout.installed, layout.installed], "the restored app is relaunched")
+            expect(UpdateHandoff.readPending(at: layout.pending) == nil, "restoring the only bundle clears the record")
+            expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                        "the updated app could not be launched; the previous version was restored",
+                        "the diagnostic records the successful restore")
+        }
+
+        // 10. Both renames work, but removing the set-aside bundle fails.
+        withLayout(launcherExit: 1) { layout, launcher in
+            _ = try writeStub(in: layout.directory, name: "rm", body: """
+                #!/bin/sh
+                if [ "$2" = '\(layout.setAside)' ]; then exit 1; fi
+                exec /bin/rm "$@"
+                """)
+            let status = try run(layout, launcher, pid: exitedPid, polls: "1", pathPrefix: layout.directory.path)
+            expectEqual(status, 1, "the original launch failed")
+            expectEqual(marker(layout.setAside), layout.newVersion, "the cleanup failure left the set-aside copy")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the previous version is installed")
+            expectEqual(launches(layout), [layout.installed, layout.installed], "cleanup failure permits relaunch")
+            expect(UpdateHandoff.readPending(at: layout.pending) == nil, "the completed restore clears the record")
+            expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                        "the updated app could not be launched; the previous version was restored",
+                        "cleanup failure does not mask restoration")
+        }
+
+        // 11. The backup is missing and the set-aside copy cannot be moved back.
+        // Both rollback callers must report where the updated version survived.
+        for pid in [exitedPid, String(getpid())] {
+            withLayout(launcherExit: 1) { layout, launcher in
+                try FileManager.default.removeItem(atPath: layout.backup)
+                _ = try writeStub(in: layout.directory, name: "mv", body: """
+                    #!/bin/sh
+                    if [ "$1" = '\(layout.setAside)' ]; then exit 1; fi
+                    exec /bin/mv "$@"
+                    """)
+                let status = try run(layout, launcher, pid: pid, polls: "1", pathPrefix: layout.directory.path)
+                expectEqual(status, 1, "the rollback failed")
+                expect(!FileManager.default.fileExists(atPath: layout.installed), "the installed path is empty")
+                expectEqual(marker(layout.setAside), layout.newVersion, "the set-aside copy remains recoverable")
+                expectEqual(UpdateHandoff.readPending(at: layout.pending), layout.record, "a failed restore keeps the record")
+                expectEqual(launches(layout), pid == exitedPid ? [layout.installed] : [], "no relaunch after failed restore")
+                let reason = pid == exitedPid ? "the updated app could not be launched" : "the running app did not quit"
+                expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                            "\(reason) and the previous version could not be restored; the updated version can be recovered at \(layout.setAside)",
+                            "the diagnostic names the surviving bundle")
+            }
         }
     }
 

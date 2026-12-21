@@ -33,9 +33,8 @@ import Foundation
 /// written, and the helper's rollback deleted the installed bundle before it
 /// knew the backup could take its place. Now the startup releases the backup
 /// only after the confirmation is written (`confirmAndReleaseBackup`), and
-/// the rollback sets the installed bundle aside and returns it if the backup
-/// cannot replace it, so completing or rolling back an update always leaves
-/// one bundle in place.
+/// the rollback keeps the updated bundle recoverable until the previous
+/// version is back in place.
 enum UpdateHandoff {
 
     static let pendingFileName = "update-pending.json"
@@ -193,25 +192,35 @@ enum UpdateHandoff {
     /// `$4`. The pending record is dropped only when the backup it names has
     /// been moved back into place: an unrestored backup keeps its record.
     ///
-    /// A rollback removes the installed bundle only after the backup has
-    /// taken its place (#450). `restore` first moves the installed bundle
-    /// aside, then moves the backup into the vacated path, and only then
-    /// removes the set-aside copy; when the backup cannot take its place
-    /// (it is gone, or cannot be moved) the set-aside copy is moved back, so
-    /// the updated bundle stays installed and recoverable. The set-aside
-    /// path is derived from `$2` and `${10}` beside the backup and is unique
-    /// per transaction.
+    /// Rollback sets an existing install aside and restores the backup to
+    /// the installed path. Removing the set-aside copy is best-effort once
+    /// the restore succeeds. If neither copy can be moved back, the failure
+    /// message identifies the remaining recovery path (#450).
     static let relaunchScript = """
         pid=$1; installed=$2; backup=$3; failure=$4; launcher=$5
         max=$6; delay=$7; pending=$8; confirm=$9; token=${10}
         setaside="${installed%/*}/.${installed##*/}.unconfirmed-$token"
         restore() {
-          mv "$installed" "$setaside" || return 1
-          if ! mv "$backup" "$installed"; then
-            mv "$setaside" "$installed"
-            return 1
+          recovery='the updated version is still installed'
+          if [ -e "$installed" ]; then
+            [ ! -e "$setaside" ] || return 1
+            mv "$installed" "$setaside" || return 1
           fi
-          rm -rf "$setaside"
+          if mv "$backup" "$installed"; then
+            rm -rf "$setaside"
+            return 0
+          fi
+          if [ -d "$setaside" ]; then
+            mv "$setaside" "$installed" || recovery="the updated version can be recovered at $setaside"
+          elif [ -d "$backup" ]; then
+            recovery="the previous version can be recovered at $backup"
+          else
+            recovery="no bundle was found at $installed or $backup"
+          fi
+          return 1
+        }
+        report_restore_failure() {
+          printf '%s and the previous version could not be restored; %s\n' "$1" "$recovery" > "$failure"
         }
         polls=0
         while kill -0 "$pid" 2>/dev/null; do
@@ -221,7 +230,7 @@ enum UpdateHandoff {
               printf '%s\n' 'the running app did not quit, so the update was rolled back' > "$failure"
               rm -f "$pending"
             else
-              printf '%s\n' 'the running app did not quit and the previous version could not be restored; the updated version is still installed' > "$failure"
+              report_restore_failure 'the running app did not quit'
             fi
             exit 1
           fi
@@ -249,7 +258,7 @@ enum UpdateHandoff {
           rm -f "$pending"
           "$launcher" "$installed"
         else
-          printf '%s and the previous version could not be restored; the updated version is still installed\n' "$why" > "$failure"
+          report_restore_failure "$why"
         fi
         exit 1
         """
