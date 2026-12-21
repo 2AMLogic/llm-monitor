@@ -14,6 +14,28 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ### 2026-12-21
 
+- **PR #470**: fix: reject non-finite --min-points values in calibrate CLI
+- **PR #448**: fix: list imported Claude resets before the first usage poll
+- **PR #466**: fix: restart the calibration delta baseline after a reading gap
+- **PR #467**: refactor: fold four helper-binary resolvers into one shared lookup
+- **PR #465**: fix: install the Linux daemon without sudo in a fresh home
+- **PR #464**: fix: keep an app bundle installed when an update cannot be confirmed
+- **PR #456**: fix: stamp usage-free transcripts so bounded token sync advances
+- **PR #453**: fix: reject a pasted reset grant list with non-object elements
+- **PR #449**: fix(accounts): return an empty JSON array when listing finds no matches
+- **PR #444**: fix: route Loom live check and peer fetch through runCapturing
+- **PR #445**: fix: evaluate Claude reset advice per grant
+- **Issue #469** (closed): calibrate --min-points inf fails the JSON export via the echoed threshold
+- **Issue #439** (closed): Show imported Claude reset balances in accounts list before the first usage poll
+- **Issue #452** (closed): Count quota points consistently across gaps in daily readings
+- **Issue #462** (closed): Fold the four helper-binary resolvers (codex, loom-daemon, docker, ssh) into one shared lookup
+- **Issue #459** (closed): Install the Linux daemon in a fresh home without invoking sudo
+- **Issue #450** (closed): Keep a recoverable app bundle when update confirmation fails
+- **Issue #441** (closed): Let bounded token sync advance past unchanged transcripts with no usage
+- **Issue #443** (closed): Preserve the previous reset balance when a pasted grant list is malformed
+- **Issue #440** (closed): Return an empty JSON array when accounts list finds no matches
+- **Issue #433** (closed): Route LoomAccountsCheck.run and CodexPeerReadings.run through SubprocessIO.runCapturing (two hand-copied loops missed the #358 Linux fix)
+- **Issue #438** (closed): Evaluate Claude reset expiry advice per grant
 - **PR #436**: refactor: remove uncalled deactivateCredential and two dead accessors
 - **Issue #432** (closed): Remove three uncalled declarations: OAuthPoller.deactivateCredential, SubprocessIO.sigpipeIsIgnored, QuotaCalibration.DailyRow.rawTokens
 
