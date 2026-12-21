@@ -5798,9 +5798,22 @@ enum SelfTest {
                     ]) == nil,
                     "an override that does not resolve fails loudly rather than silently using PATH"
                 )
-                expect(
-                    LoomAccountsCheck.resolveBinary(environment: ["PATH": "/nowhere", "HOME": "/nowhere"]) == nil,
-                    "a host with no loom-daemon has no live check — the snapshot path is the fallback"
+                // Every lookup location is this test's own: no override, a PATH
+                // that holds nothing, and a temp-only fallback list. The
+                // production list names /usr/local/bin and /usr/bin, so a host
+                // with loom-daemon installed there decided this answer (#468).
+                let emptyBin = dir.appendingPathComponent("empty-bin").path
+                try FileManager.default.createDirectory(atPath: emptyBin, withIntermediateDirectories: true)
+                let noDaemonOnPath = ["PATH": emptyBin, "HOME": dir.path]
+                expectEqual(
+                    LoomAccountsCheck.resolveBinary(
+                        environment: noDaemonOnPath, fallbackDirectories: ["~/.local/bin", emptyBin, dir.path]),
+                    stub, "a supplied fallback list is probed after PATH, in order"
+                )
+                expectEqual(
+                    LoomAccountsCheck.resolveBinary(
+                        environment: noDaemonOnPath, fallbackDirectories: ["~/.local/bin", emptyBin]),
+                    nil, "a host with no loom-daemon has no live check — the snapshot path is the fallback"
                 )
 
                 // The daemon shells out to the container runtime by name, so the
