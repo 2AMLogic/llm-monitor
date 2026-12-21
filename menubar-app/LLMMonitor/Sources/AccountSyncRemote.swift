@@ -185,27 +185,17 @@ enum AccountSyncRemote {
     static let sshOverrideEnvKey = "LLM_MONITOR_SSH_BIN"
 
     /// First executable `ssh` among: the override, each `PATH` entry, then the
-    /// absolute locations ssh ships in. Mirrors `CodexBinary.resolve` — a
+    /// absolute locations ssh ships in, all through `SubprocessIO.resolve`. A
     /// Finder-launched bundle inherits launchd's minimal `PATH`, and while
     /// `push`/`pull` are CLI-only today, resolving an absolute path costs
     /// nothing and removes the class of bug outright.
     static func resolveSSHBinary(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        fileManager: FileManager = .default
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
-        if let override = AppPaths.environment("SSH_BIN", in: environment)?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
-            // A broken override is a configuration mistake worth failing on,
-            // not something to paper over with PATH.
-            return fileManager.isExecutableFile(atPath: override) ? override : nil
-        }
-        let pathDirs = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
-        for directory in pathDirs + ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
-            guard !directory.isEmpty else { continue }
-            let candidate = (directory as NSString).appendingPathComponent("ssh")
-            if fileManager.isExecutableFile(atPath: candidate) { return candidate }
-        }
-        return nil
+        SubprocessIO.resolve(
+            "ssh", overrideName: "SSH_BIN",
+            fallbackDirectories: ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"],
+            environment: environment)
     }
 
     // MARK: - Subprocess timeout
