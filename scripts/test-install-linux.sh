@@ -163,7 +163,7 @@ run_install() {
 }
 
 run_install_expect_fail() {
-    if HOME="$test_home" PATH="$fixture/stubs:$PATH" bash "$installer" --binary "$fixture/candidate" > "$fixture/output" 2>&1; then
+    if HOME="$test_home" PATH="$fixture/stubs:$PATH" bash "$installer" --binary "$fixture/candidate" "$@" > "$fixture/output" 2>&1; then
         echo "Expected installer to fail, but it succeeded:" >&2
         cat "$fixture/output" >&2
         exit 1
@@ -179,6 +179,17 @@ run_install
 grep -Fq 'skipping reinstall' "$fixture/output"
 grep -Fq 'Nothing changed this run' "$fixture/output"
 test ! -e "$test_home/sudo.log"
+
+# A prefix the user cannot create still goes through sudo (root bypasses the
+# permission check, so the decision cannot be exercised as root).
+if [[ "$(id -u)" != 0 ]]; then
+    mkdir "$fixture/protected"
+    chmod 555 "$fixture/protected"
+    run_install_expect_fail --prefix "$fixture/protected/opt"
+    grep -Fxq "mkdir -p $fixture/protected/opt/bin" "$test_home/sudo.log"
+    test ! -e "$fixture/protected/opt"
+    chmod 755 "$fixture/protected"
+fi
 
 # An older executable can have the same version and still require replacement.
 build_candidate "build-1"
