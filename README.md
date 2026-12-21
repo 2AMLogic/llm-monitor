@@ -790,7 +790,10 @@ page makes, with one extra query parameter (undocumented; observed
 
 The app never calls either endpoint and never spends a reset. Paste a saved
 body in by hand: `llm-monitor claude resets import --account <id|email> body.json`
-(or `-` for stdin). Only the grant fields above are stored. `accounts list`
+(or `-` for stdin). Only the grant fields above are stored. A body whose
+`grants` array holds anything other than objects is refused with the offending
+element named, and the previous reading is kept; an empty `grants` array is a
+real reading of zero. `accounts list`
 (`--json` too), `ranking.json` (`reset_credits`/`reset_advice`) and the popover
 show the count, scope and expiry with the paste's age, labelled stale when
 old; an account with no import reads `resets: unknown`.
@@ -860,7 +863,7 @@ against `/v1/messages`.
 ┌──────────────────────────────────────────────────────────────────────────┐
 │  SQLite — ~/.llm-monitor/usage.db                                     │
 │    accounts │ oauth_credentials │ usage_history │ settings               │
-│    token_sessions │ token_usage  (transcript token counters)             │
+│    token_sessions │ token_usage │ token_scan_stamps (transcript ingest)  │
 │    (accounts.provider / oauth_credentials.provider tag the upstream)     │
 └────────────────────────────────┬─────────────────────────────────────────┘
                                  │ read by
@@ -1412,12 +1415,16 @@ and file contents; the importer decodes only counters, so nothing else can
 reach the database or `debug.log`.
 
 **Incremental by design.** A fleet host can hold 10⁵ transcripts. A file is
-opened only when its mtime is newer than the stamp recorded for it
-(`token_sessions.last_import_ts`), so a re-run over an unchanged tree reads
-nothing. Each run opens at most 2000 files, newest first, and reports how many
-it deferred; re-run (or pass `--all`) to drain a backlog. Imports are
-idempotent — `token_usage.message_uuid` is UNIQUE, so re-importing a file that
-grew by one record inserts exactly that one record.
+opened only when its mtime is newer than the stamp recorded for it, so a
+re-run over an unchanged tree reads nothing. Each successful read records the
+observed mtime in `transcript_import_stamps` under a digest of the source path.
+Two files can share a redacted project path and session basename and still be
+imported independently. A user-only or empty transcript also gets a stamp, so a
+budgeted run can advance past it to older spend. Each run opens at most 2000 files,
+newest first, and reports how many it deferred; re-run (or pass `--all`) to
+drain a backlog. Imports are idempotent — `token_usage.message_uuid` is
+UNIQUE, so re-importing a file that grew by one record inserts exactly that
+one record.
 
 **Attribution is deliberately absent.** `inferred_account_id` is left NULL.
 Transcripts carry no account identity at all, and the pre-v2.0 importer's

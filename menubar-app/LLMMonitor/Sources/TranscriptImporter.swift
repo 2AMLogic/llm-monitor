@@ -20,7 +20,12 @@ import Foundation
 ///   skipping them drops real spend. Sidechain records count too.
 /// * **The scan is incremental.** A full re-read every poll is not viable
 ///   against a tree with ~10^5 transcripts. A file is opened only when its
-///   mtime is newer than the stamp recorded for it.
+///   mtime is newer than the stamp recorded for it. A transcript that was
+///   read successfully and carried no usage-bearing record records its stamp
+///   in `token_scan_stamps` (#441) rather than `token_sessions`, which stays
+///   reserved for transcripts with usage; without that stamp the same empty
+///   file would take a per-run budget slot on every run, and a budgeted run
+///   could never advance past it to the older spend behind it.
 /// * **`inferred_account_id` stays NULL.** The old "whichever account was
 ///   polled most recently before the session started" inference is close to
 ///   uniform noise with ~20 staggered accounts, and transcripts carry no
@@ -94,7 +99,9 @@ enum TranscriptImporter {
     /// gets logged and printed.
     ///
     /// `filesRead` is the incrementality signal: a second run over an
-    /// unchanged tree must report `filesScanned > 0, filesRead == 0`.
+    /// unchanged tree must report `filesScanned > 0, filesRead == 0` — for
+    /// a tree of usage-free transcripts as much as for one with spend, since
+    /// a successful read of either records a stamp (#441).
     struct ImportStats: Sendable, Equatable {
         /// Transcript files found in the tree (stat'd, not opened).
         var filesScanned = 0
@@ -108,6 +115,9 @@ enum TranscriptImporter {
         var filesFailed = 0
         /// `token_sessions` rows inserted or updated.
         var sessionsWritten = 0
+        /// `token_scan_stamps` rows inserted or updated (#441): files read
+        /// successfully that carried no usage-bearing record.
+        var usageFreeStampsWritten = 0
         /// `token_usage` rows actually inserted (the UNIQUE constraint on
         /// `message_uuid` swallows re-imports, so this is *new* rows only).
         var messagesImported = 0
@@ -121,6 +131,7 @@ enum TranscriptImporter {
                 + (filesDeferred > 0 ? ", deferred \(filesDeferred)" : "")
                 + (filesFailed > 0 ? ", failed \(filesFailed)" : "")
                 + ", \(sessionsWritten) session(s), \(messagesImported) new message(s) of \(messagesSeen) seen"
+                + (usageFreeStampsWritten > 0 ? ", \(usageFreeStampsWritten) usage-free file(s) stamped" : "")
         }
     }
 
@@ -194,7 +205,9 @@ enum TranscriptImporter {
             candidates = Array(candidates.prefix(fileBudget))
         }
 
-        // 4. Read and write, in bounded transactions.
+        // 4. Read and write, in bounded transactions. A file that could not be
+        //    opened never reaches a batch, so it records no stamp and the next
+        //    run retries it.
         var batch: [ParsedFile] = []
         batch.reserveCapacity(filesPerTransaction)
         for candidate in candidates {
@@ -204,10 +217,6 @@ enum TranscriptImporter {
             }
             stats.filesRead += 1
             stats.messagesSeen += parsed.messages.count
-            // A file with no usage-bearing record (a transcript that is all
-            // user turns, or an empty file) gets no session row — matching the
-            // legacy importer, which required a first-message timestamp.
-            guard !parsed.messages.isEmpty else { continue }
             batch.append(parsed)
             if batch.count >= filesPerTransaction {
                 try commit(batch, to: db, stats: &stats)
@@ -292,31 +301,37 @@ enum TranscriptImporter {
 
     private static func loadStamps(_ db: Connection, candidates: [Candidate]) throws -> [Data: TimeInterval] {
         var stamps: [Data: TimeInterval] = [:]
-        lazy var bySession = Dictionary(grouping: candidates, by: \.sessionKey)
-        let stmt = try db.prepare("""
-            SELECT f.path_digest, f.modified, s.session_id, s.project_path, s.parent_session_id, s.last_import_ts
-            FROM token_sessions s LEFT JOIN transcript_import_stamps f ON f.session_id = s.session_id
-            """)
-        for row in stmt {
+        for row in try db.prepare("SELECT path_digest, modified FROM transcript_import_stamps") {
             if let digest = row[0] as? Data, let modified = row[1] as? Double {
                 stamps[digest] = modified
-                continue
             }
-            // A pre-upgrade row has no digest. Its "~" meant this account's
-            // home. Honor it only for a unique candidate at the original
-            // top-level or subagent location. Re-read ambiguous or relocated
-            // files, and refresh project paths that still contain a username.
-            guard let key = row[2] as? String, let files = bySession[key], files.count == 1,
-                  let file = files.first, let project = row[3] as? String, project == file.projectPath,
-                  let imported = UsageRecord.parseISO(row[5] as? String) else { continue }
+        }
+
+        // Pre-upgrade rows from both kinds of successful read have no digest.
+        // Their "~" meant this account's home. Honor the newest stamp only for
+        // a unique candidate at the original top-level or subagent location.
+        let legacy = try db.prepare("""
+            SELECT session_id, project_path, parent_session_id, last_import_ts FROM (
+                SELECT session_id, project_path, parent_session_id, last_import_ts FROM token_sessions
+                UNION ALL
+                SELECT session_id, project_path, NULL, last_import_ts FROM token_scan_stamps
+            ) AS old
+            WHERE NOT EXISTS (SELECT 1 FROM transcript_import_stamps f WHERE f.session_id = old.session_id)
+            """)
+        lazy var bySession = Dictionary(grouping: candidates, by: \.sessionKey)
+        for row in legacy {
+            guard let key = row[0] as? String, let files = bySession[key], files.count == 1,
+                  let file = files.first, let project = row[1] as? String, project == file.projectPath,
+                  let imported = UsageRecord.parseISO(row[3] as? String) else { continue }
             var directory = URL(fileURLWithPath: (project as NSString).expandingTildeInPath)
-            if let parent = row[4] as? String {
+            if let parent = row[2] as? String {
                 directory.appendPathComponent(parent)
                 directory.appendPathComponent("subagents")
             }
             let legacyPath = directory.appendingPathComponent(key + ".jsonl").standardizedFileURL.path
             if legacyPath == file.url.standardizedFileURL.path {
-                stamps[file.pathDigest] = imported.timeIntervalSince1970 + legacyMtimeTolerance
+                let covered = imported.timeIntervalSince1970 + legacyMtimeTolerance
+                stamps[file.pathDigest] = max(stamps[file.pathDigest] ?? covered, covered)
             }
         }
         return stamps
@@ -448,7 +463,9 @@ enum TranscriptImporter {
 
         guard let firstTimestamp = first, let lastTimestamp = last else {
             // No usage-bearing record: still a successful read (so the caller
-            // counts it as read, not failed) with nothing to write.
+            // counts it as read, not failed) with nothing to put in
+            // `token_sessions` — the caller records a scan stamp for the
+            // file instead (#441).
             return ParsedFile(
                 candidate: candidate, parentSessionId: nil, messages: [],
                 firstTimestamp: "", lastTimestamp: "",
@@ -472,13 +489,23 @@ enum TranscriptImporter {
     // MARK: - Writing
 
     /// Writes one batch inside a single transaction, rolling back as a unit on
-    /// failure — the shape `UsageStore.mergeAccountRow` established.
+    /// failure — the shape `UsageStore.mergeAccountRow` established. A file
+    /// with usage gets its `token_sessions` row; one read successfully with
+    /// none gets only a scan stamp (#441), so `token_sessions` stays reserved
+    /// for transcripts with usage while the empty file's read still counts.
     private static func commit(_ batch: [ParsedFile], to db: Connection, stats: inout ImportStats) throws {
         var sessionsWritten = 0
+        var usageFreeStampsWritten = 0
         var messagesImported = 0
         do {
             try db.execute("BEGIN")
 
+            let upsertScanStamp = try db.prepare("""
+                INSERT INTO token_scan_stamps (session_id, project_path, last_import_ts)
+                VALUES (?, ?, ?)
+                ON CONFLICT(session_id, project_path) DO UPDATE SET
+                    last_import_ts = excluded.last_import_ts
+            """)
             let upsertSession = try db.prepare("""
                 INSERT INTO token_sessions (
                     session_id, project_path, first_message_ts, last_message_ts,
@@ -516,6 +543,20 @@ enum TranscriptImporter {
 
             for file in batch {
                 let key = file.candidate.sessionKey
+                // The stamp and the rows from this read commit or roll back together.
+                try runStatement(stampFile, [key, file.candidate.pathDigest, file.candidate.modified.timeIntervalSince1970])
+                // No usage-bearing record: a session row requires a
+                // first-message timestamp, so stamp the file instead.
+                guard !file.messages.isEmpty else {
+                    try runStatement(upsertScanStamp, [
+                        key,
+                        file.candidate.projectPath,
+                        isoString(file.candidate.modified)
+                    ])
+                    usageFreeStampsWritten += 1
+                    continue
+                }
+
                 let before = scalarCount(countMessages, key)
 
                 try runStatement(upsertSession, [
@@ -546,7 +587,6 @@ enum TranscriptImporter {
                     ])
                 }
                 messagesImported += max(0, scalarCount(countMessages, key) - before)
-                try runStatement(stampFile, [key, file.candidate.pathDigest, file.candidate.modified.timeIntervalSince1970])
             }
 
             try db.execute("COMMIT")
@@ -555,6 +595,7 @@ enum TranscriptImporter {
             throw ImportError.database("\(error)")
         }
         stats.sessionsWritten += sessionsWritten
+        stats.usageFreeStampsWritten += usageFreeStampsWritten
         stats.messagesImported += messagesImported
     }
 

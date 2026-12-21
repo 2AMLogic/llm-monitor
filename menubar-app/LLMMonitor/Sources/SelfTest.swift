@@ -182,6 +182,7 @@ enum SelfTest {
         ("TranscriptImportDistinguishesSources", { testTranscriptImportDistinguishesSources() }),
         ("TranscriptImportPersistsNoMessageContent", { testTranscriptImportPersistsNoMessageContent() }),
         ("TranscriptImportBudgetDefersRemainder", { testTranscriptImportBudgetDefersRemainder() }),
+        ("TranscriptImportBudgetAdvancesPastUsageFreeFiles", { testTranscriptImportBudgetAdvancesPastUsageFreeFiles() }),
         ("TranscriptImportMissingRootIsTyped", { testTranscriptImportMissingRootIsTyped() }),
         ("TranscriptPathRedaction", { testTranscriptPathRedaction() }),
         ("HomeRedactionSkipsRootHome", { testHomeRedactionSkipsRootHome() }),
@@ -8392,6 +8393,14 @@ enum SelfTest {
           {"id": "full-reset-2611", "type": "full", "resets_total": 1, "resets_left": 0,
            "ends_at": "2026-12-10T00:00:00Z", "usable_now": false}]}}
         """
+        // #443 (synthetic): `grants` elements that are not objects, and the
+        // explicit empty list that must keep meaning zero.
+        let stringGrantsBody = #"{"cedar_ember": {"grants": ["weekly"]}}"#
+        let mixedGrantsBody = """
+        {"cedar_ember": {"grants": [
+          {"id": "weekly-2611", "type": "weekly", "resets_left": 1, "usable_now": true}, "weekly"]}}
+        """
+        let emptyGrantsBody = #"{"cedar_ember": {"grants": []}}"#
         let now = ISO8601DateFormatter().date(from: "2026-11-19T00:00:00Z")!
         do {
             guard case .grants(let zero) = try ClaudeResetCredits.parse(Data(zeroBody.utf8)) else {
@@ -8497,6 +8506,41 @@ enum SelfTest {
             var threw = false
             do { _ = try ClaudeResetCredits.parse(Data("not json".utf8)) } catch { threw = true }
             expect(threw, "non-JSON input throws")
+
+            // #443: an element of `grants` that is not an object rejects the
+            // whole list. Skipping it would hand the import a shorter list, or
+            // `[]`, which reads as "0 resets held".
+            func malformedGrants(_ body: String) -> [ClaudeResetCredits.MalformedGrant]? {
+                do {
+                    _ = try ClaudeResetCredits.parse(Data(body.utf8))
+                } catch ClaudeResetCredits.ParseError.malformedGrants(let found) {
+                    return found
+                } catch {
+                    return nil
+                }
+                return nil
+            }
+            expectEqual(malformedGrants(stringGrantsBody), [.init(index: 0, kind: "a string")],
+                        "a grants array of strings is rejected")
+            expectEqual(malformedGrants(mixedGrantsBody), [.init(index: 1, kind: "a string")],
+                        "one string beside a valid grant rejects the whole list")
+            expectEqual(malformedGrants("{\"grants\": [7, {\"resets_left\": 1}, null, [\"weekly\"]]}"),
+                        [.init(index: 0, kind: "a number or boolean"), .init(index: 2, kind: "null"),
+                         .init(index: 3, kind: "an array")],
+                        "every malformed element is reported, in the bare-object form too")
+            let manyMalformed = (0..<7).map { ClaudeResetCredits.MalformedGrant(index: $0, kind: "a string") }
+            expectEqual(ClaudeResetCredits.describe(manyMalformed),
+                        "grants[0] is a string, grants[1] is a string, grants[2] is a string, "
+                            + "grants[3] is a string, grants[4] is a string (and 2 more)",
+                        "the diagnostic names each element and stays bounded")
+            // Still accepted: an explicitly empty list is a reading of zero, and
+            // a grant object may omit every optional field (unknown, not zero).
+            expectEqual(try ClaudeResetCredits.parse(Data(emptyGrantsBody.utf8)), .grants([]),
+                        "an explicit empty grants array still parses")
+            expectEqual(ClaudeResetCredits.resets(from: .init(grants: [], observedAt: now)).count, 0,
+                        "an empty grant list is zero resets")
+            expectEqual(try ClaudeResetCredits.parse(Data("{\"cedar_ember\": {\"grants\": [{}]}}".utf8)),
+                        .grants([.init()]), "a grant object with no fields still parses")
 
             // Staleness is labelled, never silent.
             let stale = ClaudeResetCredits.Reading(grants: held, observedAt: now.addingTimeInterval(-86400))
@@ -8689,6 +8733,92 @@ enum SelfTest {
                     expectEqual(explicitRun.status, 0, "an explicit ID selects the intended membership")
                     expectEqual(UsageStore.loadClaudeResets(db: legacyDB, accountId: "org-other")?.grants, held,
                                 "the reset reading is stored under the selected membership")
+
+                    // #443: a malformed grant list is refused whole. The stored
+                    // grants, their observation time and the exported balance
+                    // stay as the last good import left them.
+                    let guardDir = dir.appendingPathComponent("malformed")
+                    try FileManager.default.createDirectory(at: guardDir, withIntermediateDirectories: true)
+                    let guardDBPath = guardDir.appendingPathComponent("usage.db").path
+                    let guardStore = UsageStore(dbPath: guardDBPath)
+                    guardStore.ensureDatabase()
+                    let guardDB = try openDatabase(guardDBPath)
+                    try guardDB.run("""
+                        INSERT INTO accounts (id, account_name, email, plan, last_updated, sort_order, provider)
+                        VALUES ('org-guard', 'g@example.com', 'g@example.com', 'max', ?, 0, 'anthropic')
+                    """, stamp)
+                    try guardDB.run("""
+                        INSERT INTO oauth_credentials
+                            (account_id, label, source, provider, access_token, is_active, created_at, updated_at)
+                        VALUES ('org-guard', 'g@example.com', 'token', 'anthropic', 'tok-test', 1, ?, ?)
+                    """, stamp, stamp)
+                    // Two minutes back, so a wrongly stored import (stamped with
+                    // the current second) cannot match it by coincidence.
+                    try guardStore.saveClaudeResets(
+                        matching: "org-guard", grants: [.init(type: "weekly", resetsLeft: 2, usableNow: true)],
+                        observedAt: Date().addingTimeInterval(-120))
+                    let guardRanking = guardDir.appendingPathComponent("ranking.json")
+                    func storedReading() throws -> [String?] {
+                        for row in try guardDB.prepare(
+                            "SELECT observed_at, grants_json FROM claude_reset_readings WHERE account_id = 'org-guard'"
+                        ).bind() {
+                            return [row[0] as? String, row[1] as? String]
+                        }
+                        return []
+                    }
+                    func exportedCredits(_ url: URL) throws -> [String: Any]? {
+                        let root = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+                        return (root?["accounts"] as? [[String: Any]])?.first?["reset_credits"] as? [String: Any]
+                    }
+                    RankingExporter.exportNow(dbPath: guardDBPath, outputPath: guardRanking.path)
+                    let seededReading = try storedReading()
+                    let seededExport = try Data(contentsOf: guardRanking)
+                    let seededObservedAt = try exportedCredits(guardRanking)?["observed_at"] as? String
+                    expectEqual(seededReading.count, 2, "the seeded reading is stored")
+                    expectEqual(try exportedCredits(guardRanking)?["available_count"] as? Int, 2,
+                                "the seeded balance exports as 2")
+                    expect(seededObservedAt != nil, "the seeded export carries its observation time")
+
+                    let recheck = guardDir.appendingPathComponent("recheck.json")
+                    for (name, body, element) in [
+                        ("a grants array of strings", stringGrantsBody, "grants[0] is a string"),
+                        ("a string beside a valid grant", mixedGrantsBody, "grants[1] is a string"),
+                    ] {
+                        let run = try AccountSyncRemote.runProcess(
+                            executable: cli,
+                            arguments: ["claude", "resets", "import", "--account", "org-guard", "--db", guardDBPath, "-"],
+                            input: Data(body.utf8),
+                            timeout: 60
+                        )
+                        let diagnostic = String(decoding: run.stderr, as: UTF8.self)
+                        expect(run.status != 0, "\(name) exits non-zero (stderr: \(diagnostic))")
+                        expect(diagnostic.contains(element), "\(name) names the malformed element (stderr: \(diagnostic))")
+                        expect(!String(decoding: run.stdout, as: UTF8.self).contains("Stored"),
+                               "\(name) reports nothing as stored")
+                        expectEqual(try storedReading(), seededReading,
+                                    "\(name) preserves the stored grants and observation time")
+                        expectEqual(try Data(contentsOf: guardRanking), seededExport,
+                                    "\(name) leaves the exported ranking.json untouched")
+                        RankingExporter.exportNow(dbPath: guardDBPath, outputPath: recheck.path)
+                        expectEqual(try exportedCredits(recheck)?["available_count"] as? Int, 2,
+                                    "\(name) preserves the exported balance")
+                        expectEqual(try exportedCredits(recheck)?["observed_at"] as? String, seededObservedAt,
+                                    "\(name) preserves the exported observation time")
+                    }
+
+                    // An explicitly empty list is still a real reading of zero.
+                    let emptyRun = try AccountSyncRemote.runProcess(
+                        executable: cli,
+                        arguments: ["claude", "resets", "import", "--account", "org-guard", "--db", guardDBPath, "-"],
+                        input: Data(emptyGrantsBody.utf8),
+                        timeout: 60
+                    )
+                    expectEqual(emptyRun.status, 0,
+                                "an explicit empty grants array imports (stderr: \(String(decoding: emptyRun.stderr, as: UTF8.self)))")
+                    expectEqual(UsageStore.loadClaudeResets(db: guardDB, accountId: "org-guard")?.grants, [],
+                                "an explicit empty grants array replaces the reading with no grants")
+                    expectEqual(try exportedCredits(guardRanking)?["available_count"] as? Int, 0,
+                                "an explicit empty grants array exports a balance of 0")
                 }
             }
         } catch {
@@ -12191,6 +12321,17 @@ enum SelfTest {
                 expectEqual(try uuids(), ["message-a", "message-b", "message-c"], "all three sources contributed usage")
                 let last = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
                 expectEqual(last.filesSkipped, 3, "all three unchanged sources are now skipped")
+
+                let empty = root.appendingPathComponent("project-b/empty/pair.jsonl")
+                try writeTranscript(empty, lines: [], modified: mtime)
+                let emptySync = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(emptySync.usageFreeStampsWritten, 1, "a usage-free source records its own stamp")
+                let paired = root.appendingPathComponent("project-b/other/pair.jsonl")
+                let usage = assistantLine(uuid: "message-d", timestamp: "2026-09-17T10:00:00Z", sessionId: "pair")
+                try writeTranscript(paired, lines: [usage], modified: mtime)
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(try uuids(), ["message-a", "message-b", "message-c", "message-d"],
+                            "the usage-free stamp cannot hide another file with usage")
             } catch {
                 checks += 1
                 failures.append("transcript source identity test threw: \(error)")
@@ -12278,6 +12419,114 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("transcript budget test threw: \(error)")
+            }
+        }
+    }
+
+    /// A file read successfully with no usage-bearing record records a scan
+    /// stamp (#441). It gets no `token_sessions` row — that table stays
+    /// reserved for transcripts with usage — and before the stamp existed
+    /// every run therefore saw the file as unread. Newest-first under a
+    /// budget of one, the same user-only transcript took the only slot on
+    /// every run and the older file carrying real spend was never reached.
+    private static func testTranscriptImportBudgetAdvancesPastUsageFreeFiles() {
+        withSelfTestTempDir("token-ingest-usage-free") { dir in
+            do {
+                let root = dir.appendingPathComponent("projects")
+                let baseTime = Date().addingTimeInterval(-7200)
+                let project = root.appendingPathComponent("-home-fixture-project-c")
+
+                // The newer file is a single user turn; the older one carries
+                // the 120 tokens of spend a budgeted run has to reach.
+                let userOnly = project.appendingPathComponent("sess-user-only.jsonl")
+                let userTurn = userLine(uuid: "u-solo", timestamp: "2026-09-17T12:00:00.000Z",
+                                        sessionId: "sess-user-only")
+                try writeTranscript(userOnly, lines: [userTurn], modified: baseTime.addingTimeInterval(3600))
+                try writeTranscript(
+                    project.appendingPathComponent("sess-spend.jsonl"),
+                    lines: [assistantLine(uuid: "a-spend", timestamp: "2026-09-17T11:00:00.000Z",
+                                          sessionId: "sess-spend", input: 100, output: 20,
+                                          cacheCreation: 0, cacheRead: 0)],
+                    modified: baseTime)
+                let dbPath = dir.appendingPathComponent("usage.db").path
+
+                let first = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(first.filesRead, 1, "the budget of one goes to the newest file")
+                expectEqual(first.filesDeferred, 1, "the older file is deferred, not dropped")
+                expectEqual(first.messagesImported, 0, "the newest file carries no usage")
+                expectEqual(first.sessionsWritten, 0, "a transcript without usage gets no session row")
+                expectEqual(first.usageFreeStampsWritten, 1, "the usage-free read records a scan stamp")
+
+                let second = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(second.filesRead, 1, "the stamped file no longer takes the slot: the older file is read")
+                expectEqual(second.filesSkipped, 1, "the unchanged usage-free file is skipped on its stamp")
+                expectEqual(second.filesDeferred, 0, "nothing is left behind")
+                expectEqual(second.messagesImported, 1, "the deferred spend is imported on the next run")
+
+                let third = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(third.filesRead, 0, "an unchanged tree opens nothing once every file is stamped")
+                expectEqual(third.filesSkipped, 2, "both files are skipped, the usage-free one included")
+
+                let db = try openDatabase(dbPath, readonly: true)
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM token_usage") as? Int64, 1,
+                            "exactly one token_usage row — the spend, imported once")
+                expectEqual(try db.scalar(
+                    "SELECT input_tokens + output_tokens FROM token_usage WHERE message_uuid = 'a-spend'"
+                ) as? Int64, 120, "the imported row is the older file's assistant turn")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM token_sessions") as? Int64, 1,
+                            "session rows stay reserved for transcripts with usage")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM token_scan_stamps") as? Int64, 1,
+                            "one scan stamp, for the user-only transcript")
+                expectEqual(try db.scalar("SELECT session_id FROM token_scan_stamps") as? String,
+                            "sess-user-only", "the stamp is keyed on the file that carried no usage")
+
+                // A change that leaves the file usage-free opens it once more
+                // and refreshes the same stamp row rather than adding another.
+                try writeTranscript(
+                    userOnly,
+                    lines: [userTurn,
+                            userLine(uuid: "u-solo-2", timestamp: "2026-09-17T12:15:00.000Z",
+                                     sessionId: "sess-user-only")],
+                    modified: baseTime.addingTimeInterval(5400))
+                let restamped = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(restamped.filesRead, 1, "a changed usage-free file is opened on its newer mtime")
+                expectEqual(restamped.filesSkipped, 1, "the untouched file is still skipped")
+                expectEqual(restamped.usageFreeStampsWritten, 1, "the read is stamped again")
+                expectEqual(restamped.sessionsWritten, 0, "still no session row for a transcript without usage")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM token_scan_stamps") as? Int64, 1,
+                            "the stamp row is updated in place, never duplicated")
+
+                // Append a usage-bearing turn: the scan stamp must no longer
+                // cover the file, and the new turn must land exactly once.
+                try writeTranscript(
+                    userOnly,
+                    lines: [userTurn,
+                            userLine(uuid: "u-solo-2", timestamp: "2026-09-17T12:15:00.000Z",
+                                     sessionId: "sess-user-only"),
+                            assistantLine(uuid: "a-late", timestamp: "2026-09-17T12:30:00.000Z",
+                                          sessionId: "sess-user-only", input: 30, output: 7)],
+                    modified: baseTime.addingTimeInterval(7200))
+                let fourth = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(fourth.filesRead, 1, "the appended file is opened on its newer mtime")
+                expectEqual(fourth.filesSkipped, 1, "the untouched file is still skipped")
+                expectEqual(fourth.messagesImported, 1, "the appended turn is imported exactly once")
+                expectEqual(fourth.sessionsWritten, 1, "a file that now has usage gets its session row")
+                expectEqual(fourth.usageFreeStampsWritten, 0, "a read that found usage records no scan stamp")
+
+                let fifth = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(fifth.filesRead, 0, "the tree is unchanged again: nothing is opened")
+                expectEqual(fifth.messagesImported, 0, "nothing is imported a second time")
+                let after = try openDatabase(dbPath, readonly: true)
+                expectEqual(try after.scalar("SELECT COUNT(*) FROM token_usage") as? Int64, 2,
+                            "two token_usage rows in total")
+                expectEqual(try after.scalar(
+                    "SELECT COUNT(*) FROM token_usage WHERE message_uuid = 'a-late'") as? Int64, 1,
+                    "the appended turn exists exactly once")
+                expectEqual(try after.scalar("SELECT COUNT(*) FROM token_sessions") as? Int64, 2,
+                            "both transcripts with usage have a session row")
+            } catch {
+                checks += 1
+                failures.append("transcript usage-free budget test threw: \(error)")
             }
         }
     }
