@@ -12,6 +12,11 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-21
+
+- **PR #436**: refactor: remove uncalled deactivateCredential and two dead accessors
+- **Issue #432** (closed): Remove three uncalled declarations: OAuthPoller.deactivateCredential, SubprocessIO.sigpipeIsIgnored, QuotaCalibration.DailyRow.rawTokens
+
 ### 2026-12-20
 
 - **PR #416**: fix: export the Fable weekly bucket (7d_oi) as models.fable in ranking.json
@@ -192,8 +197,4 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 ### 2026-10-23
 
 - **Issue #246** (closed): Linux: top-bar tray indicator (AppIndicator) reading ranking.json
-
-### 2026-10-21
-
-- **PR #261**: Bump Repo Skills 0.24.3 -> 0.24.7
 
