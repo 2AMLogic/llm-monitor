@@ -518,11 +518,11 @@ final class AppUpdater {
             case .released:
                 break
             case .backupKept:
-                flog.warning(
+                FileLogger.shared.warning(
                     "self-update confirmed, but the previous version's backup could not be removed; the next launch retries",
                     category: "Update")
             case .confirmationFailed:
-                flog.warning(
+                FileLogger.shared.warning(
                     "self-update: the startup confirmation could not be written, so the recovery backup and its record stay for the relaunch helper to roll back",
                     category: "Update")
             }
