@@ -74,36 +74,78 @@ private let fcat = "Codex"
 /// `NSHomeDirectory()`, because a poll may be reasoning about a home under some
 /// path the process did not itself resolve.
 func redactHomePath(_ path: String) -> String {
+    guard path.hasPrefix("/") else { return path }
+    // Repeated leading separators still identify an absolute home path.
+    let absolutePath = "/" + path.drop(while: { $0 == "/" })
     let home = NSHomeDirectory()
-    if !home.isEmpty, path == home { return "~" }
-    if !home.isEmpty, path.hasPrefix(home + "/") {
-        return "~" + path.dropFirst(home.count)
+    if !home.isEmpty, home != "/" {
+        if absolutePath == home { return "~" }
+        if absolutePath.hasPrefix(home + "/") {
+            return "~" + absolutePath.dropFirst(home.count)
+        }
     }
     // A path under some *other* account's home still names a user; collapse the
-    // whole `/Users/<name>` or `/home/<name>` prefix rather than echoing it.
+    // whole component, including spaces, punctuation and other legal characters.
     for root in ["/Users/", "/home/"] {
-        guard path.hasPrefix(root) else { continue }
-        let rest = path.dropFirst(root.count)
+        guard absolutePath.hasPrefix(root) else { continue }
+        let rest = absolutePath.dropFirst(root.count).drop(while: { $0 == "/" })
         guard let slash = rest.firstIndex(of: "/") else { return "~" }
         return "~" + rest[slash...]
     }
     return path
 }
 
-/// `redactHomePath` for free-form text — a child process's stderr, say — where
-/// a home-directory path can appear anywhere in the string rather than *being*
-/// the string. Collapses this process's own home and any `/Users/<name>` or
-/// `/home/<name>` prefix to `~`, so text that is about to be logged or persisted
-/// to `oauth_credentials.last_error` never carries a username.
-func redactHomePaths(inText text: String) -> String {
-    var out = text
-    let home = NSHomeDirectory()
-    if !home.isEmpty { out = out.replacingOccurrences(of: home, with: "~") }
-    if let regex = try? NSRegularExpression(pattern: #"(?:/Users|/home)/[^/\s'"`]+"#) {
-        let range = NSRange(out.startIndex..., in: out)
-        out = regex.stringByReplacingMatches(in: out, range: range, withTemplate: "~")
+/// `redactHomePath` for free-form text — a child process's stderr, an error
+/// message that quotes a database path — where a home-directory path can appear
+/// anywhere in the string rather than *being* the string. Collapses this
+/// process's own home and any `/Users/<name>` or `/home/<name>` prefix to `~`
+/// in text that is about to be logged or persisted to `oauth_credentials.last_error`.
+///
+/// This is the package's **only** free-text home redactor (#454): the Codex and
+/// Docker error paths, the transcript importer and the quota calibration all
+/// call it, so whether a username reaches `debug.log` does not depend on which
+/// subsystem wrote the line.
+///
+/// A home of `/` is what Docker gives a uid with no passwd entry. It names
+/// nobody, and collapsing it would turn every `/` in the text into `~` — which
+/// rewrites paths that carry no identity and, worse, hides `/home/<name>` from
+/// the pattern below, so the name it exists to remove would survive. The
+/// own-home replacement is skipped for it; the pattern still runs.
+///
+/// `home` is a parameter only so `selftest` can exercise a home it does not
+/// have; every production caller takes the default.
+func redactHomePaths(inText text: String, home: String = NSHomeDirectory()) -> String {
+    let homeComponents = home.drop(while: { $0 == "/" })
+    let ownHome = homeComponents.isEmpty ? "" : NSRegularExpression.escapedPattern(for: String(homeComponents)) + "|"
+    func homePattern(account: String) -> String {
+        "/+(?:" + ownHome + "(?:Users|home)/+" + account + ")"
     }
-    return out
+
+    // Within a quoted path, spaces and other quote characters belong to the
+    // account name. Leave the enclosing quotes and any file:// prefix in place.
+    let quotes = [("'", "'"), ("\"", "\""), ("`", "`"), ("“", "”"), ("‘", "’")]
+    let quoted = quotes.map { open, close in
+        let start = #"(?<=\#(open)(?:file://)?)"#
+        return start + homePattern(account: #"[^/\r\n\#(close)]+"#) + #"(?=/|\#(close))"#
+    }
+
+    // In prose a path can follow a separator or file://. Keep the two slashes
+    // of a URL scheme and only match at the beginning of an absolute path.
+    let start = #"(?:^|(?<=[\s'"`“‘(\[={;,])|(?<=:)(?!//)|(?<=file://))"#
+    // Keep trailing diagnostic punctuation, including a colon after a bare
+    // home. Punctuation inside an account name still belongs to that name.
+    let end = #"(?=/|$|[\s'"`”’]|[)\]},;:.]+(?=\s|$))"#
+    let unquoted = start + homePattern(account: #"[^/\s'"`“”‘’]+?"#) + end
+    // A following slash delimits a multiword account even without quotes.
+    // Whitespace or a path introducer immediately before the slash suggests
+    // a separate path in the diagnostic (e.g. "and /tmp" or "file:///tmp").
+    // In that case use the bare-home match below to preserve the prose.
+    let accountWord = #"[^/\s]+"#
+    let pathAccount = accountWord + #"(?:\h+"# + accountWord + ")*"
+    let unquotedPath = start + homePattern(account: pathAccount) + #"(?<![:(\[={;,'"`“‘])(?=/)"#
+    let pattern = (quoted + [unquotedPath, unquoted]).joined(separator: "|")
+    let regex = try! NSRegularExpression(pattern: pattern)
+    return regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "~")
 }
 
 // MARK: - Version diagnostics

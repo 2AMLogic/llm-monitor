@@ -425,7 +425,7 @@ enum QuotaCalibration {
         now: Date = Date()
     ) throws -> RecomputeResult {
         guard FileManager.default.fileExists(atPath: dbPath) else {
-            throw CalibrationError.databaseMissing(redactPath(dbPath))
+            throw CalibrationError.databaseMissing(redactHomePath(dbPath))
         }
 
         let db: Connection
@@ -433,7 +433,7 @@ enum QuotaCalibration {
             db = try openDatabase(dbPath)
             try UsageStore.applySchema(db)
         } catch {
-            throw CalibrationError.database(redactPath("\(error)"))
+            throw CalibrationError.database(redactHomePaths(inText: "\(error)"))
         }
 
         let window = Window(days: max(1, days), now: now)
@@ -468,7 +468,7 @@ enum QuotaCalibration {
             try db.execute("COMMIT")
         } catch {
             try? db.execute("ROLLBACK")
-            throw CalibrationError.database(redactPath("\(error)"))
+            throw CalibrationError.database(redactHomePaths(inText: "\(error)"))
         }
 
         var result = RecomputeResult()
@@ -837,13 +837,13 @@ enum QuotaCalibration {
         now: Date = Date()
     ) throws -> [DailyRow] {
         guard FileManager.default.fileExists(atPath: dbPath) else {
-            throw CalibrationError.databaseMissing(redactPath(dbPath))
+            throw CalibrationError.databaseMissing(redactHomePath(dbPath))
         }
         let db: Connection
         do {
             db = try openDatabase(dbPath, readonly: true)
         } catch {
-            throw CalibrationError.database(redactPath("\(error)"))
+            throw CalibrationError.database(redactHomePaths(inText: "\(error)"))
         }
         guard !tableColumns(db, "quota_calibration_daily").isEmpty else { return [] }
         let window = Window(days: max(1, days), now: now)
@@ -1281,12 +1281,5 @@ enum QuotaCalibration {
 
     private static func format(_ value: Double, _ places: Int) -> String {
         String(format: "%.\(places)f", rounded(value, places))
-    }
-
-    /// Collapses the user's home directory to `~`. Error strings from here are
-    /// logged, and a database path names a user — same rule as
-    /// `TranscriptImporter.redactPath`.
-    static func redactPath(_ path: String) -> String {
-        TranscriptImporter.redactPath(path)
     }
 }

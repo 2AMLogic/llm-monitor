@@ -181,11 +181,16 @@ enum SelfTest {
         ("TranscriptSchemaPreservesLegacyRows", { testTranscriptSchemaPreservesLegacyRows() }),
         ("TranscriptImportOverFixtureTree", { testTranscriptImportOverFixtureTree() }),
         ("TranscriptImportIsIncrementalAndIdempotent", { testTranscriptImportIsIncrementalAndIdempotent() }),
+        ("TranscriptImportDistinguishesSources", { testTranscriptImportDistinguishesSources() }),
+        ("TranscriptImportUpgradesLegacyStamps", { testTranscriptImportUpgradesLegacyStamps() }),
         ("TranscriptImportPersistsNoMessageContent", { testTranscriptImportPersistsNoMessageContent() }),
         ("TranscriptImportBudgetDefersRemainder", { testTranscriptImportBudgetDefersRemainder() }),
         ("TranscriptImportBudgetAdvancesPastUsageFreeFiles", { testTranscriptImportBudgetAdvancesPastUsageFreeFiles() }),
         ("TranscriptImportMissingRootIsTyped", { testTranscriptImportMissingRootIsTyped() }),
         ("TranscriptPathRedaction", { testTranscriptPathRedaction() }),
+        ("HomeRedactionSkipsRootHome", { testHomeRedactionSkipsRootHome() }),
+        ("CLIPathRedaction", { testCLIPathRedaction() }),
+        ("SQLiteUnreadableErrorPathRedaction", { testSQLiteUnreadableErrorPathRedaction() }),
         ("TranscriptRootResolution", { testTranscriptRootResolution() }),
         ("CalibrationReproducesReferenceSeries", { testCalibrationReproducesReferenceSeries() }),
         ("CalibrationResetOrderingTieBreaksOnRowid", { testCalibrationResetOrderingTieBreaksOnRowid() }),
@@ -11560,6 +11565,12 @@ enum SelfTest {
                 #!/bin/sh
                 trap 'echo reaped > "$MARKER"' EXIT
                 echo "error: invalid value 'untrusted' for '--ask-for-approval' (config: \(home)/.codex-fixture/config.toml)" >&2
+                cat >&2 <<'DIAGNOSTIC'
+                open //home/alice/.codex/config.toml
+                open '/Users/Alice Smith/.codex/config.toml'
+                open "///home//Casey O'Brien" (from /mnt/backups/home/alice)
+                Cannot read the database at /Users/Alice Smith/usage.db (SQLite error 14).
+                DIAGNOSTIC
                 exit 2
                 """)
                 let argFailClient = CodexAppServerClient(
@@ -11583,8 +11594,16 @@ enum SelfTest {
                     }
                     expect(detail.contains("invalid value 'untrusted'"),
                            "the child's stderr is surfaced in the early-exit error: \(detail)")
-                    expect(!detail.contains(home) && detail.contains("~/.codex-fixture/config.toml"),
+                    expect(detail.contains("(config: ~/.codex-fixture/config.toml)"),
                            "a home path in the child's stderr is collapsed to ~ before it can be persisted: \(detail)")
+                    expect(detail.contains("open ~/.codex/config.toml"),
+                           "repeated leading slashes in child stderr still identify an absolute home: \(detail)")
+                    expect(detail.contains("open '~/.codex/config.toml'"),
+                           "the entire quoted account name is redacted from child stderr: \(detail)")
+                    expect(detail.contains(#"open "~" (from /mnt/backups/home/alice)"#),
+                           "a quoted bare home collapses and the interior home directory is preserved: \(detail)")
+                    expect(detail.contains("Cannot read the database at ~/usage.db (SQLite error 14)."),
+                           "an unquoted account with spaces is redacted from child stderr: \(detail)")
                 }
 
                 expectEqual(redactHomePaths(inText: "open /home/bob/.codex/auth.json: EACCES (see /Users/alice/x.log)"),
@@ -12583,6 +12602,15 @@ enum SelfTest {
                 expectEqual(second.messagesImported, 0, "a re-run imports no rows")
                 expectEqual(second.sessionsWritten, 0, "a re-run rewrites no sessions")
 
+                // A database from before per-source stamps has only the legacy
+                // session rows. Read each file once to establish its identity.
+                try openDatabase(dbPath).execute("DROP TABLE transcript_import_stamps")
+                let legacy = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 0)
+                expectEqual(legacy.filesRead, 3, "pre-upgrade files are read once to establish source stamps")
+                expectEqual(legacy.messagesImported, 0, "the backfill does not duplicate usage")
+                let migrated = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 0)
+                expectEqual(migrated.filesSkipped, 3, "all backfilled files are skipped on the next sync")
+
                 let db = try openDatabase(dbPath, readonly: true)
                 expectEqual(try db.scalar("SELECT COUNT(*) FROM token_usage") as? Int64, 4,
                             "the re-run neither duplicated nor lost rows")
@@ -12614,6 +12642,98 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("transcript incremental import test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testTranscriptImportDistinguishesSources() {
+        withSelfTestTempDir("transcript-sources") { dir in
+            do {
+                let root = dir.appendingPathComponent("backups/home")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let mtime = Date().addingTimeInterval(-3600)
+                @MainActor func addFile(_ directory: String, uuid: String) throws {
+                    let line = assistantLine(uuid: uuid, timestamp: "2026-09-17T10:00:00Z", sessionId: "session-1")
+                    try writeTranscript(root.appendingPathComponent("\(directory)/session-1.jsonl"),
+                                        lines: [line], modified: mtime)
+                }
+                try addFile("project-a", uuid: "message-a")
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                try addFile("project-b", uuid: "message-b")
+                let second = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                expectEqual(second.filesRead, 1, "a same-name file with the same mtime in a second project is new")
+                let db = try openDatabase(dbPath, readonly: true)
+                func uuids() throws -> [String] {
+                    try db.prepare("SELECT message_uuid FROM token_usage ORDER BY message_uuid")
+                        .compactMap { $0[0] as? String }
+                }
+                expectEqual(try uuids(), ["message-a", "message-b"], "both projects' messages survive the second sync")
+                expectEqual(try db.scalar("SELECT project_path FROM token_sessions") as? String,
+                            redactHomePath(root.appendingPathComponent("project-b").path),
+                            "the stored project path preserves the interior backups/home directory")
+
+                // Both files belong to project-b, so even a correctly redacted
+                // project_path and the session basename cannot tell them apart.
+                try addFile("project-b/nested", uuid: "message-c")
+                let third = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(third.messagesImported, 1, "a different file sharing the display path gets its own stamp")
+                expectEqual(try uuids(), ["message-a", "message-b", "message-c"], "all three sources contributed usage")
+                let last = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                expectEqual(last.filesSkipped, 3, "all three unchanged sources are now skipped")
+
+                let empty = root.appendingPathComponent("project-b/empty/pair.jsonl")
+                try writeTranscript(empty, lines: [], modified: mtime)
+                let emptySync = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(emptySync.usageFreeStampsWritten, 1, "a usage-free source records its own stamp")
+                let paired = root.appendingPathComponent("project-b/other/pair.jsonl")
+                let usage = assistantLine(uuid: "message-d", timestamp: "2026-09-17T10:00:00Z", sessionId: "pair")
+                try writeTranscript(paired, lines: [usage], modified: mtime)
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(try uuids(), ["message-a", "message-b", "message-c", "message-d"],
+                            "the usage-free stamp cannot hide another file with usage")
+            } catch {
+                checks += 1
+                failures.append("transcript source identity test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testTranscriptImportUpgradesLegacyStamps() {
+        withSelfTestTempDir("transcript-legacy-stamps") { dir in
+            do {
+                let root = dir.appendingPathComponent("projects")
+                let project = root.appendingPathComponent("project-a")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let mtime = Date().addingTimeInterval(-3600)
+                let nested = project.appendingPathComponent("nested/s.jsonl")
+                let empty = project.appendingPathComponent("nested/empty.jsonl")
+                try writeTranscript(nested, lines: [assistantLine(uuid: "old-message", timestamp: "2026-09-17T10:00:00Z", sessionId: "s")], modified: mtime)
+                try writeTranscript(empty, lines: [], modified: mtime)
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                // The legacy database has the same session, usage and scan
+                // stamp rows, but no table recording full source identities.
+                try openDatabase(dbPath).execute("DROP TABLE transcript_import_stamps")
+                try FileManager.default.moveItem(at: nested, to: dir.appendingPathComponent("old-s.jsonl"))
+                try FileManager.default.moveItem(at: empty, to: dir.appendingPathComponent("old-empty.jsonl"))
+                try writeTranscript(project.appendingPathComponent("s.jsonl"), lines: [assistantLine(uuid: "new-message", timestamp: "2026-09-17T10:00:00Z", sessionId: "s")], modified: mtime)
+                try writeTranscript(project.appendingPathComponent("empty.jsonl"), lines: [assistantLine(uuid: "new-spend", timestamp: "2026-09-17T10:00:00Z", sessionId: "empty")], modified: mtime)
+
+                for _ in 0..<2 {
+                    let stats = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                    expectEqual(stats.filesRead, 1, "a legacy stamp cannot hide a different source")
+                    expectEqual(stats.messagesImported, 1, "each formerly ambiguous source contributes new usage")
+                }
+                let db = try openDatabase(dbPath, readonly: true)
+                let uuids = try db.prepare("SELECT message_uuid FROM token_usage ORDER BY message_uuid")
+                    .compactMap { $0[0] as? String }
+                expectEqual(uuids, ["new-message", "new-spend", "old-message"], "historical and replacement messages survive the upgrade")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM transcript_import_stamps") as? Int64, 2,
+                            "both replacement sources have durable stamps")
+                let unchanged = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(unchanged.filesSkipped, 2, "the backfilled stamps skip the same sources next time")
+            } catch {
+                checks += 1
+                failures.append("transcript legacy stamp upgrade test threw: \(error)")
             }
         }
     }
@@ -12835,18 +12955,110 @@ enum SelfTest {
         }
     }
 
-    /// `redactPath` is what keeps a username out of `debug.log` and out of
+    /// `redactHomePaths(inText:)` keeps a username out of `debug.log` and
     /// `oauth_credentials.last_error`, both for a bare path and for a path
-    /// quoted inside a longer error message.
+    /// quoted inside a longer error message. The inputs are built from
+    /// `homeDirectoryForCurrentUser` on purpose: that is what the default
+    /// transcript root is built from, so this also pins that the redactor's
+    /// own home lookup collapses a path spelled that way.
     private static func testTranscriptPathRedaction() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        expectEqual(TranscriptImporter.redactPath("\(home)/.claude/projects"),
+        expectEqual(redactHomePaths(inText: "\(home)/.claude/projects"),
                     "~/.claude/projects", "a bare home-relative path collapses to ~")
-        expectEqual(TranscriptImporter.redactPath("unable to open \(home)/.claude-monitor/usage.db (14)"),
+        expectEqual(redactHomePaths(inText: "unable to open \(home)/.claude-monitor/usage.db (14)"),
                     "unable to open ~/.claude-monitor/usage.db (14)",
                     "a path quoted mid-message is redacted too")
-        expectEqual(TranscriptImporter.redactPath("/var/tmp/elsewhere"), "/var/tmp/elsewhere",
+        expectEqual(redactHomePaths(inText: "/var/tmp/elsewhere"), "/var/tmp/elsewhere",
                     "a path outside the home directory is left alone")
+    }
+
+    /// A home of `/` — what Docker gives a uid with no passwd entry — must not
+    /// be "collapsed" (#454): every slash in the text would become `~`, which
+    /// rewrites paths that name nobody *and* hides `/home/<name>` from the
+    /// pattern that would have removed the name. The home is passed in because
+    /// this process cannot be given that one.
+    private static func testHomeRedactionSkipsRootHome() {
+        expectEqual(redactHomePaths(inText: "codex: /usr/local/bin/codex exited 2", home: "/"),
+                    "codex: /usr/local/bin/codex exited 2",
+                    "with a home of /, a path that names nobody is left untouched")
+        expectEqual(redactHomePaths(inText: "unable to open /home/alice/.llm-monitor/usage.db (14)", home: "/"),
+                    "unable to open ~/.llm-monitor/usage.db (14)",
+                    "with a home of /, another account's /home/<name> is still collapsed")
+        expectEqual(redactHomePaths(inText: "see /Users/alice/x.log", home: "/"),
+                    "see ~/x.log",
+                    "with a home of /, another account's /Users/<name> is still collapsed")
+        // The parameter is a home, not an off switch: any other value is
+        // collapsed exactly as this process's own would be.
+        expectEqual(redactHomePaths(inText: "open /srv/svc/.codex/auth.json: EACCES", home: "/srv/svc"),
+                    "open ~/.codex/auth.json: EACCES",
+                    "a passed-in home outside /Users and /home collapses to ~")
+        expectEqual(redactHomePaths(inText: "Scanning /home/al-review/.claude/projects", home: "/home/al"),
+                    "Scanning ~/.claude/projects", "a sibling's entire account name is redacted")
+        expectEqual(redactHomePaths(inText: "/srv/svc-old/file", home: "/srv/svc"),
+                    "/srv/svc-old/file", "the own home must match a whole path component")
+        expectEqual(redactHomePaths(inText: "file:///Users/al.review/log (from /srv/svc): denied", home: "/srv/svc"),
+                    "file://~/log (from ~): denied", "file URLs and punctuated home paths redact in diagnostics")
+        expectEqual(redactHomePaths(inText: "see “file:////home/al review/log” or ///srv/svc/log", home: "/srv/svc"),
+                    "see “file://~/log” or ~/log", "quoted file URLs and custom homes retain their suffixes")
+        expectEqual(redactHomePaths(inText: "open //home/Alice Smith/log (from /Users/Bob Jones/config)", home: "/home/Alice"),
+                    "open ~/log (from ~/config)", "slash-terminated unquoted account names include spaces")
+        expectEqual(redactHomePaths(inText: "compare /home/alice and /Users/bob/log", home: "/"),
+                    "compare ~ and ~/log", "prose between separate paths survives redaction")
+        expectEqual(redactHomePaths(inText: "compare /home/alice and file:///tmp/log", home: "/"),
+                    "compare ~ and file:///tmp/log", "a file URL after a bare home remains a separate path")
+        expectEqual(redactHomePaths(inText: "open /home/alice: EACCES (/tmp/log)", home: "/"),
+                    "open ~: EACCES (/tmp/log)", "diagnostic punctuation and surrounding text survive redaction")
+        expectEqual(redactHomePaths(inText: "open /home/Casey O'Brien/log", home: "/"),
+                    "open ~/log", "punctuation within an unquoted account name is redacted with the name")
+        expectEqual(redactHomePaths(inText: "open /mnt/backups/home/al/log or /mnt/Users/other/file", home: "/home/al"),
+                    "open /mnt/backups/home/al/log or /mnt/Users/other/file",
+                    "home directory names inside an unrelated path are preserved")
+    }
+
+    private static func testSQLiteUnreadableErrorPathRedaction() {
+        for path in ["/Users/Alice Smith/usage.db", "//home/Alice Smith/usage.db"] {
+            let error = SQLiteUnreadableError(path: path, underlying: SQLiteError(code: 14, message: "unable to open database file"))
+            let expected = "Cannot read the database at ~/usage.db (SQLite error 14: unable to open database file)."
+            expect(error.description.hasPrefix(expected), "the structured database path is redacted before formatting: \(error)")
+            expectEqual(redactHomePaths(inText: error.description), error.description,
+                        "the shared diagnostic redactor leaves the already-safe SQLite error intact")
+            expect(error.localizedDescription.contains("Make the file and its containing directory writable"),
+                   "the actionable database recovery instructions survive redaction")
+        }
+    }
+
+    private static func testCLIPathRedaction() {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping CLI redaction checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        do {
+            let name = "Selftest \(UUID().uuidString)"
+            for home in ["/Users/\(name)", "//home/\(name)"] {
+                let root = home + "/.claude/projects"
+                let db = home + "/usage.db"
+                let command = ["\(reentryGuardEnvKey)=1", cli]
+                let sync = try AccountSyncRemote.runProcess(
+                    executable: "/usr/bin/env", arguments: command + ["tokens", "sync", "--root", root, "--db", db], timeout: 60)
+                expectEqual(sync.status, 1, "sync reports the missing transcript root")
+                expectEqual(String(decoding: sync.stdout, as: UTF8.self),
+                            "Scanning ~/.claude/projects (up to \(TranscriptImporter.defaultFileBudget) file(s) this run)\n",
+                            "sync's scanning line redacts the entire home component")
+                expectEqual(String(decoding: sync.stderr, as: UTF8.self),
+                            "Error: No Claude Code transcript directory at ~/.claude/projects — nothing to import.\n",
+                            "sync's missing-root diagnostic redacts the entire home component")
+                for options in [[], ["--no-recompute"]] {
+                    let calibration = try AccountSyncRemote.runProcess(
+                        executable: "/usr/bin/env", arguments: command + ["calibrate", "--db", db] + options, timeout: 60)
+                    expectEqual(calibration.status, 1, "calibration reports a missing database")
+                    expectEqual(String(decoding: calibration.stderr, as: UTF8.self),
+                                "Error: No usage database at ~/usage.db — nothing to calibrate.\n",
+                                "calibration's missing-database diagnostic redacts the entire home component")
+                }
+            }
+        } catch {
+            expect(false, "CLI path redaction test threw: \(error)")
+        }
     }
 
     /// The transcript root honors Claude Code's own `CLAUDE_CONFIG_DIR` and

@@ -3173,7 +3173,7 @@ class OAuthPoller: ObservableObject {
             // Redacted because a SQLite open failure can quote the database
             // path, and that path names a user.
             flog.warning(
-                "Transcript token ingest failed: \(TranscriptImporter.redactPath("\(error)"))",
+                "Transcript token ingest failed: \(redactHomePaths(inText: "\(error)"))",
                 category: fcat)
             return nil
         }
@@ -3229,7 +3229,7 @@ class OAuthPoller: ObservableObject {
             return nil
         } catch {
             flog.warning(
-                "Quota calibration failed: \(QuotaCalibration.redactPath("\(error)"))",
+                "Quota calibration failed: \(redactHomePaths(inText: "\(error)"))",
                 category: fcat)
             return nil
         }
@@ -3301,7 +3301,7 @@ class OAuthPoller: ObservableObject {
             }
         } catch {
             flog.warning(
-                "Quota calibration alert evaluation failed: \(QuotaCalibration.redactPath("\(error)"))",
+                "Quota calibration alert evaluation failed: \(redactHomePaths(inText: "\(error)"))",
                 category: fcat)
         }
     }

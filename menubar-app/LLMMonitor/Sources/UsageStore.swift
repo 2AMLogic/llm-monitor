@@ -630,6 +630,14 @@ class UsageStore: ObservableObject {
                 last_import_ts TEXT NOT NULL,
                 PRIMARY KEY (session_id, project_path)
             );
+            -- Different transcript files can share a basename and a redacted
+            -- project path. Keep each file's observed mtime with its path digest.
+            CREATE TABLE IF NOT EXISTS transcript_import_stamps (
+                session_id TEXT NOT NULL,
+                path_digest BLOB NOT NULL,
+                modified REAL NOT NULL,
+                PRIMARY KEY (session_id, path_digest)
+            ) WITHOUT ROWID;
             -- Daily quota-calibration series (#198): what one weekly
             -- rate-limit point costs, per UTC day, pool-wide and per account.
             -- Written only by `QuotaCalibration.recompute`, which rewrites a

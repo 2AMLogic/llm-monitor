@@ -70,7 +70,7 @@ enum TokensCLI {
         }
 
         let resolvedRoot = root ?? TranscriptImporter.defaultTranscriptRoot()
-        print("Scanning \(TranscriptImporter.redactPath(resolvedRoot))"
+        print("Scanning \(redactHomePath(resolvedRoot))"
             + (fileBudget > 0 ? " (up to \(fileBudget) file(s) this run)" : " (no file limit)"))
 
         do {

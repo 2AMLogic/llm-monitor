@@ -31,7 +31,7 @@ struct SQLiteUnreadableError: Error, LocalizedError, CustomStringConvertible {
     let underlying: SQLiteError
 
     var description: String {
-        "Cannot read the database at \(path) (\(underlying)). "
+        "Cannot read the database at \(redactHomePath(path)) (\(underlying)). "
             + "It is most likely in WAL mode with its -shm shared-index file missing, "
             + "while the database file or its directory is not writable — so SQLite "
             + "cannot recreate the -shm it needs. Make the file and its containing "

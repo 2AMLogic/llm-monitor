@@ -40,8 +40,8 @@ import Foundation
 /// counters, model name, uuid, timestamp and session id — `message.content`
 /// has no representation in the type at all, so there is no path by which a
 /// message body could reach the database or `debug.log`. Log lines carry
-/// counts; paths are collapsed through `redactPath` because a transcript path
-/// names a user and a project.
+/// counts. Project paths and bare path diagnostics use `redactHomePath(_:)`, free-form
+/// diagnostics use `redactHomePaths(inText:)`, and per-file stamps store a path digest.
 ///
 /// ## Isolation
 ///
@@ -60,19 +60,6 @@ enum TranscriptImporter {
     /// processed newest-mtime-first the useful (recent) spend lands on the
     /// first run while the backlog drains over subsequent ones. `0` = no cap.
     static let defaultFileBudget = 2000
-
-    /// How much newer than its stamp a file's mtime must be to count as
-    /// changed.
-    ///
-    /// Not zero, because the stamp is an ISO 8601 string with millisecond
-    /// precision while a filesystem mtime carries sub-millisecond precision:
-    /// serializing truncates, so an exact `>` comparison would re-read every
-    /// file on every run and the scan would not be incremental at all. Two
-    /// milliseconds covers the round-trip loss with room to spare. The cost is
-    /// that a write landing within 2 ms *after* the read would not be noticed
-    /// until the file changes again — which cannot happen in practice, since
-    /// reading the file takes longer than that.
-    private static let mtimeTolerance: TimeInterval = 0.002
 
     /// Files per write transaction. One transaction for the whole run would
     /// make a large backfill all-or-nothing (and hold a write lock for its
@@ -180,7 +167,7 @@ enum TranscriptImporter {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root, isDirectory: &isDirectory),
               isDirectory.boolValue else {
-            throw ImportError.rootMissing(redactPath(root))
+            throw ImportError.rootMissing(redactHomePath(root))
         }
 
         let db: Connection
@@ -200,11 +187,10 @@ enum TranscriptImporter {
         guard !candidates.isEmpty else { return stats }
 
         // 2. Drop the files whose recorded stamp already covers their mtime.
-        //    The stamp is the newest one either table holds for the file.
-        let stamps = loadStamps(db)
+        let stamps = try loadStamps(db)
         candidates = candidates.filter { candidate in
-            guard let importedAt = stamps[FileKey(candidate)] else { return true }
-            return candidate.modified.timeIntervalSince(importedAt) > mtimeTolerance
+            guard let modified = stamps[candidate.pathDigest] else { return true }
+            return candidate.modified.timeIntervalSince1970 > modified
         }
         stats.filesSkipped = stats.filesScanned - candidates.count
 
@@ -251,10 +237,10 @@ enum TranscriptImporter {
         /// `.jsonl`, exactly as the legacy importer keyed it. For a top-level
         /// transcript that *is* the Claude session id; for a subagent file it
         /// is `agent-<hash>` (whose parent session is recorded separately, see
-        /// `parent_session_id`). Keying per file — rather than merging
-        /// subagents into their parent row — is what makes `last_import_ts`
-        /// a per-file stamp, which is what makes the scan incremental.
+        /// `parent_session_id`).
         let sessionKey: String
+        /// Distinguishes source files without storing an unredacted path.
+        let pathDigest: Data
         /// `~/.claude/projects/<project-dir>` with the home directory
         /// collapsed to `~`, matching the legacy column's contents.
         let projectPath: String
@@ -284,6 +270,7 @@ enum TranscriptImporter {
             found.append(Candidate(
                 url: url,
                 sessionKey: name,
+                pathDigest: Data(SHA256.digest(Data(url.standardizedFileURL.path.utf8))),
                 projectPath: projectPath(of: url, under: rootURL),
                 modified: modified
             ))
@@ -301,74 +288,26 @@ enum TranscriptImporter {
         let fileComponents = url.standardizedFileURL.pathComponents
         guard fileComponents.count > rootComponents.count,
               Array(fileComponents.prefix(rootComponents.count)) == rootComponents else {
-            return redactPath(url.deletingLastPathComponent().path)
+            return redactHomePath(url.deletingLastPathComponent().path)
         }
         let projectDir = fileComponents[rootComponents.count]
-        return redactPath(root.appendingPathComponent(projectDir).path)
+        return redactHomePath(root.appendingPathComponent(projectDir).path)
     }
 
     // MARK: - Stamps
 
-    /// A transcript file's identity, as both stamp tables record it: the
-    /// `token_sessions` key plus the project directory it was found under.
-    /// The same session key under a different project directory is a
-    /// different file, so its stamp must not cover this one (session ids are
-    /// UUIDs, so a shared key is vanishingly rare — but "skip" would silently
-    /// drop a whole transcript, which is not a failure worth risking).
-    private struct FileKey: Hashable {
-        let sessionKey: String
-        let projectPath: String
-
-        init(sessionKey: String, projectPath: String) {
-            self.sessionKey = sessionKey
-            self.projectPath = projectPath
-        }
-
-        init(_ candidate: Candidate) {
-            self.init(sessionKey: candidate.sessionKey, projectPath: candidate.projectPath)
-        }
-    }
-
-    /// One stamp row, as `loadStamps` reads it. nil when the row names no
-    /// project directory or carries no readable stamp: such a row identifies
-    /// no file, so it never covers one.
-    private static func stampRow(_ row: [Any?]) -> (key: FileKey, importedAt: Date)? {
-        guard let sessionKey = row[0] as? String,
-              let projectPath = row[1] as? String,
-              let stamp = row[2] as? String,
-              let importedAt = UsageRecord.parseISO(stamp) else { return nil }
-        return (FileKey(sessionKey: sessionKey, projectPath: projectPath), importedAt)
-    }
-
-    /// The newest stamp recorded for each file identity, across both tables:
-    /// `token_sessions.last_import_ts` covers a transcript that has usage,
-    /// `token_scan_stamps.last_import_ts` one read successfully with none
-    /// (#441). Each table is read independently, so a database missing one
-    /// degrades to re-reading only the files that table covered.
-    ///
-    /// `last_import_ts` is written as the **observed mtime of the file at the
-    /// moment it was read**, not the wall clock of the import. Both are ISO
-    /// 8601 strings, so a legacy database's wall-clock stamps keep working
-    /// (they are always ≥ the mtime they covered, so those files stay
-    /// skipped); storing the mtime instead closes the race where a file
-    /// appended *during* the read would otherwise be stamped as fully
-    /// imported.
-    private static func loadStamps(_ db: Connection) -> [FileKey: Date] {
-        var stamps: [FileKey: Date] = [:]
-        let sources = [
-            // Transcripts that carry usage.
-            "SELECT session_id, project_path, last_import_ts FROM token_sessions",
-            // Transcripts read successfully with no usage-bearing record.
-            "SELECT session_id, project_path, last_import_ts FROM token_scan_stamps",
-        ]
-        for sql in sources {
-            guard let stmt = try? db.prepare(sql) else { continue }
-            for row in stmt {
-                guard let stamp = stampRow(row) else { continue }
-                if let known = stamps[stamp.key], known >= stamp.importedAt { continue }
-                stamps[stamp.key] = stamp.importedAt
+    // Legacy rows contain a project path and basename, but even a single
+    // matching candidate could be a replacement for a different nested file.
+    // Read each source without a digest once, within the usual file budget.
+    // The UUID constraint preserves existing messages during this backfill.
+    private static func loadStamps(_ db: Connection) throws -> [Data: TimeInterval] {
+        var stamps: [Data: TimeInterval] = [:]
+        for row in try db.prepare("SELECT path_digest, modified FROM transcript_import_stamps") {
+            if let digest = row[0] as? Data, let modified = row[1] as? Double {
+                stamps[digest] = modified
             }
         }
+
         return stamps
     }
 
@@ -571,9 +510,15 @@ enum TranscriptImporter {
             """)
             let countMessages = try db.prepare(
                 "SELECT COUNT(*) FROM token_usage WHERE session_id = ?")
+            let stampFile = try db.prepare("""
+                INSERT INTO transcript_import_stamps (session_id, path_digest, modified) VALUES (?, ?, ?)
+                ON CONFLICT(session_id, path_digest) DO UPDATE SET modified = excluded.modified
+                """)
 
             for file in batch {
                 let key = file.candidate.sessionKey
+                // The stamp and the rows from this read commit or roll back together.
+                try runStatement(stampFile, [key, file.candidate.pathDigest, file.candidate.modified.timeIntervalSince1970])
                 // No usage-bearing record: a session row requires a
                 // first-message timestamp, so stamp the file instead.
                 guard !file.messages.isEmpty else {
@@ -657,17 +602,5 @@ enum TranscriptImporter {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         return formatter.string(from: date)
-    }
-
-    /// Collapses the user's home directory to `~` — in a bare path *and*
-    /// anywhere inside a longer string, because the other caller is an error
-    /// message that may quote a path mid-sentence. Every path this file logs
-    /// or stores goes through here, for the same reason
-    /// `CodexAppServerClient.redactHomePath` exists: a transcript path names a
-    /// user, and often a private project.
-    static func redactPath(_ path: String) -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        guard !home.isEmpty, home != "/" else { return path }
-        return path.replacingOccurrences(of: home, with: "~")
     }
 }
