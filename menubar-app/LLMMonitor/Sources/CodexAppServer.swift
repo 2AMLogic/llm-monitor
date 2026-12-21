@@ -74,16 +74,21 @@ private let fcat = "Codex"
 /// `NSHomeDirectory()`, because a poll may be reasoning about a home under some
 /// path the process did not itself resolve.
 func redactHomePath(_ path: String) -> String {
+    guard path.hasPrefix("/") else { return path }
+    // Repeated leading separators still identify an absolute home path.
+    let absolutePath = "/" + path.drop(while: { $0 == "/" })
     let home = NSHomeDirectory()
-    if !home.isEmpty, path == home { return "~" }
-    if !home.isEmpty, path.hasPrefix(home + "/") {
-        return "~" + path.dropFirst(home.count)
+    if !home.isEmpty, home != "/" {
+        if absolutePath == home { return "~" }
+        if absolutePath.hasPrefix(home + "/") {
+            return "~" + absolutePath.dropFirst(home.count)
+        }
     }
     // A path under some *other* account's home still names a user; collapse the
-    // whole `/Users/<name>` or `/home/<name>` prefix rather than echoing it.
+    // whole component, including spaces, punctuation and other legal characters.
     for root in ["/Users/", "/home/"] {
-        guard path.hasPrefix(root) else { continue }
-        let rest = path.dropFirst(root.count)
+        guard absolutePath.hasPrefix(root) else { continue }
+        let rest = absolutePath.dropFirst(root.count).drop(while: { $0 == "/" })
         guard let slash = rest.firstIndex(of: "/") else { return "~" }
         return "~" + rest[slash...]
     }

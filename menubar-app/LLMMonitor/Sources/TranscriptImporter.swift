@@ -40,8 +40,8 @@ import Foundation
 /// counters, model name, uuid, timestamp and session id — `message.content`
 /// has no representation in the type at all, so there is no path by which a
 /// message body could reach the database or `debug.log`. Log lines carry
-/// counts. Stored project paths use `redactHomePath(_:)`, diagnostics use
-/// `redactHomePaths(inText:)`, and per-file stamps store a path digest.
+/// counts. Project paths and bare path diagnostics use `redactHomePath(_:)`, free-form
+/// diagnostics use `redactHomePaths(inText:)`, and per-file stamps store a path digest.
 ///
 /// ## Isolation
 ///
@@ -60,9 +60,6 @@ enum TranscriptImporter {
     /// processed newest-mtime-first the useful (recent) spend lands on the
     /// first run while the backlog drains over subsequent ones. `0` = no cap.
     static let defaultFileBudget = 2000
-
-    /// The legacy ISO 8601 stamp rounds the observed mtime to milliseconds.
-    private static let legacyMtimeTolerance: TimeInterval = 0.002
 
     /// Files per write transaction. One transaction for the whole run would
     /// make a large backfill all-or-nothing (and hold a write lock for its
@@ -170,7 +167,7 @@ enum TranscriptImporter {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root, isDirectory: &isDirectory),
               isDirectory.boolValue else {
-            throw ImportError.rootMissing(redactHomePaths(inText: root))
+            throw ImportError.rootMissing(redactHomePath(root))
         }
 
         let db: Connection
@@ -190,7 +187,7 @@ enum TranscriptImporter {
         guard !candidates.isEmpty else { return stats }
 
         // 2. Drop the files whose recorded stamp already covers their mtime.
-        let stamps = try loadStamps(db, candidates: candidates)
+        let stamps = try loadStamps(db)
         candidates = candidates.filter { candidate in
             guard let modified = stamps[candidate.pathDigest] else { return true }
             return candidate.modified.timeIntervalSince1970 > modified
@@ -299,7 +296,11 @@ enum TranscriptImporter {
 
     // MARK: - Stamps
 
-    private static func loadStamps(_ db: Connection, candidates: [Candidate]) throws -> [Data: TimeInterval] {
+    // Legacy rows contain a project path and basename, but even a single
+    // matching candidate could be a replacement for a different nested file.
+    // Read each source without a digest once, within the usual file budget.
+    // The UUID constraint preserves existing messages during this backfill.
+    private static func loadStamps(_ db: Connection) throws -> [Data: TimeInterval] {
         var stamps: [Data: TimeInterval] = [:]
         for row in try db.prepare("SELECT path_digest, modified FROM transcript_import_stamps") {
             if let digest = row[0] as? Data, let modified = row[1] as? Double {
@@ -307,33 +308,6 @@ enum TranscriptImporter {
             }
         }
 
-        // Pre-upgrade rows from both kinds of successful read have no digest.
-        // Their "~" meant this account's home. Honor the newest stamp only for
-        // a unique candidate at the original top-level or subagent location.
-        let legacy = try db.prepare("""
-            SELECT session_id, project_path, parent_session_id, last_import_ts FROM (
-                SELECT session_id, project_path, parent_session_id, last_import_ts FROM token_sessions
-                UNION ALL
-                SELECT session_id, project_path, NULL, last_import_ts FROM token_scan_stamps
-            ) AS old
-            WHERE NOT EXISTS (SELECT 1 FROM transcript_import_stamps f WHERE f.session_id = old.session_id)
-            """)
-        lazy var bySession = Dictionary(grouping: candidates, by: \.sessionKey)
-        for row in legacy {
-            guard let key = row[0] as? String, let files = bySession[key], files.count == 1,
-                  let file = files.first, let project = row[1] as? String, project == file.projectPath,
-                  let imported = UsageRecord.parseISO(row[3] as? String) else { continue }
-            var directory = URL(fileURLWithPath: (project as NSString).expandingTildeInPath)
-            if let parent = row[2] as? String {
-                directory.appendPathComponent(parent)
-                directory.appendPathComponent("subagents")
-            }
-            let legacyPath = directory.appendingPathComponent(key + ".jsonl").standardizedFileURL.path
-            if legacyPath == file.url.standardizedFileURL.path {
-                let covered = imported.timeIntervalSince1970 + legacyMtimeTolerance
-                stamps[file.pathDigest] = max(stamps[file.pathDigest] ?? covered, covered)
-            }
-        }
         return stamps
     }
 

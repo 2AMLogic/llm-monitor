@@ -1419,7 +1419,9 @@ opened only when its mtime is newer than the stamp recorded for it, so a
 re-run over an unchanged tree reads nothing. Each successful read records the
 observed mtime in `transcript_import_stamps` under a digest of the source path.
 Two files can share a redacted project path and session basename and still be
-imported independently. A user-only or empty transcript also gets a stamp, so a
+imported independently. Databases from before per-source stamps re-read each
+unstamped file once within the normal budget to establish its source identity.
+A user-only or empty transcript also gets a stamp, so a
 budgeted run can advance past it to older spend. Each run opens at most 2000 files,
 newest first, and reports how many it deferred; re-run (or pass `--all`) to
 drain a backlog. Imports are idempotent — `token_usage.message_uuid` is

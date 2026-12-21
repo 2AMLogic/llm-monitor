@@ -10,7 +10,8 @@ import Foundation
 ///
 /// The output goes to **stdout** and carries no identity beyond the opaque
 /// account ids. Older ids that contain an email are replaced with stable aliases.
-/// A database path is only ever echoed through `redactHomePaths(inText:)`.
+/// Bare database paths go through `redactHomePath(_:)`, and free-form diagnostics
+/// go through `redactHomePaths(inText:)`.
 enum CalibrationCLI {
     /// `args` is everything after the `calibrate` subcommand itself.
     static func main(_ args: [String]) -> Never {

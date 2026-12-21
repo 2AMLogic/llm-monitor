@@ -180,12 +180,14 @@ enum SelfTest {
         ("TranscriptImportOverFixtureTree", { testTranscriptImportOverFixtureTree() }),
         ("TranscriptImportIsIncrementalAndIdempotent", { testTranscriptImportIsIncrementalAndIdempotent() }),
         ("TranscriptImportDistinguishesSources", { testTranscriptImportDistinguishesSources() }),
+        ("TranscriptImportUpgradesLegacyStamps", { testTranscriptImportUpgradesLegacyStamps() }),
         ("TranscriptImportPersistsNoMessageContent", { testTranscriptImportPersistsNoMessageContent() }),
         ("TranscriptImportBudgetDefersRemainder", { testTranscriptImportBudgetDefersRemainder() }),
         ("TranscriptImportBudgetAdvancesPastUsageFreeFiles", { testTranscriptImportBudgetAdvancesPastUsageFreeFiles() }),
         ("TranscriptImportMissingRootIsTyped", { testTranscriptImportMissingRootIsTyped() }),
         ("TranscriptPathRedaction", { testTranscriptPathRedaction() }),
         ("HomeRedactionSkipsRootHome", { testHomeRedactionSkipsRootHome() }),
+        ("CLIPathRedaction", { testCLIPathRedaction() }),
         ("TranscriptRootResolution", { testTranscriptRootResolution() }),
         ("CalibrationReproducesReferenceSeries", { testCalibrationReproducesReferenceSeries() }),
         ("CalibrationResetOrderingTieBreaksOnRowid", { testCalibrationResetOrderingTieBreaksOnRowid() }),
@@ -12246,11 +12248,13 @@ enum SelfTest {
                 expectEqual(second.sessionsWritten, 0, "a re-run rewrites no sessions")
 
                 // A database from before per-source stamps has only the legacy
-                // session rows. The standard project and subagent layouts still
-                // identify all three unchanged files without opening them.
+                // session rows. Read each file once to establish its identity.
                 try openDatabase(dbPath).execute("DROP TABLE transcript_import_stamps")
                 let legacy = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 0)
-                expectEqual(legacy.filesSkipped, 3, "pre-upgrade stamps still skip matching top-level and subagent files")
+                expectEqual(legacy.filesRead, 3, "pre-upgrade files are read once to establish source stamps")
+                expectEqual(legacy.messagesImported, 0, "the backfill does not duplicate usage")
+                let migrated = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 0)
+                expectEqual(migrated.filesSkipped, 3, "all backfilled files are skipped on the next sync")
 
                 let db = try openDatabase(dbPath, readonly: true)
                 expectEqual(try db.scalar("SELECT COUNT(*) FROM token_usage") as? Int64, 4,
@@ -12335,6 +12339,46 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("transcript source identity test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testTranscriptImportUpgradesLegacyStamps() {
+        withSelfTestTempDir("transcript-legacy-stamps") { dir in
+            do {
+                let root = dir.appendingPathComponent("projects")
+                let project = root.appendingPathComponent("project-a")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let mtime = Date().addingTimeInterval(-3600)
+                let nested = project.appendingPathComponent("nested/s.jsonl")
+                let empty = project.appendingPathComponent("nested/empty.jsonl")
+                try writeTranscript(nested, lines: [assistantLine(uuid: "old-message", timestamp: "2026-09-17T10:00:00Z", sessionId: "s")], modified: mtime)
+                try writeTranscript(empty, lines: [], modified: mtime)
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                // The legacy database has the same session, usage and scan
+                // stamp rows, but no table recording full source identities.
+                try openDatabase(dbPath).execute("DROP TABLE transcript_import_stamps")
+                try FileManager.default.moveItem(at: nested, to: dir.appendingPathComponent("old-s.jsonl"))
+                try FileManager.default.moveItem(at: empty, to: dir.appendingPathComponent("old-empty.jsonl"))
+                try writeTranscript(project.appendingPathComponent("s.jsonl"), lines: [assistantLine(uuid: "new-message", timestamp: "2026-09-17T10:00:00Z", sessionId: "s")], modified: mtime)
+                try writeTranscript(project.appendingPathComponent("empty.jsonl"), lines: [assistantLine(uuid: "new-spend", timestamp: "2026-09-17T10:00:00Z", sessionId: "empty")], modified: mtime)
+
+                for _ in 0..<2 {
+                    let stats = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                    expectEqual(stats.filesRead, 1, "a legacy stamp cannot hide a different source")
+                    expectEqual(stats.messagesImported, 1, "each formerly ambiguous source contributes new usage")
+                }
+                let db = try openDatabase(dbPath, readonly: true)
+                let uuids = try db.prepare("SELECT message_uuid FROM token_usage ORDER BY message_uuid")
+                    .compactMap { $0[0] as? String }
+                expectEqual(uuids, ["new-message", "new-spend", "old-message"], "historical and replacement messages survive the upgrade")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM transcript_import_stamps") as? Int64, 2,
+                            "both replacement sources have durable stamps")
+                let unchanged = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(unchanged.filesSkipped, 2, "the backfilled stamps skip the same sources next time")
+            } catch {
+                checks += 1
+                failures.append("transcript legacy stamp upgrade test threw: \(error)")
             }
         }
     }
@@ -12602,6 +12646,40 @@ enum SelfTest {
         expectEqual(redactHomePaths(inText: "open /mnt/backups/home/al/log or /mnt/Users/other/file", home: "/home/al"),
                     "open /mnt/backups/home/al/log or /mnt/Users/other/file",
                     "home directory names inside an unrelated path are preserved")
+    }
+
+    private static func testCLIPathRedaction() {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping CLI redaction checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        do {
+            let name = "Selftest \(UUID().uuidString)"
+            for home in ["/Users/\(name)", "//home/\(name)"] {
+                let root = home + "/.claude/projects"
+                let db = home + "/usage.db"
+                let command = ["\(reentryGuardEnvKey)=1", cli]
+                let sync = try AccountSyncRemote.runProcess(
+                    executable: "/usr/bin/env", arguments: command + ["tokens", "sync", "--root", root, "--db", db], timeout: 60)
+                expectEqual(sync.status, 1, "sync reports the missing transcript root")
+                expectEqual(String(decoding: sync.stdout, as: UTF8.self),
+                            "Scanning ~/.claude/projects (up to \(TranscriptImporter.defaultFileBudget) file(s) this run)\n",
+                            "sync's scanning line redacts the entire home component")
+                expectEqual(String(decoding: sync.stderr, as: UTF8.self),
+                            "Error: No Claude Code transcript directory at ~/.claude/projects — nothing to import.\n",
+                            "sync's missing-root diagnostic redacts the entire home component")
+                for options in [[], ["--no-recompute"]] {
+                    let calibration = try AccountSyncRemote.runProcess(
+                        executable: "/usr/bin/env", arguments: command + ["calibrate", "--db", db] + options, timeout: 60)
+                    expectEqual(calibration.status, 1, "calibration reports a missing database")
+                    expectEqual(String(decoding: calibration.stderr, as: UTF8.self),
+                                "Error: No usage database at ~/usage.db — nothing to calibrate.\n",
+                                "calibration's missing-database diagnostic redacts the entire home component")
+                }
+            }
+        } catch {
+            expect(false, "CLI path redaction test threw: \(error)")
+        }
     }
 
     /// The transcript root honors Claude Code's own `CLAUDE_CONFIG_DIR` and

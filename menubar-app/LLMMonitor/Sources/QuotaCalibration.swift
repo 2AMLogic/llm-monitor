@@ -415,7 +415,7 @@ enum QuotaCalibration {
         now: Date = Date()
     ) throws -> RecomputeResult {
         guard FileManager.default.fileExists(atPath: dbPath) else {
-            throw CalibrationError.databaseMissing(redactHomePaths(inText: dbPath))
+            throw CalibrationError.databaseMissing(redactHomePath(dbPath))
         }
 
         let db: Connection
@@ -810,7 +810,7 @@ enum QuotaCalibration {
         now: Date = Date()
     ) throws -> [DailyRow] {
         guard FileManager.default.fileExists(atPath: dbPath) else {
-            throw CalibrationError.databaseMissing(redactHomePaths(inText: dbPath))
+            throw CalibrationError.databaseMissing(redactHomePath(dbPath))
         }
         let db: Connection
         do {
