@@ -12,6 +12,7 @@ trap 'echo "Packaging test failed on line $LINENO: $BASH_COMMAND" >&2' ERR
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 constant_file="menubar-app/LLMMonitor/Sources/UsageStore.swift"
+host_os=$(uname -s)
 
 case "${1:-}" in
     "") mode=stubbed ;;
@@ -37,9 +38,12 @@ policy_command() {
     sed -n "s/^- $1: \`\(.*\)\`\$/\1/p" "$repo/.repo/release-policy.md"
 }
 
+# On macOS the plist is read with PlistBuddy and linted with plutil, always:
+# the choice is by platform, not by which tools happen to exist, so a pass
+# there means both ran. Other hosts have neither and read the XML directly.
 plist_value() {
     local plist="$1" key="$2"
-    if [[ -x /usr/libexec/PlistBuddy ]]; then
+    if [[ "$host_os" == Darwin ]]; then
         /usr/libexec/PlistBuddy -c "Print :$key" "$plist"
     else
         sed -n "/<key>$key<\/key>/{n;s/.*<string>\(.*\)<\/string>.*/\1/p;}" "$plist"
@@ -58,7 +62,7 @@ check_bundle() {
     actual=$("$app/Contents/MacOS/LLMMonitor" --version)
     [[ "$actual" == "llm-monitor $expected" ]] \
         || fail "bundled executable printed '$actual', expected 'llm-monitor $expected'"
-    if command -v plutil >/dev/null 2>&1; then
+    if [[ "$host_os" == Darwin ]]; then
         plutil -lint "$plist" >/dev/null || fail "plutil -lint rejected $plist"
     fi
 }
@@ -159,7 +163,7 @@ run_stubbed() {
 run_real() {
     local work="$fixture/checkout" before="$fixture/before"
     local read_command bump_command current next changed
-    [[ "$(uname -s)" == Darwin ]] || { echo "--real needs macOS (BSD sed, a macOS release build)" >&2; exit 2; }
+    [[ "$host_os" == Darwin ]] || { echo "--real needs macOS (BSD sed, a macOS release build)" >&2; exit 2; }
 
     mkdir -p "$work"
     tar -cf - -C "$repo" --exclude .build .repo scripts menubar-app | tar -xf - -C "$work"
