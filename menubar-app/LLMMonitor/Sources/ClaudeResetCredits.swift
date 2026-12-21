@@ -130,7 +130,8 @@ enum ClaudeResetCredits {
         return ResetAdvisor.Resets(
             usableNow: anyUsable ? true : (anyReported ? false : nil),
             count: count,
-            endsAt: endsAt
+            endsAt: endsAt,
+            claudeGrants: reading.grants
         )
     }
 
