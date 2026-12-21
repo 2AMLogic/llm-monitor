@@ -291,7 +291,11 @@ enum AccountSyncCLI {
         }
 
         guard FileManager.default.fileExists(atPath: dbPath) else {
-            print("No accounts registered yet (no database at \(dbPath)).")
+            if asJSON {
+                printListJSON([])
+            } else {
+                print("No accounts registered yet (no database at \(dbPath)).")
+            }
             exit(0)
         }
 
@@ -327,17 +331,16 @@ enum AccountSyncCLI {
         if let filter = providerFilter {
             providers = providers.filter { $0 == filter }
         }
+        if asJSON {
+            printListJSON(entries.filter { providers.contains($0.poolInput.account.provider) })
+            exit(0)
+        }
         guard !providers.isEmpty else {
             if let filter = providerFilter {
                 print("No accounts for provider \(filter.displayName).")
             } else {
                 print("No accounts registered.")
             }
-            exit(0)
-        }
-
-        if asJSON {
-            printListJSON(entries.filter { providers.contains($0.poolInput.account.provider) })
             exit(0)
         }
 

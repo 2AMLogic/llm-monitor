@@ -1,5 +1,5 @@
 import Foundation
-// `signal` / `sigaction` / `SIGPIPE` / `SIG_IGN` are POSIX, not Foundation:
+// `signal` / `SIGPIPE` / `SIG_IGN` are POSIX, not Foundation:
 // Linux's swift-corelibs-foundation does not re-export them, so the platform
 // module has to be imported explicitly for the headless build.
 #if canImport(Glibc)
@@ -47,11 +47,13 @@ enum SubprocessIO {
 
     /// Run one short-lived tool to completion and capture both streams — the
     /// spawn/drain/deadline loop a one-shot helper call needs, spelled once.
-    /// `input`, when given, is written to the child's stdin and the pipe
-    /// closed; otherwise stdin is `/dev/null`. Nil only when nothing could be
-    /// spawned. Suspends on `Task.sleep` rather than `waitUntilExit()` (which
-    /// hangs off the main thread), and a child still running at `timeout`
-    /// takes SIGTERM then SIGKILL and comes back with a nil status.
+    /// `environment`, when given, is the child's whole environment; nil lets
+    /// it inherit this process's. `input`, when given, is written to the
+    /// child's stdin and the pipe closed; otherwise stdin is `/dev/null`. Nil
+    /// only when nothing could be spawned. Suspends on `Task.sleep` rather
+    /// than `waitUntilExit()` (which hangs off the main thread), and a child
+    /// still running at `timeout` takes SIGTERM then SIGKILL and comes back
+    /// with a nil status.
     ///
     /// A descendant can inherit the output pipes and hold them open long after
     /// the child itself is gone. `drainTimeout` bounds the wait for each
@@ -59,6 +61,7 @@ enum SubprocessIO {
     static func runCapturing(
         executable: String,
         arguments: [String],
+        environment: [String: String]? = nil,
         input: Data? = nil,
         timeout: TimeInterval,
         drainTimeout: TimeInterval = 5
@@ -67,6 +70,7 @@ enum SubprocessIO {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if let environment { process.environment = environment }
         let outPipe = Pipe()
         let errPipe = Pipe()
         let inPipe = input == nil ? nil : Pipe()
@@ -147,30 +151,6 @@ enum SubprocessIO {
         signal(SIGPIPE, SIG_IGN)
         return true
     }()
-
-    /// True when SIGPIPE's current disposition is `SIG_IGN`.
-    ///
-    /// A read-only `sigaction` probe rather than `signal(SIGPIPE, SIG_IGN)`'s
-    /// return value: the latter would *install* the very disposition it reports,
-    /// which is useless to a self-test asking whether some other code path
-    /// installed it.
-    static var sigpipeIsIgnored: Bool {
-        var current = sigaction()
-        guard sigaction(SIGPIPE, nil, &current) == 0 else { return false }
-        #if canImport(Glibc)
-        let handler = current.__sigaction_handler.sa_handler
-        #else
-        let handler = current.__sigaction_u.__sa_handler
-        #endif
-        return handlerBits(handler) == handlerBits(SIG_IGN)
-    }
-
-    /// C function pointers are not `Equatable` in Swift, so dispositions are
-    /// compared by address. `SIG_DFL` is address 0, which is also what `nil`
-    /// maps to — harmless, since both answer "not ignored".
-    private static func handlerBits(_ handler: (@convention(c) (Int32) -> Void)?) -> UInt {
-        handler.map { UInt(bitPattern: unsafeBitCast($0, to: UnsafeRawPointer.self)) } ?? 0
-    }
 }
 
 /// Reads one child-process pipe to EOF on a dedicated thread.

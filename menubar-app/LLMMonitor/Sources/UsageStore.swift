@@ -349,14 +349,15 @@ func isStrandedCodexIdentity(
 ///    `hasCodexHome` here reads only `accounts.codex_home`. The claim is
 ///    therefore stated in terms of the token/home shape, not `is_active`; see
 ///    the qualification recorded there.
-/// 3. *It carries live risk for no reachable benefit.* `deactivateCredential`
-///    has no callers anywhere in the package (superseded by `deleteAccount`,
-///    #106), so `is_active = 0` alongside a stored token only arises from
-///    importing a pre-#106 database. Meanwhile `openAIAccountCount()` shares
-///    this fragment and **fails closed** on purpose — undercounting OpenAI
-///    accounts is what licenses the ambient home. Making that count depend on a
-///    column nothing writes would move a host toward `.ambient` on the strength
-///    of an unreachable state.
+/// 3. *It carries live risk for no reachable benefit.* No code in the package
+///    deactivates a credential: `deactivateCredential`, the one function that
+///    set `is_active = 0` itself, was superseded by `deleteAccount` (#106) and
+///    has since been removed, so `is_active = 0` alongside a stored token only
+///    arises from importing a pre-#106 database. Meanwhile
+///    `openAIAccountCount()` shares this fragment and **fails closed** on
+///    purpose — undercounting OpenAI accounts is what licenses the ambient
+///    home. Making that count depend on a column nothing writes would move a
+///    host toward `.ambient` on the strength of an unreachable state.
 ///
 /// `SelfTest.testStoredTokenPredicateAgreesAcrossSurfaces` pins both halves of
 /// this decision.
@@ -614,6 +615,21 @@ class UsageStore: ObservableObject {
             CREATE INDEX IF NOT EXISTS idx_token_usage_timestamp ON token_usage(timestamp DESC);
             CREATE INDEX IF NOT EXISTS idx_token_sessions_account
                 ON token_sessions(inferred_account_id);
+            -- Scan stamps for transcripts that were read successfully and
+            -- carried no usage-bearing record (#441). Such a file gets no
+            -- `token_sessions` row — that table stays reserved for transcripts
+            -- with usage — so without a stamp of its own every later run
+            -- would open the same empty file again, and under the per-run
+            -- budget it would take the same slot on every run while the older
+            -- files behind it were never reached. `last_import_ts` holds what
+            -- `token_sessions.last_import_ts` holds: the file's mtime observed
+            -- at the read.
+            CREATE TABLE IF NOT EXISTS token_scan_stamps (
+                session_id TEXT NOT NULL,
+                project_path TEXT NOT NULL,
+                last_import_ts TEXT NOT NULL,
+                PRIMARY KEY (session_id, project_path)
+            );
             -- Daily quota-calibration series (#198): what one weekly
             -- rate-limit point costs, per UTC day, pool-wide and per account.
             -- Written only by `QuotaCalibration.recompute`, which rewrites a

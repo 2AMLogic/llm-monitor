@@ -13,7 +13,9 @@ import Foundation
 /// any other identity field from the body.
 ///
 /// Every field is optional: a missing field is *unknown*, never 0. A `null`
-/// (or absent) `cedar_ember` is "no reset data", not "zero resets".
+/// (or absent) `cedar_ember` is "no reset data", not "zero resets". Only an
+/// explicitly empty `grants` array is zero: an element that is not an object
+/// rejects the whole body (#443), never a shorter or empty list.
 ///
 /// Portable core: Foundation only.
 enum ClaudeResetCredits {
@@ -53,8 +55,20 @@ enum ClaudeResetCredits {
         case grants([Grant])
     }
 
+    /// One element of the pasted `grants` array that is not a grant object.
+    struct MalformedGrant: Equatable, Sendable {
+        /// Zero-based position in the `grants` array.
+        var index: Int
+        /// What the element was instead: `a string`, `an array`, `null`, or
+        /// `a number or boolean`. Never the element's value, which comes from
+        /// a pasted body that can carry identity fields.
+        var kind: String
+    }
+
     enum ParseError: Error, Equatable {
         case notJSON
+        /// The `grants` array held elements that are not objects (#443).
+        case malformedGrants([MalformedGrant])
     }
 
     /// Accepts either the whole usage body (with a `cedar_ember` key) or the
@@ -73,7 +87,12 @@ enum ClaudeResetCredits {
         }
         guard let rawGrants = object["grants"] as? [Any] else { return .noResetData }
         var grants: [Grant] = []
-        for case let g as [String: Any] in rawGrants {
+        var malformed: [MalformedGrant] = []
+        for (index, element) in rawGrants.enumerated() {
+            guard let g = element as? [String: Any] else {
+                malformed.append(MalformedGrant(index: index, kind: jsonKind(element)))
+                continue
+            }
             grants.append(Grant(
                 id: g["id"] as? String,
                 label: g["label"] as? String,
@@ -85,7 +104,29 @@ enum ClaudeResetCredits {
                 clears: (g["clears"] as? [Any])?.compactMap { $0 as? String }
             ))
         }
+        // One wrong-shaped element rejects the whole list (#443). Skipping it
+        // would return a shorter list, or `[]`, and the import would store that
+        // over the last good reading as if resets had been spent.
+        guard malformed.isEmpty else { throw ParseError.malformedGrants(malformed) }
         return .grants(grants)
+    }
+
+    /// Names a non-object JSON value. A number and a boolean share one label
+    /// because `JSONSerialization` hands both back as `NSNumber`, and telling
+    /// them apart is platform-specific.
+    private static func jsonKind(_ any: Any) -> String {
+        if any is NSNull { return "null" }
+        if any is String { return "a string" }
+        if any is [Any] { return "an array" }
+        return "a number or boolean"
+    }
+
+    /// The malformed elements as one line for the import's error message:
+    /// `grants[0] is a string, grants[2] is null`. Names the first five and
+    /// counts the rest, so a wrong paste cannot flood the terminal.
+    static func describe(_ malformed: [MalformedGrant]) -> String {
+        let shown = malformed.prefix(5).map { "grants[\($0.index)] is \($0.kind)" }.joined(separator: ", ")
+        return malformed.count > 5 ? "\(shown) (and \(malformed.count - 5) more)" : shown
     }
 
     private static func intValue(_ any: Any?) -> Int? {
@@ -130,7 +171,8 @@ enum ClaudeResetCredits {
         return ResetAdvisor.Resets(
             usableNow: anyUsable ? true : (anyReported ? false : nil),
             count: count,
-            endsAt: endsAt
+            endsAt: endsAt,
+            claudeGrants: reading.grants
         )
     }
 

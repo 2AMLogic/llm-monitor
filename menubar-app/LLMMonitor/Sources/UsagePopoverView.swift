@@ -989,10 +989,11 @@ struct UsagePopoverView: View {
     }
 
     /// Removes the account and everything keyed to it — including its
-    /// credential rows, which `deleteAccount` deletes outright. The previous
-    /// `deactivateCredential` pass this used to make is gone with them: it
-    /// only flipped `is_active = 0` and left the plaintext token on disk
-    /// under an account row that was about to disappear (#106).
+    /// credential rows, which `deleteAccount` deletes outright. The separate
+    /// deactivation pass this used to make first (`deactivateCredential`, a
+    /// since-removed `OAuthPoller` function) is gone with them: it only
+    /// flipped `is_active = 0` and left the plaintext token on disk under an
+    /// account row that was about to disappear (#106).
     private func removeAccount(_ account: Account) {
         store.deleteAccount(accountId: account.id)
     }

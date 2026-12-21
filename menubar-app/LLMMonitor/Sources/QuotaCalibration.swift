@@ -309,8 +309,6 @@ enum QuotaCalibration {
 
         let weightsVersion: String
         let computedAt: String
-
-        var rawTokens: Int { tokens?.raw ?? 0 }
     }
 
     /// The four `token_usage` counters, summed.
