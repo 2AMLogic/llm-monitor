@@ -41,8 +41,8 @@ enum CalibrationCLI {
                     i += 1
                 case "--min-points":
                     let raw = CLIArgs.requireValue(args, i, option: "--min-points")
-                    guard let value = Double(raw), value >= 0 else {
-                        CLIArgs.fail("--min-points requires a non-negative number")
+                    guard let value = parseMinPoints(raw) else {
+                        CLIArgs.fail("--min-points requires a finite non-negative number")
                     }
                     minPoints = value
                     i += 1
@@ -107,6 +107,11 @@ enum CalibrationCLI {
     enum OutputFormat: String {
         case json
         case csv
+    }
+
+    static func parseMinPoints(_ raw: String) -> Double? {
+        guard let value = Double(raw), value.isFinite, value >= 0 else { return nil }
+        return value
     }
 
     private static func printUsage() {
