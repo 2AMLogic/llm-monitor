@@ -5804,7 +5804,7 @@ enum SelfTest {
                 // with loom-daemon installed there decided this answer (#468).
                 let emptyBin = dir.appendingPathComponent("empty-bin").path
                 try FileManager.default.createDirectory(atPath: emptyBin, withIntermediateDirectories: true)
-                let noDaemonOnPath = ["PATH": "/nowhere", "HOME": dir.path]
+                let noDaemonOnPath = ["PATH": emptyBin, "HOME": dir.path]
                 expectEqual(
                     LoomAccountsCheck.resolveBinary(
                         environment: noDaemonOnPath, fallbackDirectories: ["~/.local/bin", emptyBin, dir.path]),
