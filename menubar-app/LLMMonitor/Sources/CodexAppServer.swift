@@ -115,18 +115,28 @@ func redactHomePath(_ path: String) -> String {
 /// `home` is a parameter only so `selftest` can exercise a home it does not
 /// have; every production caller takes the default.
 func redactHomePaths(inText text: String, home: String = NSHomeDirectory()) -> String {
-    // A diagnostic can quote a path, assign it to a key or print a file URL.
-    // A slash in the middle of an existing path does not start a new one.
-    let start = #"(?:^|(?<=[\s'"`“‘(\[={:;,])|(?<=file://))"#
+    let homeComponents = home.drop(while: { $0 == "/" })
+    let ownHome = homeComponents.isEmpty ? "" : NSRegularExpression.escapedPattern(for: String(homeComponents)) + "|"
+    func homePattern(account: String) -> String {
+        "/+(?:" + ownHome + "(?:Users|home)/+" + account + ")"
+    }
+
+    // Within a quoted path, spaces and other quote characters belong to the
+    // account name. Leave the enclosing quotes and any file:// prefix in place.
+    let quotes = [("'", "'"), ("\"", "\""), ("`", "`"), ("“", "”"), ("‘", "’")]
+    let quoted = quotes.map { open, close in
+        let start = #"(?<=\#(open)(?:file://)?)"#
+        return start + homePattern(account: #"[^/\r\n\#(close)]+"#) + #"(?=/|\#(close))"#
+    }
+
+    // In prose a path can follow a separator or file://. Keep the two slashes
+    // of a URL scheme and only match at the beginning of an absolute path.
+    let start = #"(?:^|(?<=[\s'"`“‘(\[={;,])|(?<=:)(?!//)|(?<=file://))"#
     // Keep trailing diagnostic punctuation, including a colon after a bare
     // home. Punctuation inside an account name still belongs to that name.
     let end = #"(?=/|$|[\s'"`”’]|[)\]},;:.]+(?=\s|$))"#
-    var homes = #"(?:/Users|/home)/[^/\s'"`“”‘’]+?"#
-    if !home.isEmpty, home != "/" {
-        let literalHome = NSRegularExpression.escapedPattern(for: home)
-        homes = literalHome + "|" + homes
-    }
-    let pattern = start + "(?:" + homes + ")" + end
+    let unquoted = start + homePattern(account: #"[^/\s'"`“”‘’]+?"#) + end
+    let pattern = (quoted + [unquoted]).joined(separator: "|")
     let regex = try! NSRegularExpression(pattern: pattern)
     return regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "~")
 }

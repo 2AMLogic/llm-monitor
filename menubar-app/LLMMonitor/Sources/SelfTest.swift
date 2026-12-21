@@ -11491,6 +11491,11 @@ enum SelfTest {
                 #!/bin/sh
                 trap 'echo reaped > "$MARKER"' EXIT
                 echo "error: invalid value 'untrusted' for '--ask-for-approval' (config: \(home)/.codex-fixture/config.toml)" >&2
+                cat >&2 <<'DIAGNOSTIC'
+                open //home/alice/.codex/config.toml
+                open '/Users/Alice Smith/.codex/config.toml'
+                open "///home//Casey O'Brien" (from /mnt/backups/home/alice)
+                DIAGNOSTIC
                 exit 2
                 """)
                 let argFailClient = CodexAppServerClient(
@@ -11514,8 +11519,14 @@ enum SelfTest {
                     }
                     expect(detail.contains("invalid value 'untrusted'"),
                            "the child's stderr is surfaced in the early-exit error: \(detail)")
-                    expect(!detail.contains(home) && detail.contains("~/.codex-fixture/config.toml"),
+                    expect(detail.contains("(config: ~/.codex-fixture/config.toml)"),
                            "a home path in the child's stderr is collapsed to ~ before it can be persisted: \(detail)")
+                    expect(detail.contains("open ~/.codex/config.toml"),
+                           "repeated leading slashes in child stderr still identify an absolute home: \(detail)")
+                    expect(detail.contains("open '~/.codex/config.toml'"),
+                           "the entire quoted account name is redacted from child stderr: \(detail)")
+                    expect(detail.contains(#"open "~" (from /mnt/backups/home/alice)"#),
+                           "a quoted bare home collapses and the interior home directory is preserved: \(detail)")
                 }
 
                 expectEqual(redactHomePaths(inText: "open /home/bob/.codex/auth.json: EACCES (see /Users/alice/x.log)"),
@@ -12910,6 +12921,8 @@ enum SelfTest {
                     "/srv/svc-old/file", "the own home must match a whole path component")
         expectEqual(redactHomePaths(inText: "file:///Users/al.review/log (from /srv/svc): denied", home: "/srv/svc"),
                     "file://~/log (from ~): denied", "file URLs and punctuated home paths redact in diagnostics")
+        expectEqual(redactHomePaths(inText: "see “file:////home/al review/log” or ///srv/svc/log", home: "/srv/svc"),
+                    "see “file://~/log” or ~/log", "quoted file URLs and custom homes retain their suffixes")
         expectEqual(redactHomePaths(inText: "open /mnt/backups/home/al/log or /mnt/Users/other/file", home: "/home/al"),
                     "open /mnt/backups/home/al/log or /mnt/Users/other/file",
                     "home directory names inside an unrelated path are preserved")
