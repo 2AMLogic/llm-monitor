@@ -139,8 +139,8 @@ enum RankingExporter {
     /// are **explicit** — the self-test uses this against a scratch directory
     /// rather than a `HOME` override, which `homeDirectoryForCurrentUser`
     /// ignores on macOS (issue #16).
-    static func exportNow(dbPath: String, outputPath: String) {
-        queue.sync { exportSync(dbPath: dbPath, outputPath: outputPath) }
+    static func exportNow(dbPath: String, outputPath: String, now: Date = Date()) {
+        queue.sync { exportSync(dbPath: dbPath, outputPath: outputPath, now: now) }
     }
 
     // MARK: - Status mapping
@@ -187,7 +187,8 @@ enum RankingExporter {
 
     private static func exportSync(
         dbPath: String = defaultDBPath,
-        outputPath: String = defaultOutputPath
+        outputPath: String = defaultOutputPath,
+        now: Date = Date()
     ) {
         guard FileManager.default.fileExists(atPath: dbPath) else { return }
 
@@ -244,7 +245,6 @@ enum RankingExporter {
             // popover's provider tabs and `accounts list` print, over every
             // configured account, never a recount. Each account's status is
             // the exported status itself.
-            let now = Date()
             var poolInputs: [PoolAccountInput] = []
             for row in accountRows {
                 let reading = statusReading(db: db, accountId: row.id, provider: row.provider, now: now)
@@ -263,7 +263,7 @@ enum RankingExporter {
                     status: reading.status
                 ))
             }
-            let poolTallies = ProviderPoolSummary.tallyByProvider(poolInputs)
+            let poolTallies = ProviderPoolSummary.tallyByProvider(poolInputs, now: now)
 
             for row in accountRows {
                 // Acceptance criterion: accounts with a NULL email are excluded
@@ -281,7 +281,7 @@ enum RankingExporter {
 
             let payload: [String: Any] = [
                 "schema": schemaVersion,
-                "generated_at": iso8601(Date()),
+                "generated_at": iso8601(now),
                 "accounts": accountObjects,
             ]
 
@@ -382,7 +382,7 @@ enum RankingExporter {
             }
             if !resetCredits.isEmpty {
                 resetCredits["observed_at"] = iso8601(claude.observedAt)
-                if ClaudeResetCredits.isStale(claude) { resetCredits["stale"] = true }
+                if ClaudeResetCredits.isStale(claude, now: now) { resetCredits["stale"] = true }
                 obj["reset_credits"] = resetCredits
             }
         }
@@ -393,7 +393,7 @@ enum RankingExporter {
         // nothing in this app calls anything that spends one. Omitted
         // entirely for `none`/unknown (see the header's `reset_advice`
         // section); `expires_at` only when the reading reports an expiry.
-        let advice = resetAdvice(from: reading, pool: pool)
+        let advice = resetAdvice(from: reading, pool: pool, now: now)
         if advice.state != .none {
             var adviceObj: [String: Any] = ["state": advice.state.jsonKey]
             if let reason = advice.reason { adviceObj["reason"] = reason }
@@ -420,13 +420,13 @@ enum RankingExporter {
     /// reset data advises `none` — the key is omitted upstream, never zeroed.
     private static func resetAdvice(
         from reading: AccountStatusReading,
-        pool: ResetAdvisor.Pool
+        pool: ResetAdvisor.Pool,
+        now: Date
     ) -> ResetAdvisor.Advice {
         // One instant for the mapping and the rule (#392): the app-server
         // shape's per-credit expiries are filtered against `now` when the
         // reading is mapped, so a second clock read here could judge a
         // different credit than the one the mapping selected.
-        let now = Date()
         return ResetAdvisor.advise(
             usage: ResetAdvisor.Usage(
                 weeklyUsedPercent: reading.weeklyPercent,
