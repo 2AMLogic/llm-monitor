@@ -8342,6 +8342,28 @@ enum SelfTest {
             claudeRecord.claudeResets = .init(grants: held, observedAt: now)
             expectEqual(ResetAdvisor.resets(for: claudeRecord, now: now), heldResets,
                         "resets(for:now:) delegates to Claude reading when present")
+
+            // The quietest advice may have the earliest date. Choose the state
+            // first, then the earliest deadline among grants in that state.
+            func grantAdvice(_ grants: [ClaudeResetCredits.Grant]) -> ResetAdvisor.Advice {
+                ResetAdvisor.advise(
+                    usage: .init(weeklyUsedPercent: 99, weeklyResetsAt: now.addingTimeInterval(30 * 3600)),
+                    resets: ClaudeResetCredits.resets(from: .init(grants: grants, observedAt: now)),
+                    pool: .init(usableFraction: 0.5), now: now)
+            }
+            let notice = ClaudeResetCredits.Grant(resetsLeft: 1, endsAt: "2026-11-19T08:00:00Z", usableNow: false)
+            let undated = ClaudeResetCredits.Grant(resetsLeft: 1, usableNow: true)
+            let spend = grantAdvice([notice, undated])
+            expectEqual(spend.state, .useNow, "an undated usable grant outranks another grant's quiet notice")
+            expect(spend.expiresAt == nil, "the undated grant never borrows the quiet grant's expiry")
+            let earlier = ClaudeResetCredits.Grant(resetsLeft: 1, endsAt: "2026-11-20T00:00:00Z", usableNow: true)
+            let later = ClaudeResetCredits.Grant(resetsLeft: 1, endsAt: "2026-11-21T00:00:00Z", usableNow: true)
+            let grants = [notice, undated, later, earlier]
+            let expiring = grantAdvice(grants)
+            expectEqual(expiring.state, .expiring, "an expiring usable grant outranks use_now and expires_soon")
+            expectEqual(expiring.expiresAt, earlier.endsAtDate, "the earliest qualifying expiry wins")
+            expectEqual(grantAdvice(grants.reversed()), expiring, "advice is independent of grant order")
+
             var codexRecord = UsageRecord(
                 id: 2, accountId: "codex-a", timestamp: now, primaryPercent: nil,
                 sessionPercent: nil, weeklyAllPercent: 99, weeklySONnetPercent: nil,
@@ -8418,22 +8440,58 @@ enum SelfTest {
                 expectEqual(try db.scalar("SELECT COUNT(*) FROM claude_reset_readings") as? Int64, 1,
                             "one row per account")
 
+                func exportedAccount() throws -> [String: Any]? {
+                    let output = dir.appendingPathComponent("ranking.json")
+                    RankingExporter.exportNow(dbPath: dbPath, outputPath: output.path, now: now)
+                    let root = try JSONSerialization.jsonObject(with: Data(contentsOf: output)) as? [String: Any]
+                    return (root?["accounts"] as? [[String: Any]])?.first
+                }
+
                 // Mixed grant set: applicable_available_count sums only usable grants, not total held.
                 let mixedGrants: [ClaudeResetCredits.Grant] = [
                     .init(type: "weekly", resetsLeft: 1, usableNow: false),
                     .init(type: "full", resetsLeft: 1, usableNow: true),
                 ]
-                try store.saveClaudeResets(matching: "org-a", grants: mixedGrants, observedAt: Date())
-                let rankingPath = dir.appendingPathComponent("ranking.json").path
-                RankingExporter.exportNow(dbPath: dbPath, outputPath: rankingPath)
-                let rankingRoot = try JSONSerialization.jsonObject(
-                    with: Data(contentsOf: URL(fileURLWithPath: rankingPath))) as? [String: Any]
-                let exportedAcct = (rankingRoot?["accounts"] as? [[String: Any]])?.first
-                let exportedCredits = exportedAcct?["reset_credits"] as? [String: Any]
+                try store.saveClaudeResets(matching: "org-a", grants: mixedGrants, observedAt: now)
+                let exportedCredits = try exportedAccount()?["reset_credits"] as? [String: Any]
                 expectEqual(exportedCredits?["available_count"] as? Int, 2,
                             "ranking.json available_count sums all held grants")
                 expectEqual(exportedCredits?["applicable_available_count"] as? Int, 1,
                             "ranking.json applicable_available_count sums only usable grants")
+
+                // Natural recovery in four hours rules out the pool-short spend rule.
+                try db.run("""
+                    INSERT INTO usage_history (account_id, timestamp, weekly_all_percent, weekly_reset)
+                    VALUES ('org-a', ?, 99, '2026-11-19T04:00:00Z')
+                """, stamp)
+                @MainActor
+                func checkGrants(unusableUntil: String, usableUntil: String,
+                                 state: String, expiresAt: String, line: String) throws {
+                    let grants: [ClaudeResetCredits.Grant] = [
+                        .init(resetsLeft: 1, endsAt: unusableUntil, usableNow: false),
+                        .init(resetsLeft: 1, endsAt: usableUntil, usableNow: true),
+                    ]
+                    try store.saveClaudeResets(matching: "org-a", grants: grants, observedAt: now)
+                    store.loadFromDatabase()
+                    let adviceLine = store.latestUsage["org-a"].flatMap {
+                        ResetAdvisor.displayLine(record: $0, poolTally: nil, now: now)
+                    }
+                    expectEqual(adviceLine, line, "accounts list advice for \(state)")
+
+                    let account = try exportedAccount()
+                    let credits = account?["reset_credits"] as? [String: Any]
+                    expectEqual(credits?["available_count"] as? Int, 2, "both held grants count toward the balance")
+                    expectEqual(credits?["applicable_available_count"] as? Int, 1, "only the usable grant counts as applicable")
+                    let advice = account?["reset_advice"] as? [String: Any]
+                    expectEqual(advice?["state"] as? String, state, "ranking.json selects \(state)")
+                    expectEqual(advice?["expires_at"] as? String, expiresAt, "ranking.json uses the \(state) grant's expiry")
+                }
+                try checkGrants(unusableUntil: "2026-11-18T23:00:00Z", usableUntil: "2026-11-20T00:00:00Z",
+                                state: "expiring", expiresAt: "2026-11-20T00:00:00Z",
+                                line: "weekly 99% used — stored reset expires in 1 day")
+                try checkGrants(unusableUntil: "2026-11-19T08:00:00Z", usableUntil: "2026-12-19T00:00:00Z",
+                                state: "expires_soon", expiresAt: "2026-11-19T08:00:00Z",
+                                line: "unused stored reset expires in 8 hrs")
 
                 // End-to-end CLI import against a missing DB and a pre-#285 DB (no claude_reset_readings).
                 if let cli = resolveCLIBinary() {

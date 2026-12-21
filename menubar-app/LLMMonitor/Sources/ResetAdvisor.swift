@@ -27,7 +27,7 @@ import Foundation
 /// "resets: unknown". Of the Codex shapes, `wham/usage` carries no expiry
 /// (#298), so only rule 1 fires from it; `codex app-server` carries each
 /// credit's own expiry (#392), so rules 2 and the notice fire from it too.
-/// The Claude feed will add a third source for the same struct.
+/// Pasted Claude readings report each grant's own balance, usability and expiry.
 ///
 /// Portable core: Foundation only, no AppKit / SwiftUI / Combine / os.Logger
 /// — builds and tests on Linux.
@@ -52,8 +52,8 @@ enum ResetAdvisor {
     /// means **unknown** — the reading carried no reset data — never 0. The
     /// Codex shapes fill it: `wham/usage` (#298) gives `usableNow`/`count`
     /// and no expiry, `codex app-server` (#392) gives `count` plus the
-    /// per-credit expiry that makes `endsAt` known. The Claude `cedar_ember`
-    /// feed (#285) will only have to fill this same struct.
+    /// per-credit expiry that makes `endsAt` known. For Claude these fields
+    /// summarize the import, and the grants carry the inputs for advice.
     struct Resets: Sendable, Equatable {
         /// An unused reset could be spent right now: `wham`'s
         /// `applicable_available_count > 0`, or — for the app-server shape,
@@ -64,8 +64,12 @@ enum ResetAdvisor {
         var count: Int?
         /// When the stored reset lapses: the earliest unexpired `available`
         /// credit's `expiresAt` for the app-server shape; nil for the `wham`
-        /// shape, which reports no expiry (the Claude feed will).
+        /// shape, which reports no expiry. For Claude this is the earliest
+        /// expiry among grants with a positive reported balance.
         var endsAt: Date?
+        /// Claude reports usability and expiry per grant. Its account summary
+        /// can combine values from different grants, so advice uses these rows.
+        var claudeGrants: [ClaudeResetCredits.Grant]?
 
         /// False only when the reading reported *nothing* about resets at
         /// all — the "resets: unknown" case.
@@ -110,15 +114,16 @@ enum ResetAdvisor {
         }
     }
 
-    enum State: Sendable, Equatable {
-        case none
+    /// In policy order, most urgent first.
+    enum State: Int, Sendable, Equatable {
+        /// Rule 2: spend one because it lapses soon.
+        case expiring
         /// Rule 1: spend one because the pool is short and the window is far
         /// from recovering.
         case useNow
-        /// Rule 2: spend one because it lapses soon.
-        case expiring
         /// The quiet 48 h notice — nothing lapses unseen.
         case expiresSoon
+        case none
 
         /// `ranking.json`'s `reset_advice.state` spelling.
         var jsonKey: String {
@@ -141,6 +146,11 @@ enum ResetAdvisor {
         let expiresAt: Date?
 
         static let none = Advice(state: .none, reason: nil, expiresAt: nil)
+
+        /// Among grants with the same advice, prefer the earliest known deadline.
+        fileprivate var priority: (Int, TimeInterval) {
+            (state.rawValue, expiresAt?.timeIntervalSinceReferenceDate ?? .infinity)
+        }
     }
 
     /// The Codex mapping (#298, #392), spelled once so the usability rule
@@ -212,8 +222,18 @@ enum ResetAdvisor {
         resets(claudeResets: record.claudeResets, codexCredits: record.resetCredits, now: now)
     }
 
-    /// The one rule. Pure: same inputs, same advice, no clock reads.
     static func advise(usage: Usage, resets: Resets, pool: Pool, now: Date) -> Advice {
+        guard let grants = resets.claudeGrants else {
+            return evaluate(usage: usage, resets: resets, pool: pool, now: now)
+        }
+        return grants.lazy.filter { ($0.resetsLeft ?? 0) > 0 }.map { grant in
+            let held = Resets(usableNow: grant.usableNow, count: grant.resetsLeft, endsAt: grant.endsAtDate)
+            return evaluate(usage: usage, resets: held, pool: pool, now: now)
+        }.min { $0.priority < $1.priority } ?? .none
+    }
+
+    /// Apply the rules to a single Claude grant or a Codex credit reading.
+    private static func evaluate(usage: Usage, resets: Resets, pool: Pool, now: Date) -> Advice {
         guard resets.isKnown else { return .none }
 
         // A reset whose expiry has already passed is gone — it cannot be
