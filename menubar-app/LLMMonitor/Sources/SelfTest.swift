@@ -59,6 +59,7 @@ enum SelfTest {
         ("OpenAIUsageResponseMapping", { testOpenAIUsageResponseMapping() }),
         ("OpenAIResetCredits", { testOpenAIResetCredits() }),
         ("ClaudeResetCredits", { testClaudeResetCredits() }),
+        ("ClaudeResetListBeforePoll", { testClaudeResetListBeforePoll() }),
         ("CodexAppServerResetCredits", { testCodexAppServerResetCredits() }),
         ("OpenAIRawFieldRedaction", { testOpenAIRawFieldRedaction() }),
         ("OpenAIFlattenTruncationIsDeterministic", { testOpenAIFlattenTruncationIsDeterministic() }),
@@ -8528,6 +8529,75 @@ enum SelfTest {
             }
         } catch {
             expect(false, "ClaudeResetCredits threw: \(error)")
+        }
+    }
+
+    private static func testClaudeResetListBeforePoll() {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping reset list CLI checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        do {
+            try withSelfTestTempDir("reset-list") { dir in
+                let path = dir.appendingPathComponent("usage.db").path
+                UsageStore(dbPath: path).ensureDatabase()
+                let poller = OAuthPoller(dbPath: path)
+                for seat in ["held", "unknown"] {
+                    poller.saveCredentialForAccount(accountId: seat, email: "\(seat)@example.test",
+                                                    orgName: nil, plan: "Max", accessToken: "fixture-\(seat)")
+                }
+
+                @MainActor func run(_ args: [String], input: Data? = nil) throws -> Data {
+                    let result = try AccountSyncRemote.runProcess(
+                        executable: "/usr/bin/env",
+                        arguments: ["\(reentryGuardEnvKey)=1", cli] + args + ["--db", path],
+                        input: input, timeout: 60)
+                    expectEqual(result.status, 0, "\(args) failed: \(String(decoding: result.stderr, as: UTF8.self))")
+                    return result.stdout
+                }
+                let expiry = ISO8601DateFormatter().string(from: Date().addingTimeInterval(7 * 86400))
+                let body = """
+                {"grants":[{"type":"weekly","resets_left":1,"usable_now":true,"ends_at":"\(expiry)"}]}
+                """
+                _ = try run(["claude", "resets", "import", "--account", "held", "-"], input: Data(body.utf8))
+
+                let ranking = try JSONSerialization.jsonObject(
+                    with: Data(contentsOf: dir.appendingPathComponent("ranking.json"))) as? [String: Any]
+                let exported = (ranking?["accounts"] as? [[String: Any]])?.first {
+                    $0["email"] as? String == "held@example.test"
+                }
+                let exportedCredits = exported?["reset_credits"] as? [String: Any]
+                expectEqual(exportedCredits?["available_count"] as? Int, 1, "import exported one held reset")
+
+                let rows = try JSONSerialization.jsonObject(with: run(["accounts", "list", "--json"])) as? [[String: Any]]
+                let held = rows?.first { $0["account"] as? String == "held@example.test" }
+                let unknown = rows?.first { $0["account"] as? String == "unknown@example.test" }
+                let credits = held?["reset_credits"] as? [String: Any]
+                let grant = (credits?["grants"] as? [[String: Any]])?.first
+                expectEqual(credits?["available_count"] as? Int, exportedCredits?["available_count"] as? Int,
+                            "listed and exported counts agree")
+                expectEqual(credits?["usable_now"] as? Bool, true, "the imported grant is usable")
+                expectEqual(credits?["ends_at"] as? String, expiry, "listed expiry")
+                let observed = credits?["observed_at"] as? String
+                expect(UsageRecord.parseISO(observed) != nil && observed == exportedCredits?["observed_at"] as? String,
+                       "list and export identify the same observation time")
+                expectEqual(grant?["type"] as? String, "weekly", "listed grant type")
+                expectEqual(unknown?["resets"] as? String, "resets: unknown", "the other seat has no reading")
+                expect(unknown?["reset_credits"] == nil, "unknown balance omitted")
+
+                let listing = String(decoding: try run(["accounts", "list"]), as: UTF8.self)
+                let lines = listing.split(separator: "\n").map { $0.split(separator: " ").joined(separator: " ") }
+                let heldLine = lines.first { $0.hasPrefix("held@example.test ") } ?? ""
+                expect(heldLine.contains("no reading — — resets: 1 weekly (expires in ") && heldLine.contains("[pasted "),
+                       "unpolled row shows the dated grant alongside unknown usage: \(heldLine)")
+                expect((held?["resets"] as? String)?.contains("resets: 1 weekly") == true, "JSON describes the held reset")
+                expect(lines.contains("unknown@example.test work no reading — — —"), "unimported seat retains its placeholders")
+                expect(listing.contains("0 usable"), "importing a reset does not make a seat usable")
+                let db = try openDatabase(path, readonly: true)
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM usage_history") as? Int64, 0, "usage history stays empty")
+            }
+        } catch {
+            expect(false, "ClaudeResetListBeforePoll threw: \(error)")
         }
     }
 
