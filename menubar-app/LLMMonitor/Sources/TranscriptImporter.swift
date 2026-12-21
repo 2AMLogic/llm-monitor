@@ -35,8 +35,9 @@ import Foundation
 /// counters, model name, uuid, timestamp and session id — `message.content`
 /// has no representation in the type at all, so there is no path by which a
 /// message body could reach the database or `debug.log`. Log lines carry
-/// counts; paths are collapsed through `redactPath` because a transcript path
-/// names a user and a project.
+/// counts; paths are collapsed through `redactHomePaths(inText:)` — the one
+/// free-text home redactor the package has — because a transcript path names a
+/// user and a project.
 ///
 /// ## Isolation
 ///
@@ -169,7 +170,7 @@ enum TranscriptImporter {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: root, isDirectory: &isDirectory),
               isDirectory.boolValue else {
-            throw ImportError.rootMissing(redactPath(root))
+            throw ImportError.rootMissing(redactHomePaths(inText: root))
         }
 
         let db: Connection
@@ -297,10 +298,10 @@ enum TranscriptImporter {
         let fileComponents = url.standardizedFileURL.pathComponents
         guard fileComponents.count > rootComponents.count,
               Array(fileComponents.prefix(rootComponents.count)) == rootComponents else {
-            return redactPath(url.deletingLastPathComponent().path)
+            return redactHomePaths(inText: url.deletingLastPathComponent().path)
         }
         let projectDir = fileComponents[rootComponents.count]
-        return redactPath(root.appendingPathComponent(projectDir).path)
+        return redactHomePaths(inText: root.appendingPathComponent(projectDir).path)
     }
 
     // MARK: - Stamps
@@ -594,17 +595,5 @@ enum TranscriptImporter {
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         return formatter.string(from: date)
-    }
-
-    /// Collapses the user's home directory to `~` — in a bare path *and*
-    /// anywhere inside a longer string, because the other caller is an error
-    /// message that may quote a path mid-sentence. Every path this file logs
-    /// or stores goes through here, for the same reason
-    /// `CodexAppServerClient.redactHomePath` exists: a transcript path names a
-    /// user, and often a private project.
-    static func redactPath(_ path: String) -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        guard !home.isEmpty, home != "/" else { return path }
-        return path.replacingOccurrences(of: home, with: "~")
     }
 }

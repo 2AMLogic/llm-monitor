@@ -90,15 +90,29 @@ func redactHomePath(_ path: String) -> String {
     return path
 }
 
-/// `redactHomePath` for free-form text — a child process's stderr, say — where
-/// a home-directory path can appear anywhere in the string rather than *being*
-/// the string. Collapses this process's own home and any `/Users/<name>` or
-/// `/home/<name>` prefix to `~`, so text that is about to be logged or persisted
-/// to `oauth_credentials.last_error` never carries a username.
-func redactHomePaths(inText text: String) -> String {
+/// `redactHomePath` for free-form text — a child process's stderr, an error
+/// message that quotes a database path — where a home-directory path can appear
+/// anywhere in the string rather than *being* the string. Collapses this
+/// process's own home and any `/Users/<name>` or `/home/<name>` prefix to `~`,
+/// so text that is about to be logged, stored in `token_sessions.project_path`
+/// or persisted to `oauth_credentials.last_error` never carries a username.
+///
+/// This is the package's **only** free-text home redactor (#454): the Codex and
+/// Docker error paths, the transcript importer and the quota calibration all
+/// call it, so whether a username reaches `debug.log` does not depend on which
+/// subsystem wrote the line.
+///
+/// A home of `/` is what Docker gives a uid with no passwd entry. It names
+/// nobody, and collapsing it would turn every `/` in the text into `~` — which
+/// rewrites paths that carry no identity and, worse, hides `/home/<name>` from
+/// the pattern below, so the name it exists to remove would survive. The
+/// own-home replacement is skipped for it; the pattern still runs.
+///
+/// `home` is a parameter only so `selftest` can exercise a home it does not
+/// have; every production caller takes the default.
+func redactHomePaths(inText text: String, home: String = NSHomeDirectory()) -> String {
     var out = text
-    let home = NSHomeDirectory()
-    if !home.isEmpty { out = out.replacingOccurrences(of: home, with: "~") }
+    if !home.isEmpty, home != "/" { out = out.replacingOccurrences(of: home, with: "~") }
     if let regex = try? NSRegularExpression(pattern: #"(?:/Users|/home)/[^/\s'"`]+"#) {
         let range = NSRange(out.startIndex..., in: out)
         out = regex.stringByReplacingMatches(in: out, range: range, withTemplate: "~")

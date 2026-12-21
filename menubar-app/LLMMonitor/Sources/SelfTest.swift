@@ -183,6 +183,7 @@ enum SelfTest {
         ("TranscriptImportBudgetDefersRemainder", { testTranscriptImportBudgetDefersRemainder() }),
         ("TranscriptImportMissingRootIsTyped", { testTranscriptImportMissingRootIsTyped() }),
         ("TranscriptPathRedaction", { testTranscriptPathRedaction() }),
+        ("HomeRedactionSkipsRootHome", { testHomeRedactionSkipsRootHome() }),
         ("TranscriptRootResolution", { testTranscriptRootResolution() }),
         ("CalibrationReproducesReferenceSeries", { testCalibrationReproducesReferenceSeries() }),
         ("CalibrationResetOrderingTieBreaksOnRowid", { testCalibrationResetOrderingTieBreaksOnRowid() }),
@@ -12256,18 +12257,44 @@ enum SelfTest {
         }
     }
 
-    /// `redactPath` is what keeps a username out of `debug.log` and out of
+    /// `redactHomePaths(inText:)` is what keeps a username out of `debug.log`,
+    /// out of `token_sessions.project_path` and out of
     /// `oauth_credentials.last_error`, both for a bare path and for a path
-    /// quoted inside a longer error message.
+    /// quoted inside a longer error message. The inputs are built from
+    /// `homeDirectoryForCurrentUser` on purpose: that is what the default
+    /// transcript root is built from, so this also pins that the redactor's
+    /// own home lookup collapses a path spelled that way.
     private static func testTranscriptPathRedaction() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        expectEqual(TranscriptImporter.redactPath("\(home)/.claude/projects"),
+        expectEqual(redactHomePaths(inText: "\(home)/.claude/projects"),
                     "~/.claude/projects", "a bare home-relative path collapses to ~")
-        expectEqual(TranscriptImporter.redactPath("unable to open \(home)/.claude-monitor/usage.db (14)"),
+        expectEqual(redactHomePaths(inText: "unable to open \(home)/.claude-monitor/usage.db (14)"),
                     "unable to open ~/.claude-monitor/usage.db (14)",
                     "a path quoted mid-message is redacted too")
-        expectEqual(TranscriptImporter.redactPath("/var/tmp/elsewhere"), "/var/tmp/elsewhere",
+        expectEqual(redactHomePaths(inText: "/var/tmp/elsewhere"), "/var/tmp/elsewhere",
                     "a path outside the home directory is left alone")
+    }
+
+    /// A home of `/` — what Docker gives a uid with no passwd entry — must not
+    /// be "collapsed" (#454): every slash in the text would become `~`, which
+    /// rewrites paths that name nobody *and* hides `/home/<name>` from the
+    /// pattern that would have removed the name. The home is passed in because
+    /// this process cannot be given that one.
+    private static func testHomeRedactionSkipsRootHome() {
+        expectEqual(redactHomePaths(inText: "codex: /usr/local/bin/codex exited 2", home: "/"),
+                    "codex: /usr/local/bin/codex exited 2",
+                    "with a home of /, a path that names nobody is left untouched")
+        expectEqual(redactHomePaths(inText: "unable to open /home/alice/.llm-monitor/usage.db (14)", home: "/"),
+                    "unable to open ~/.llm-monitor/usage.db (14)",
+                    "with a home of /, another account's /home/<name> is still collapsed")
+        expectEqual(redactHomePaths(inText: "see /Users/alice/x.log", home: "/"),
+                    "see ~/x.log",
+                    "with a home of /, another account's /Users/<name> is still collapsed")
+        // The parameter is a home, not an off switch: any other value is
+        // collapsed exactly as this process's own would be.
+        expectEqual(redactHomePaths(inText: "open /srv/svc/.codex/auth.json: EACCES", home: "/srv/svc"),
+                    "open ~/.codex/auth.json: EACCES",
+                    "a passed-in home outside /Users and /home collapses to ~")
     }
 
     /// The transcript root honors Claude Code's own `CLAUDE_CONFIG_DIR` and
