@@ -110,23 +110,11 @@ enum LoomAccountsCheck {
     /// state of a host that does not run Loom, and means "fall back to rollout
     /// snapshots", never an error.
     static func resolveBinary(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        fileManager: FileManager = .default
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
-        if let override = AppPaths.environment("LOOM_DAEMON_BIN", in: environment)?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
-            // A broken override is a configuration mistake worth failing on,
-            // not something to paper over with PATH (same rule as CodexBinary).
-            return fileManager.isExecutableFile(atPath: override) ? override : nil
-        }
-        let pathDirs = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
-        for directory in pathDirs + fallbackDirectories {
-            guard !directory.isEmpty,
-                  let expanded = AppPaths.expandingHome(in: directory, environment: environment) else { continue }
-            let candidate = (expanded as NSString).appendingPathComponent("loom-daemon")
-            if fileManager.isExecutableFile(atPath: candidate) { return candidate }
-        }
-        return nil
+        SubprocessIO.resolve(
+            "loom-daemon", overrideName: "LOOM_DAEMON_BIN",
+            fallbackDirectories: fallbackDirectories, environment: environment)
     }
 
     /// Directories appended to the child's `PATH` so `loom-daemon` can find the

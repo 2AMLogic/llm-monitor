@@ -154,9 +154,9 @@ struct CodexQuotaContainer: Sendable {
 
     // MARK: - Runtime resolution
 
-    /// Explicit override, and the seam `selftest` points at a stub. Same
-    /// reason as `LLM_MONITOR_CODEX_BIN`: a Finder-launched bundle's `PATH`
-    /// does not include where Docker installs its CLI.
+    /// Explicit override, and the seam `selftest` points at a stub. A
+    /// Finder-launched bundle's `PATH` does not include where Docker installs
+    /// its CLI.
     static let overrideEnvKey = "LLM_MONITOR_DOCKER_BIN"
 
     static let fallbackDirectories = [
@@ -171,26 +171,11 @@ struct CodexQuotaContainer: Sendable {
     /// `fallbackDirectories`. Nil is the ordinary state of a host without a
     /// container runtime, never an error.
     static func resolveDocker(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        fileManager: FileManager = .default
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
-        if let override = AppPaths.environment("DOCKER_BIN", in: environment)?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
-            return fileManager.isExecutableFile(atPath: override) ? override : nil
-        }
-        let home = environment["HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pathDirs = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
-        for directory in pathDirs + fallbackDirectories {
-            guard !directory.isEmpty else { continue }
-            var expanded = directory
-            if expanded.hasPrefix("~/") {
-                guard let home = home, !home.isEmpty else { continue }
-                expanded = (home as NSString).appendingPathComponent(String(expanded.dropFirst(2)))
-            }
-            let candidate = (expanded as NSString).appendingPathComponent("docker")
-            if fileManager.isExecutableFile(atPath: candidate) { return candidate }
-        }
-        return nil
+        SubprocessIO.resolve(
+            "docker", overrideName: "DOCKER_BIN",
+            fallbackDirectories: fallbackDirectories, environment: environment)
     }
 
     // MARK: - Names and arguments
