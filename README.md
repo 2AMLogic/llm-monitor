@@ -790,7 +790,10 @@ page makes, with one extra query parameter (undocumented; observed
 
 The app never calls either endpoint and never spends a reset. Paste a saved
 body in by hand: `llm-monitor claude resets import --account <id|email> body.json`
-(or `-` for stdin). Only the grant fields above are stored. `accounts list`
+(or `-` for stdin). Only the grant fields above are stored. A body whose
+`grants` array holds anything other than objects is refused with the offending
+element named, and the previous reading is kept; an empty `grants` array is a
+real reading of zero. `accounts list`
 (`--json` too), `ranking.json` (`reset_credits`/`reset_advice`) and the popover
 show the count, scope and expiry with the paste's age, labelled stale when
 old; an account with no import reads `resets: unknown`.

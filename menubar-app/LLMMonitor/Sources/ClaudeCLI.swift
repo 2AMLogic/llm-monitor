@@ -224,6 +224,11 @@ enum ClaudeCLI {
             case .grants(let g):
                 grants = g
             }
+        } catch ClaudeResetCredits.ParseError.malformedGrants(let malformed) {
+            // Refused before the store is opened, so the previous reading and
+            // ranking.json stay exactly as the last good import left them.
+            CLIArgs.fail("Malformed grant list: \(ClaudeResetCredits.describe(malformed)). "
+                + "Every element of grants must be an object. Nothing stored; any previous reading is unchanged.")
         } catch {
             CLIArgs.fail("The input is not a JSON object")
         }
@@ -287,7 +292,8 @@ enum ClaudeCLI {
 
             resets import: store a pasted claude.ai/OAuth usage body's cedar_ember
             limit-reset grants for one account (read-only; the app never fetches or
-            spends resets, and keeps no org id or token from the body).
+            spends resets, and keeps no org id or token from the body). A grants
+            array holding anything but objects is refused and nothing is stored.
 
             Options:
               --account <id|email>  The seat to recover (env reconcile, resets import)
