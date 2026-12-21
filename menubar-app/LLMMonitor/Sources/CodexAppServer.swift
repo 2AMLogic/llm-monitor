@@ -136,7 +136,14 @@ func redactHomePaths(inText text: String, home: String = NSHomeDirectory()) -> S
     // home. Punctuation inside an account name still belongs to that name.
     let end = #"(?=/|$|[\s'"`”’]|[)\]},;:.]+(?=\s|$))"#
     let unquoted = start + homePattern(account: #"[^/\s'"`“”‘’]+?"#) + end
-    let pattern = (quoted + [unquoted]).joined(separator: "|")
+    // A following slash delimits a multiword account even without quotes.
+    // Whitespace or a path introducer immediately before the slash suggests
+    // a separate path in the diagnostic (e.g. "and /tmp" or "file:///tmp").
+    // In that case use the bare-home match below to preserve the prose.
+    let accountWord = #"[^/\s]+"#
+    let pathAccount = accountWord + #"(?:\h+"# + accountWord + ")*"
+    let unquotedPath = start + homePattern(account: pathAccount) + #"(?<![:(\[={;,'"`“‘])(?=/)"#
+    let pattern = (quoted + [unquotedPath, unquoted]).joined(separator: "|")
     let regex = try! NSRegularExpression(pattern: pattern)
     return regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "~")
 }

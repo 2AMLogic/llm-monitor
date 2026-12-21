@@ -190,6 +190,7 @@ enum SelfTest {
         ("TranscriptPathRedaction", { testTranscriptPathRedaction() }),
         ("HomeRedactionSkipsRootHome", { testHomeRedactionSkipsRootHome() }),
         ("CLIPathRedaction", { testCLIPathRedaction() }),
+        ("SQLiteUnreadableErrorPathRedaction", { testSQLiteUnreadableErrorPathRedaction() }),
         ("TranscriptRootResolution", { testTranscriptRootResolution() }),
         ("CalibrationReproducesReferenceSeries", { testCalibrationReproducesReferenceSeries() }),
         ("CalibrationResetOrderingTieBreaksOnRowid", { testCalibrationResetOrderingTieBreaksOnRowid() }),
@@ -11568,6 +11569,7 @@ enum SelfTest {
                 open //home/alice/.codex/config.toml
                 open '/Users/Alice Smith/.codex/config.toml'
                 open "///home//Casey O'Brien" (from /mnt/backups/home/alice)
+                Cannot read the database at /Users/Alice Smith/usage.db (SQLite error 14).
                 DIAGNOSTIC
                 exit 2
                 """)
@@ -11600,6 +11602,8 @@ enum SelfTest {
                            "the entire quoted account name is redacted from child stderr: \(detail)")
                     expect(detail.contains(#"open "~" (from /mnt/backups/home/alice)"#),
                            "a quoted bare home collapses and the interior home directory is preserved: \(detail)")
+                    expect(detail.contains("Cannot read the database at ~/usage.db (SQLite error 14)."),
+                           "an unquoted account with spaces is redacted from child stderr: \(detail)")
                 }
 
                 expectEqual(redactHomePaths(inText: "open /home/bob/.codex/auth.json: EACCES (see /Users/alice/x.log)"),
@@ -12996,9 +13000,31 @@ enum SelfTest {
                     "file://~/log (from ~): denied", "file URLs and punctuated home paths redact in diagnostics")
         expectEqual(redactHomePaths(inText: "see “file:////home/al review/log” or ///srv/svc/log", home: "/srv/svc"),
                     "see “file://~/log” or ~/log", "quoted file URLs and custom homes retain their suffixes")
+        expectEqual(redactHomePaths(inText: "open //home/Alice Smith/log (from /Users/Bob Jones/config)", home: "/home/Alice"),
+                    "open ~/log (from ~/config)", "slash-terminated unquoted account names include spaces")
+        expectEqual(redactHomePaths(inText: "compare /home/alice and /Users/bob/log", home: "/"),
+                    "compare ~ and ~/log", "prose between separate paths survives redaction")
+        expectEqual(redactHomePaths(inText: "compare /home/alice and file:///tmp/log", home: "/"),
+                    "compare ~ and file:///tmp/log", "a file URL after a bare home remains a separate path")
+        expectEqual(redactHomePaths(inText: "open /home/alice: EACCES (/tmp/log)", home: "/"),
+                    "open ~: EACCES (/tmp/log)", "diagnostic punctuation and surrounding text survive redaction")
+        expectEqual(redactHomePaths(inText: "open /home/Casey O'Brien/log", home: "/"),
+                    "open ~/log", "punctuation within an unquoted account name is redacted with the name")
         expectEqual(redactHomePaths(inText: "open /mnt/backups/home/al/log or /mnt/Users/other/file", home: "/home/al"),
                     "open /mnt/backups/home/al/log or /mnt/Users/other/file",
                     "home directory names inside an unrelated path are preserved")
+    }
+
+    private static func testSQLiteUnreadableErrorPathRedaction() {
+        for path in ["/Users/Alice Smith/usage.db", "//home/Alice Smith/usage.db"] {
+            let error = SQLiteUnreadableError(path: path, underlying: SQLiteError(code: 14, message: "unable to open database file"))
+            let expected = "Cannot read the database at ~/usage.db (SQLite error 14: unable to open database file)."
+            expect(error.description.hasPrefix(expected), "the structured database path is redacted before formatting: \(error)")
+            expectEqual(redactHomePaths(inText: error.description), error.description,
+                        "the shared diagnostic redactor leaves the already-safe SQLite error intact")
+            expect(error.localizedDescription.contains("Make the file and its containing directory writable"),
+                   "the actionable database recovery instructions survive redaction")
+        }
     }
 
     private static func testCLIPathRedaction() {
