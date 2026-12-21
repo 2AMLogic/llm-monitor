@@ -140,6 +140,7 @@ enum SelfTest {
         ("CodexAppServerRedaction", { testCodexAppServerRedaction() }),
         ("CodexSnapshotOfflinePathWritesNoLog", { testCodexSnapshotOfflinePathWritesNoLog() }),
         ("CodexBinaryResolution", { testCodexBinaryResolution() }),
+        ("HelperBinaryResolution", { testHelperBinaryResolution() }),
         ("CodexProvisionArgParsing", { testCodexProvisionArgParsing() }),
         ("CodexProvisionIdentityConflict", { testCodexProvisionIdentityConflict() }),
         ("CodexHomeIdentityGuard", { testCodexHomeIdentityGuard() }),
@@ -202,6 +203,7 @@ enum SelfTest {
         ("CalibrationExportFormats", { testCalibrationExportFormats() }),
         ("CalibrationDayBoundariesAreUTC", { testCalibrationDayBoundariesAreUTC() }),
         ("CalibrationWindowBoundIsPrefixSafe", { testCalibrationWindowBoundIsPrefixSafe() }),
+        ("CalibrationGapRestartsTheDeltaBaseline", { testCalibrationGapRestartsTheDeltaBaseline() }),
         ("CalibrationSchemaMigrationAndUniqueness", { testCalibrationSchemaMigrationAndUniqueness() }),
         ("CalibrationStepChangeAlertFiresOnceOnReferenceSeries", { testCalibrationStepChangeAlertFiresOnceOnReferenceSeries() }),
         ("CalibrationStepChangeAlertIgnoresSubThresholdMove", { testCalibrationStepChangeAlertIgnoresSubThresholdMove() }),
@@ -1804,10 +1806,21 @@ enum SelfTest {
     /// is alive, and when the launcher fails it must restore the previous
     /// bundle, relaunch it, record why, and drop the pending record. Runs
     /// the real script body under `/bin/sh` with a controllable launcher.
+    /// Each bundle carries a `marker` file naming its version, so which
+    /// version ended up installed is read back rather than assumed.
     private static func testUpdateHandoffScript() {
         struct Layout {
             let installed: String, backup: String, failure: String, pending: String, log: String, confirm: String
             let token = "abcd1234"
+            /// The version the installed bundle and the backup are marked with.
+            let newVersion = "9.9.9", previousVersion = "9.9.8"
+            /// The record the install wrote before anything moved.
+            var record: UpdateHandoff.Pending {
+                UpdateHandoff.Pending(installedPath: installed, token: token, expectedVersion: newVersion)
+            }
+            /// The directory both bundles sit in.
+            var directory: URL { URL(fileURLWithPath: installed).deletingLastPathComponent() }
+            var setAside: String { directory.appendingPathComponent(".LLMMonitor.app.unconfirmed-\(token)").path }
         }
         func withLayout(launcherExit: Int, confirms: Bool = true, _ body: (Layout, String) throws -> Void) {
             withSelfTestTempDir("handoff") { dir in
@@ -1820,13 +1833,11 @@ enum SelfTest {
                         pending: dir.appendingPathComponent("pending.json").path,
                         log: dir.appendingPathComponent("launches.log").path,
                         confirm: dir.appendingPathComponent(UpdateHandoff.confirmFileName).path)
-                    for (path, marker) in [(layout.installed, "new"), (layout.backup, "old")] {
+                    for (path, version) in [(layout.installed, layout.newVersion), (layout.backup, layout.previousVersion)] {
                         try fm.createDirectory(atPath: path, withIntermediateDirectories: true)
-                        try Data(marker.utf8).write(to: URL(fileURLWithPath: path + "/marker"))
+                        try Data(version.utf8).write(to: URL(fileURLWithPath: path + "/marker"))
                     }
-                    try UpdateHandoff.writePending(
-                        UpdateHandoff.Pending(installedPath: layout.installed, token: layout.token,
-                                              expectedVersion: "9.9.9"), to: layout.pending)
+                    try UpdateHandoff.writePending(layout.record, to: layout.pending)
                     let launcher = try writeStub(in: dir, name: "launcher", body: """
                         #!/bin/sh
                         echo "$1" >> '\(layout.log)'
@@ -1846,12 +1857,22 @@ enum SelfTest {
             (FileManager.default.contents(atPath: layout.log).flatMap { String(data: $0, encoding: .utf8) } ?? "")
                 .split(separator: "\n").map(String.init)
         }
-        func run(_ layout: Layout, _ launcher: String, pid: String, polls: String) throws -> Int32 {
-            let result = try AccountSyncRemote.runProcess(
-                executable: "/bin/sh",
-                arguments: ["-c", UpdateHandoff.relaunchScript, "handoff", pid, layout.installed, layout.backup,
-                            layout.failure, launcher, polls, "0.05", layout.pending, layout.confirm, layout.token],
-                timeout: 30)
+        /// Entries left behind by a rollback that set the installed bundle aside.
+        func setAsideLeftovers(_ layout: Layout) -> [String] {
+            (try? FileManager.default.contentsOfDirectory(atPath: layout.directory.path))?
+                .filter { $0.contains(".unconfirmed-") } ?? ["<unreadable>"]
+        }
+        /// Run the real helper. `pathPrefix` is put ahead of `PATH` for the
+        /// script, which is how a scenario substitutes a failing tool.
+        func run(_ layout: Layout, _ launcher: String, pid: String, polls: String,
+                 pathPrefix: String? = nil) throws -> Int32 {
+            let arguments = [pid, layout.installed, layout.backup, layout.failure, launcher, polls, "0.05",
+                             layout.pending, layout.confirm, layout.token]
+            let words = pathPrefix.map { prefix in
+                ["-c", "PATH=\"$1:$PATH\"; shift; exec /bin/sh -c \"$0\" handoff \"$@\"",
+                 UpdateHandoff.relaunchScript, prefix] + arguments
+            } ?? ["-c", UpdateHandoff.relaunchScript, "handoff"] + arguments
+            let result = try AccountSyncRemote.runProcess(executable: "/bin/sh", arguments: words, timeout: 30)
             expect(!result.timedOut, "the handoff script finishes")
             return result.status
         }
@@ -1864,15 +1885,23 @@ enum SelfTest {
         }()
 
         // 1. Old process gone, launch succeeds: new bundle stays, backup kept
-        //    for the new app to confirm, nothing recorded as failed.
+        //    for the new app to confirm, nothing recorded as failed. The new
+        //    app's startup then confirms and releases the backup.
         withLayout(launcherExit: 0) { layout, launcher in
             let status = try run(layout, launcher, pid: exitedPid, polls: "5")
             expectEqual(status, 0, "a clean handoff exits 0")
             expectEqual(launches(layout), [layout.installed], "the new bundle is launched exactly once")
-            expectEqual(marker(layout.installed), "new", "the new bundle stays installed")
+            expectEqual(marker(layout.installed), layout.newVersion, "the new bundle stays installed")
             expect(FileManager.default.fileExists(atPath: layout.backup), "the backup waits for the new app to confirm")
             expect(!FileManager.default.fileExists(atPath: layout.failure), "no failure recorded")
             expect(UpdateHandoff.readPending(at: layout.pending) != nil, "the pending record stays until confirmation")
+            expectEqual(
+                UpdateHandoff.confirmAndReleaseBackup(
+                    layout.record, pendingPath: layout.pending, confirmPath: layout.confirm),
+                .released, "the confirmed install releases its backup")
+            expectEqual(marker(layout.installed), layout.newVersion, "releasing the backup leaves the new bundle installed")
+            expect(!FileManager.default.fileExists(atPath: layout.backup), "the released backup is gone")
+            expect(UpdateHandoff.readPending(at: layout.pending) == nil, "the record is dropped with the backup")
         }
 
         // 2. Old process still alive after the poll budget: nothing launches,
@@ -1881,8 +1910,9 @@ enum SelfTest {
             let status = try run(layout, launcher, pid: String(getpid()), polls: "3")
             expectEqual(status, 1, "a never-exiting parent fails the handoff")
             expectEqual(launches(layout), [], "the launcher is never reached while the old process lives")
-            expectEqual(marker(layout.installed), "old", "the previous bundle is restored at the installed path")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the previous bundle is restored at the installed path")
             expect(!FileManager.default.fileExists(atPath: layout.backup), "the backup was moved back")
+            expect(setAsideLeftovers(layout).isEmpty, "the rolled-back bundle is removed once the previous one is back")
             expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
                         "the running app did not quit, so the update was rolled back",
                         "the rollback reason is recorded")
@@ -1894,8 +1924,9 @@ enum SelfTest {
         withLayout(launcherExit: 1) { layout, launcher in
             let status = try run(layout, launcher, pid: exitedPid, polls: "5")
             expectEqual(status, 1, "a failed launch fails the handoff")
-            expectEqual(marker(layout.installed), "old", "the previous bundle is restored after a failed launch")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the previous bundle is restored after a failed launch")
             expect(!FileManager.default.fileExists(atPath: layout.backup), "the backup was moved back")
+            expect(setAsideLeftovers(layout).isEmpty, "the rolled-back bundle is removed once the previous one is back")
             expectEqual(launches(layout), [layout.installed, layout.installed],
                         "the new bundle is tried, then the restored previous bundle is relaunched")
             expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
@@ -1909,7 +1940,7 @@ enum SelfTest {
         withLayout(launcherExit: 0, confirms: false) { layout, launcher in
             let status = try run(layout, launcher, pid: exitedPid, polls: "4")
             expectEqual(status, 1, "an unconfirmed launch fails the handoff")
-            expectEqual(marker(layout.installed), "old", "the previous bundle is restored when startup is never confirmed")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the previous bundle is restored when startup is never confirmed")
             expect(!FileManager.default.fileExists(atPath: layout.backup), "the backup was moved back")
             expectEqual(launches(layout), [layout.installed, layout.installed],
                         "the unconfirmed bundle is tried, then the previous bundle is relaunched")
@@ -1921,7 +1952,7 @@ enum SelfTest {
 
         // 5. A confirmation carrying another install's token does not count.
         withLayout(launcherExit: 0, confirms: false) { layout, _ in
-            let stub = try writeStub(in: URL(fileURLWithPath: layout.installed).deletingLastPathComponent(), name: "wrong-token-launcher", body: """
+            let stub = try writeStub(in: layout.directory, name: "wrong-token-launcher", body: """
                 #!/bin/sh
                 echo "$1" >> '\(layout.log)'
                 printf '%s' 'ffffffff' > '\(layout.confirm)'
@@ -1929,17 +1960,146 @@ enum SelfTest {
                 """)
             let status = try run(layout, stub, pid: exitedPid, polls: "4")
             expectEqual(status, 1, "another install's confirmation does not satisfy the helper")
-            expectEqual(marker(layout.installed), "old", "the previous bundle is restored")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the previous bundle is restored")
         }
 
-        // 6. A restore that cannot happen keeps the pending record that names
-        //    the backup.
+        // 6. A rollback with no backup to restore from: the installed bundle
+        //    stays recoverable, the failure is reported, and the record that
+        //    names the missing backup survives until the installed version
+        //    releases it at its next launch.
         withLayout(launcherExit: 1) { layout, launcher in
             try FileManager.default.removeItem(atPath: layout.backup)
             let status = try run(layout, launcher, pid: exitedPid, polls: "3")
             expectEqual(status, 1, "an unrestorable launch failure still fails the handoff")
+            expectEqual(marker(layout.installed), layout.newVersion,
+                        "the installed bundle stays in place when there is no backup to restore")
+            expectEqual(launches(layout), [layout.installed], "nothing is relaunched when no previous bundle exists")
+            expect(setAsideLeftovers(layout).isEmpty, "the installed bundle is returned, not left set aside")
+            expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                        "the updated app could not be launched and the previous version could not be restored; the updated version is still installed",
+                        "the failed rollback is reported")
             expect(UpdateHandoff.readPending(at: layout.pending) != nil,
                    "the record survives when the backup could not be moved back")
+            expectEqual(
+                UpdateHandoff.confirmAndReleaseBackup(
+                    layout.record, pendingPath: layout.pending, confirmPath: layout.confirm),
+                .released, "a record whose backup is already gone is released at the next launch")
+            expect(UpdateHandoff.readPending(at: layout.pending) == nil, "the released record is dropped")
+        }
+
+        // 7. A backup that exists but cannot be moved back (a stubbed `mv`
+        //    refuses that one move): the installed bundle is set aside first
+        //    and returned when the backup cannot take its place, so the
+        //    updated version stays recoverable, the backup stays, and the
+        //    failure is reported.
+        withLayout(launcherExit: 1) { layout, launcher in
+            let bin = layout.directory.appendingPathComponent("stub-bin", isDirectory: true)
+            try FileManager.default.createDirectory(atPath: bin.path, withIntermediateDirectories: true)
+            _ = try writeStub(in: bin, name: "mv", body: """
+                #!/bin/sh
+                if [ "$1" = '\(layout.backup)' ]; then exit 1; fi
+                for real in /bin/mv /usr/bin/mv; do
+                  [ -x "$real" ] && exec "$real" "$@"
+                done
+                exit 127
+                """)
+            let status = try run(layout, launcher, pid: exitedPid, polls: "3", pathPrefix: bin.path)
+            expectEqual(status, 1, "a backup that cannot be moved back still fails the handoff")
+            expectEqual(marker(layout.installed), layout.newVersion,
+                        "the installed bundle stays in place when the backup cannot be moved back")
+            expectEqual(marker(layout.backup), layout.previousVersion, "the unmovable backup is left where it was")
+            expectEqual(launches(layout), [layout.installed], "nothing is relaunched while no previous bundle is installed")
+            expect(setAsideLeftovers(layout).isEmpty, "the installed bundle is returned, not left set aside")
+            expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                        "the updated app could not be launched and the previous version could not be restored; the updated version is still installed",
+                        "the failed rollback is reported")
+            expect(UpdateHandoff.readPending(at: layout.pending) != nil,
+                   "the record survives when the backup could not be moved back")
+        }
+
+        // 8. The new app reaches startup but cannot write its confirmation
+        //    (the confirmation path is taken by a directory). The backup and
+        //    the record stay, so the helper, which never sees the token, can
+        //    still put the previous version back.
+        withLayout(launcherExit: 0, confirms: false) { layout, launcher in
+            try FileManager.default.createDirectory(atPath: layout.confirm, withIntermediateDirectories: true)
+            try Data("occupied".utf8).write(to: URL(fileURLWithPath: layout.confirm + "/occupied"))
+            expectEqual(
+                UpdateHandoff.confirmAndReleaseBackup(
+                    layout.record, pendingPath: layout.pending, confirmPath: layout.confirm),
+                .confirmationFailed, "a confirmation that cannot be written is reported")
+            expect(FileManager.default.fileExists(atPath: layout.backup),
+                   "the backup stays when the confirmation could not be written")
+            expectEqual(UpdateHandoff.readPending(at: layout.pending), layout.record,
+                        "the record stays when the confirmation could not be written")
+            expect(FileManager.default.fileExists(atPath: layout.confirm + "/occupied"),
+                   "a failed confirmation write leaves the path as it found it")
+            let status = try run(layout, launcher, pid: exitedPid, polls: "4")
+            expectEqual(status, 1, "an install that cannot confirm fails the handoff")
+            expectEqual(marker(layout.installed), layout.previousVersion,
+                        "the helper restores the previous version after a failed confirmation")
+            expect(!FileManager.default.fileExists(atPath: layout.backup), "the backup was moved back")
+            expectEqual(launches(layout), [layout.installed, layout.installed],
+                        "the unconfirmed bundle is tried, then the previous bundle is relaunched")
+            expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                        "the updated app did not finish starting; the previous version was restored",
+                        "the missing confirmation is recorded")
+            expect(UpdateHandoff.readPending(at: layout.pending) == nil, "the pending record is dropped")
+            expect(setAsideLeftovers(layout).isEmpty, "the rolled-back bundle is removed once the previous one is back")
+        }
+
+        // 9. Only the backup remains when rollback begins.
+        withLayout(launcherExit: 1) { layout, launcher in
+            try FileManager.default.removeItem(atPath: layout.installed)
+            let status = try run(layout, launcher, pid: exitedPid, polls: "1")
+            expectEqual(status, 1, "the original launch failed")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the backup fills the empty installed path")
+            expectEqual(launches(layout), [layout.installed, layout.installed], "the restored app is relaunched")
+            expect(UpdateHandoff.readPending(at: layout.pending) == nil, "restoring the only bundle clears the record")
+            expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                        "the updated app could not be launched; the previous version was restored",
+                        "the diagnostic records the successful restore")
+        }
+
+        // 10. Both renames work, but removing the set-aside bundle fails.
+        withLayout(launcherExit: 1) { layout, launcher in
+            _ = try writeStub(in: layout.directory, name: "rm", body: """
+                #!/bin/sh
+                if [ "$2" = '\(layout.setAside)' ]; then exit 1; fi
+                exec /bin/rm "$@"
+                """)
+            let status = try run(layout, launcher, pid: exitedPid, polls: "1", pathPrefix: layout.directory.path)
+            expectEqual(status, 1, "the original launch failed")
+            expectEqual(marker(layout.setAside), layout.newVersion, "the cleanup failure left the set-aside copy")
+            expectEqual(marker(layout.installed), layout.previousVersion, "the previous version is installed")
+            expectEqual(launches(layout), [layout.installed, layout.installed], "cleanup failure permits relaunch")
+            expect(UpdateHandoff.readPending(at: layout.pending) == nil, "the completed restore clears the record")
+            expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                        "the updated app could not be launched; the previous version was restored",
+                        "cleanup failure does not mask restoration")
+        }
+
+        // 11. The backup is missing and the set-aside copy cannot be moved back.
+        // Both rollback callers must report where the updated version survived.
+        for pid in [exitedPid, String(getpid())] {
+            withLayout(launcherExit: 1) { layout, launcher in
+                try FileManager.default.removeItem(atPath: layout.backup)
+                _ = try writeStub(in: layout.directory, name: "mv", body: """
+                    #!/bin/sh
+                    if [ "$1" = '\(layout.setAside)' ]; then exit 1; fi
+                    exec /bin/mv "$@"
+                    """)
+                let status = try run(layout, launcher, pid: pid, polls: "1", pathPrefix: layout.directory.path)
+                expectEqual(status, 1, "the rollback failed")
+                expect(!FileManager.default.fileExists(atPath: layout.installed), "the installed path is empty")
+                expectEqual(marker(layout.setAside), layout.newVersion, "the set-aside copy remains recoverable")
+                expectEqual(UpdateHandoff.readPending(at: layout.pending), layout.record, "a failed restore keeps the record")
+                expectEqual(launches(layout), pid == exitedPid ? [layout.installed] : [], "no relaunch after failed restore")
+                let reason = pid == exitedPid ? "the updated app could not be launched" : "the running app did not quit"
+                expectEqual(UpdateHandoff.takeFailure(at: layout.failure),
+                            "\(reason) and the previous version could not be restored; the updated version can be recovered at \(layout.setAside)",
+                            "the diagnostic names the surviving bundle")
+            }
         }
     }
 
@@ -9975,6 +10135,113 @@ enum SelfTest {
         }
     }
 
+    /// The one lookup behind `CodexBinary.resolve`,
+    /// `LoomAccountsCheck.resolveBinary`, `CodexQuotaContainer.resolveDocker`
+    /// and `AccountSyncRemote.resolveSSHBinary` (#462): the rules no wrapper
+    /// pinned on its own, then each wrapper's wiring. A synthetic `widget`
+    /// tool keeps every shared-lookup answer independent of what the build
+    /// host has installed.
+    private static func testHelperBinaryResolution() {
+        withSelfTestTempDir("helper-bin") { dir in
+            do {
+                let stubBody = "#!/bin/sh\nexit 0\n"
+                let home = dir.appendingPathComponent("home").path
+                let toolsBin = (home as NSString).appendingPathComponent("tools/bin")
+                let pathBin = (home as NSString).appendingPathComponent("pathbin")
+                let onPath = (home as NSString).appendingPathComponent("on-path")
+                for directory in [toolsBin, pathBin, onPath] {
+                    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+                }
+                let inTools = try writeStub(in: URL(fileURLWithPath: toolsBin), name: "widget", body: stubBody)
+                let inPathBin = try writeStub(in: URL(fileURLWithPath: pathBin), name: "widget", body: stubBody)
+                let inOnPath = try writeStub(in: URL(fileURLWithPath: onPath), name: "widget", body: stubBody)
+                func lookup(_ environment: [String: String], fallbacks: [String] = []) -> String? {
+                    SubprocessIO.resolve(
+                        "widget", overrideName: "WIDGET_BIN", fallbackDirectories: fallbacks, environment: environment)
+                }
+
+                // A `~/` directory is resolved against the supplied HOME. No
+                // copy of the lookup pinned this before the four were folded.
+                expectEqual(lookup(["HOME": home], fallbacks: ["~/tools/bin"]), inTools,
+                            "a ~/ fallback resolves against the supplied HOME")
+                expectEqual(lookup([:], fallbacks: ["~/tools/bin"]), nil,
+                            "a ~/ fallback is skipped when HOME is unset")
+                expectEqual(lookup(["HOME": "  "], fallbacks: ["~/tools/bin"]), nil,
+                            "a ~/ fallback is skipped when HOME is blank")
+                expectEqual(lookup(["HOME": home], fallbacks: ["", "/nowhere", "~/pathbin", "~/tools/bin"]), inPathBin,
+                            "fallbacks are probed in list order and an empty entry is skipped")
+
+                expectEqual(lookup(["HOME": home, "PATH": onPath], fallbacks: ["~/tools/bin"]), inOnPath,
+                            "a PATH hit is preferred over a fallback hit")
+                expectEqual(lookup(["HOME": home, "PATH": "~/pathbin"], fallbacks: ["~/tools/bin"]), inPathBin,
+                            "a ~/ PATH entry resolves against HOME and precedes the fallbacks")
+
+                let overrideKey = "LLM_MONITOR_WIDGET_BIN"
+                expectEqual(
+                    lookup([overrideKey: inTools, "PATH": onPath], fallbacks: ["~/pathbin"]), inTools,
+                    "the override wins over PATH and the fallbacks")
+                expectEqual(lookup([overrideKey: "  \(inPathBin)  "]), inPathBin,
+                            "a padded override is trimmed and still wins")
+                expectEqual(lookup([overrideKey: "", "HOME": home], fallbacks: ["~/tools/bin"]), inTools,
+                            "an empty override counts as unset")
+                expectEqual(lookup([overrideKey: "   ", "HOME": home], fallbacks: ["~/tools/bin"]), inTools,
+                            "a blank override counts as unset")
+                expectEqual(lookup([overrideKey: dir.appendingPathComponent("absent").path, "PATH": onPath]), nil,
+                            "a broken override fails loudly rather than falling back to PATH")
+                expectEqual(lookup(["CLAUDE_MONITOR_WIDGET_BIN": inPathBin]), nil,
+                            "the pre-rename CLAUDE_MONITOR_ prefix is ignored (#210)")
+
+                // Each wrapper hands the lookup its own name, override key and
+                // fallback list. What the per-tool checks pinned for one or
+                // two of them holds for all four; each answer is decided
+                // before the tool's absolute fallbacks are reached, so the
+                // build host's own installs cannot change it.
+                let wrappers: [(name: String, overrideKey: String, resolve: @MainActor ([String: String]) -> String?)] = [
+                    ("codex", CodexBinary.overrideEnvKey, { CodexBinary.resolve(environment: $0) }),
+                    ("loom-daemon", LoomAccountsCheck.overrideEnvKey, { LoomAccountsCheck.resolveBinary(environment: $0) }),
+                    ("docker", CodexQuotaContainer.overrideEnvKey, { CodexQuotaContainer.resolveDocker(environment: $0) }),
+                    ("ssh", AccountSyncRemote.sshOverrideEnvKey, { AccountSyncRemote.resolveSSHBinary(environment: $0) }),
+                ]
+                for wrapper in wrappers {
+                    let stub = try writeStub(in: dir, name: wrapper.name, body: stubBody)
+                    let plain = dir.appendingPathComponent("plain-\(wrapper.name)").path
+                    try FileManager.default.createDirectory(atPath: plain, withIntermediateDirectories: true)
+                    let notExecutable = (plain as NSString).appendingPathComponent(wrapper.name)
+                    try Data("not executable".utf8).write(to: URL(fileURLWithPath: notExecutable))
+
+                    expectEqual(wrapper.resolve(["PATH": dir.path]), stub,
+                                "\(wrapper.name): a PATH entry resolves to an absolute path")
+                    expect(wrapper.resolve(["PATH": plain]) != notExecutable,
+                           "\(wrapper.name): a present-but-not-executable file is not a usable candidate")
+                    expectEqual(wrapper.resolve([wrapper.overrideKey: stub, "PATH": "/nowhere"]), stub,
+                                "\(wrapper.name): the override constant wins over PATH")
+                    expectEqual(
+                        wrapper.resolve([wrapper.overrideKey: dir.appendingPathComponent("absent").path, "PATH": dir.path]),
+                        nil, "\(wrapper.name): a broken override never falls back to PATH")
+                }
+
+                // A production fallback list that leads with `~/`, so no
+                // absolute entry can answer first.
+                let localBin = (home as NSString).appendingPathComponent(".local/bin")
+                try FileManager.default.createDirectory(atPath: localBin, withIntermediateDirectories: true)
+                let daemon = try writeStub(in: URL(fileURLWithPath: localBin), name: "loom-daemon", body: stubBody)
+                expectEqual(LoomAccountsCheck.resolveBinary(environment: ["HOME": home]), daemon,
+                            "loom-daemon: its own fallback list resolves ~/.local/bin against HOME")
+
+                // The one behaviour the fold changed (#462): the ssh copy had
+                // no `~/` handling, so a literal `~/` PATH entry was tried as
+                // a relative path. It now follows the rule the other three
+                // always had.
+                let ssh = try writeStub(in: URL(fileURLWithPath: pathBin), name: "ssh", body: stubBody)
+                expectEqual(AccountSyncRemote.resolveSSHBinary(environment: ["PATH": "~/pathbin", "HOME": home]), ssh,
+                            "ssh: a ~/ PATH entry resolves against HOME, as for the other three tools")
+            } catch {
+                checks += 1
+                failures.append("helper binary resolution test threw: \(error)")
+            }
+        }
+    }
+
     /// `codex provision <label>` (#133) collapses home-create + login +
     /// register into one command. The interactive `codex login --device-auth`
     /// step itself has nothing to unit-test offline, but the argument
@@ -13125,6 +13392,91 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("calibration ISO-shape ordering test threw: \(error)")
+            }
+        }
+    }
+
+    /// A positive delta counts only against a predecessor from the same or the
+    /// immediately preceding UTC day: the window's seed-day rule, applied to
+    /// every day of the series instead of only its first (#452).
+    ///
+    /// Before, the predecessor was the account's previous row wherever it fell,
+    /// so the day an account returned from a multi-day gap absorbed the whole
+    /// gap's accumulation — and the answer depended on the window requested.
+    /// 20% on 12-12, then 80% and 83% on 12-16, read as 3 points in a one-day
+    /// recompute (the 20% row sits outside the seed lookback) and as 63 points
+    /// in a 14-day one (80 − 20, then 83 − 80).
+    ///
+    /// The other two accounts pin what the rule must keep counting: a pair
+    /// straddling midnight is adjacent days, so its delta still counts, and a
+    /// reset followed by fresh consumption still accumulates.
+    private static func testCalibrationGapRestartsTheDeltaBaseline() {
+        withSelfTestTempDir("calibration-gap") { dir in
+            do {
+                let fixture = try calibrationFixture(dir, accounts: 3)
+
+                // 20% on 12-12, nothing on 12-13…12-15, then 80% and 83% on
+                // 12-16. The returning reading is the new baseline.
+                try insertUsageRow(fixture.db, account: "acct-0",
+                                    at: calibrationISO(day: "2026-12-12", secondsIntoDay: 9_000), weekly: 20)
+                try insertUsageRow(fixture.db, account: "acct-0",
+                                    at: calibrationISO(day: "2026-12-16", secondsIntoDay: 9_000), weekly: 80)
+                try insertUsageRow(fixture.db, account: "acct-0",
+                                    at: calibrationISO(day: "2026-12-16", secondsIntoDay: 11_000), weekly: 83)
+
+                // One adjacent-day pair spanning midnight: 23:50 on 12-09,
+                // 00:10 on 12-10.
+                try insertUsageRow(fixture.db, account: "acct-1",
+                                    at: calibrationISO(day: "2026-12-09", secondsIntoDay: 86_200), weekly: 10)
+                try insertUsageRow(fixture.db, account: "acct-1",
+                                    at: calibrationISO(day: "2026-12-10", secondsIntoDay: 600), weekly: 14)
+
+                // A reset, then fresh consumption, on 12-08 — the poller's
+                // three-row reset sequence, as in the tie-break test above.
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 36_000), weekly: 95)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 36_300), weekly: 97)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 39_599), weekly: 97,
+                                    synthetic: true)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 39_600), weekly: 0,
+                                    synthetic: true)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 39_600), weekly: 2)
+                try insertUsageRow(fixture.db, account: "acct-2",
+                                    at: calibrationISO(day: "2026-12-08", secondsIntoDay: 43_200), weekly: 5)
+
+                let now = UsageRecord.parseISO("2026-12-16T12:00:00Z") ?? Date()
+                for days in [1, 14] {
+                    try QuotaCalibration.recompute(dbPath: fixture.path, days: days, now: now)
+                    let rows = try QuotaCalibration.loadSeries(dbPath: fixture.path, days: days, now: now)
+                    let label = "\(days)-day window"
+                    let returned = rows.filter { $0.day == "2026-12-16" }
+                    expectEqual(returned.count, 2, "\(label): 12-16 has one pool row and one account row")
+                    let pool = returned.first { $0.scope == .pool }
+                    expectEqual(pool?.pointsConsumed, 3.0,
+                                 "\(label): the returning day contributes 83 - 80 = 3 points to the pool")
+                    expectEqual(pool?.accountsReporting, 1, "\(label): the returning account is reporting")
+                    let account = returned.first { $0.scope == .account }
+                    expectEqual(account?.accountId, "acct-0", "\(label): only the returning account has a row")
+                    expectEqual(account?.pointsConsumed, 3.0,
+                                 "\(label): the returning day contributes 3 points to the account")
+
+                    guard days == 14 else { continue }
+                    let byDay = Dictionary(uniqueKeysWithValues:
+                        rows.filter { $0.scope == .pool }.map { ($0.day, $0) })
+                    expectEqual(byDay["2026-12-08"]?.pointsConsumed, 7.0,
+                                "a reset followed by fresh consumption still accumulates: (97 - 95) + (2 - 0) + (5 - 2)")
+                    expectEqual(byDay["2026-12-10"]?.pointsConsumed, 4.0,
+                                "an adjacent-day pair spanning midnight still counts: 14 - 10")
+                    expectEqual(byDay["2026-12-12"]?.pointsConsumed, 0.0,
+                                "the day before the gap reports without consuming: 20 is its first reading")
+                }
+            } catch {
+                checks += 1
+                failures.append("calibration gap test threw: \(error)")
             }
         }
     }

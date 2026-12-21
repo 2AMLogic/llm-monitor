@@ -259,25 +259,10 @@ enum CodexBinary {
     /// `environment` is injected rather than read inline so the self-test can
     /// exercise resolution without mutating the process environment.
     static func resolve(
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        fileManager: FileManager = .default
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
-        if let override = AppPaths.environment("CODEX_BIN", in: environment)?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
-            // An override that doesn't resolve is a configuration mistake worth
-            // failing on, not something to silently paper over with PATH.
-            return fileManager.isExecutableFile(atPath: override) ? override : nil
-        }
-
-        let pathDirs = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
-
-        for directory in pathDirs + fallbackDirectories {
-            guard !directory.isEmpty,
-                  let expanded = AppPaths.expandingHome(in: directory, environment: environment) else { continue }
-            let candidate = (expanded as NSString).appendingPathComponent("codex")
-            if fileManager.isExecutableFile(atPath: candidate) { return candidate }
-        }
-        return nil
+        SubprocessIO.resolve(
+            "codex", overrideName: "CODEX_BIN", fallbackDirectories: fallbackDirectories, environment: environment)
     }
 }
 

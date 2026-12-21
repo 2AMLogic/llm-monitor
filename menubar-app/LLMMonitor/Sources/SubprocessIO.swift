@@ -19,6 +19,10 @@ import Darwin
 /// resting on an EOF contract that **does not hold on Linux** (see `PipeDrain`).
 /// Keeping one shared implementation is what stops the next subprocess call site
 /// from re-deriving either rule slightly wrong.
+///
+/// The same goes for finding the binary in the first place: `resolve` is the
+/// one lookup every helper tool goes through (`codex`, `loom-daemon`, `docker`,
+/// `ssh`), each via a thin wrapper in its own file.
 enum SubprocessIO {
     /// Ignore SIGPIPE process-wide, exactly once.
     ///
@@ -35,6 +39,42 @@ enum SubprocessIO {
     /// Idempotent and cheap: a `static let` initializer is run-once and
     /// thread-safe, so this is a no-op after the first call.
     static func ignoreSIGPIPE() { _ = sigpipeIgnored }
+
+    /// Where a helper binary is, spelled once for every tool this package
+    /// spawns by name (#462). `/usr/bin/env <name>` is deliberately *not*
+    /// used: a Finder-launched `.app` inherits launchd's minimal `PATH`
+    /// (`/usr/bin:/bin:/usr/sbin:/sbin`), so the tool resolves during
+    /// `swift run` and is missing inside the shipped bundle. So, in order:
+    ///
+    /// 1. `LLM_MONITOR_<overrideName>`, when set to a non-blank value, is the
+    ///    answer whenever it is executable and nil otherwise. A broken override
+    ///    never falls back to `PATH`: that is a configuration mistake worth
+    ///    failing on, not something to paper over.
+    /// 2. Each `PATH` entry, then each of `fallbackDirectories`. An empty
+    ///    entry is skipped, and one beginning with `~/` is resolved against
+    ///    `environment["HOME"]` — and skipped when `HOME` is unset or blank.
+    ///
+    /// The first executable `<directory>/<name>` wins. Nil when nothing does is
+    /// an ordinary state for a host without the tool, never an error.
+    static func resolve(
+        _ name: String,
+        overrideName: String,
+        fallbackDirectories: [String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String? {
+        if let override = AppPaths.environment(overrideName, in: environment)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+            return FileManager.default.isExecutableFile(atPath: override) ? override : nil
+        }
+        let pathDirs = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        for directory in pathDirs + fallbackDirectories {
+            guard !directory.isEmpty,
+                  let expanded = AppPaths.expandingHome(in: directory, environment: environment) else { continue }
+            let candidate = (expanded as NSString).appendingPathComponent(name)
+            if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
+        }
+        return nil
+    }
 
     /// What a finished (or abandoned) child left behind.
     struct Captured: Sendable {
