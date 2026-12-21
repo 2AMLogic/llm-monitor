@@ -140,6 +140,7 @@ enum SelfTest {
         ("CodexAppServerRedaction", { testCodexAppServerRedaction() }),
         ("CodexSnapshotOfflinePathWritesNoLog", { testCodexSnapshotOfflinePathWritesNoLog() }),
         ("CodexBinaryResolution", { testCodexBinaryResolution() }),
+        ("HelperBinaryResolution", { testHelperBinaryResolution() }),
         ("CodexProvisionArgParsing", { testCodexProvisionArgParsing() }),
         ("CodexProvisionIdentityConflict", { testCodexProvisionIdentityConflict() }),
         ("CodexHomeIdentityGuard", { testCodexHomeIdentityGuard() }),
@@ -9837,6 +9838,113 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("codex binary resolution test threw: \(error)")
+            }
+        }
+    }
+
+    /// The one lookup behind `CodexBinary.resolve`,
+    /// `LoomAccountsCheck.resolveBinary`, `CodexQuotaContainer.resolveDocker`
+    /// and `AccountSyncRemote.resolveSSHBinary` (#462): the rules no wrapper
+    /// pinned on its own, then each wrapper's wiring. A synthetic `widget`
+    /// tool keeps every shared-lookup answer independent of what the build
+    /// host has installed.
+    private static func testHelperBinaryResolution() {
+        withSelfTestTempDir("helper-bin") { dir in
+            do {
+                let stubBody = "#!/bin/sh\nexit 0\n"
+                let home = dir.appendingPathComponent("home").path
+                let toolsBin = (home as NSString).appendingPathComponent("tools/bin")
+                let pathBin = (home as NSString).appendingPathComponent("pathbin")
+                let onPath = (home as NSString).appendingPathComponent("on-path")
+                for directory in [toolsBin, pathBin, onPath] {
+                    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+                }
+                let inTools = try writeStub(in: URL(fileURLWithPath: toolsBin), name: "widget", body: stubBody)
+                let inPathBin = try writeStub(in: URL(fileURLWithPath: pathBin), name: "widget", body: stubBody)
+                let inOnPath = try writeStub(in: URL(fileURLWithPath: onPath), name: "widget", body: stubBody)
+                func lookup(_ environment: [String: String], fallbacks: [String] = []) -> String? {
+                    SubprocessIO.resolve(
+                        "widget", overrideName: "WIDGET_BIN", fallbackDirectories: fallbacks, environment: environment)
+                }
+
+                // A `~/` directory is resolved against the supplied HOME. No
+                // copy of the lookup pinned this before the four were folded.
+                expectEqual(lookup(["HOME": home], fallbacks: ["~/tools/bin"]), inTools,
+                            "a ~/ fallback resolves against the supplied HOME")
+                expectEqual(lookup([:], fallbacks: ["~/tools/bin"]), nil,
+                            "a ~/ fallback is skipped when HOME is unset")
+                expectEqual(lookup(["HOME": "  "], fallbacks: ["~/tools/bin"]), nil,
+                            "a ~/ fallback is skipped when HOME is blank")
+                expectEqual(lookup(["HOME": home], fallbacks: ["", "/nowhere", "~/pathbin", "~/tools/bin"]), inPathBin,
+                            "fallbacks are probed in list order and an empty entry is skipped")
+
+                expectEqual(lookup(["HOME": home, "PATH": onPath], fallbacks: ["~/tools/bin"]), inOnPath,
+                            "a PATH hit is preferred over a fallback hit")
+                expectEqual(lookup(["HOME": home, "PATH": "~/pathbin"], fallbacks: ["~/tools/bin"]), inPathBin,
+                            "a ~/ PATH entry resolves against HOME and precedes the fallbacks")
+
+                let overrideKey = "LLM_MONITOR_WIDGET_BIN"
+                expectEqual(
+                    lookup([overrideKey: inTools, "PATH": onPath], fallbacks: ["~/pathbin"]), inTools,
+                    "the override wins over PATH and the fallbacks")
+                expectEqual(lookup([overrideKey: "  \(inPathBin)  "]), inPathBin,
+                            "a padded override is trimmed and still wins")
+                expectEqual(lookup([overrideKey: "", "HOME": home], fallbacks: ["~/tools/bin"]), inTools,
+                            "an empty override counts as unset")
+                expectEqual(lookup([overrideKey: "   ", "HOME": home], fallbacks: ["~/tools/bin"]), inTools,
+                            "a blank override counts as unset")
+                expectEqual(lookup([overrideKey: dir.appendingPathComponent("absent").path, "PATH": onPath]), nil,
+                            "a broken override fails loudly rather than falling back to PATH")
+                expectEqual(lookup(["CLAUDE_MONITOR_WIDGET_BIN": inPathBin]), nil,
+                            "the pre-rename CLAUDE_MONITOR_ prefix is ignored (#210)")
+
+                // Each wrapper hands the lookup its own name, override key and
+                // fallback list. What the per-tool checks pinned for one or
+                // two of them holds for all four; each answer is decided
+                // before the tool's absolute fallbacks are reached, so the
+                // build host's own installs cannot change it.
+                let wrappers: [(name: String, overrideKey: String, resolve: @MainActor ([String: String]) -> String?)] = [
+                    ("codex", CodexBinary.overrideEnvKey, { CodexBinary.resolve(environment: $0) }),
+                    ("loom-daemon", LoomAccountsCheck.overrideEnvKey, { LoomAccountsCheck.resolveBinary(environment: $0) }),
+                    ("docker", CodexQuotaContainer.overrideEnvKey, { CodexQuotaContainer.resolveDocker(environment: $0) }),
+                    ("ssh", AccountSyncRemote.sshOverrideEnvKey, { AccountSyncRemote.resolveSSHBinary(environment: $0) }),
+                ]
+                for wrapper in wrappers {
+                    let stub = try writeStub(in: dir, name: wrapper.name, body: stubBody)
+                    let plain = dir.appendingPathComponent("plain-\(wrapper.name)").path
+                    try FileManager.default.createDirectory(atPath: plain, withIntermediateDirectories: true)
+                    let notExecutable = (plain as NSString).appendingPathComponent(wrapper.name)
+                    try Data("not executable".utf8).write(to: URL(fileURLWithPath: notExecutable))
+
+                    expectEqual(wrapper.resolve(["PATH": dir.path]), stub,
+                                "\(wrapper.name): a PATH entry resolves to an absolute path")
+                    expect(wrapper.resolve(["PATH": plain]) != notExecutable,
+                           "\(wrapper.name): a present-but-not-executable file is not a usable candidate")
+                    expectEqual(wrapper.resolve([wrapper.overrideKey: stub, "PATH": "/nowhere"]), stub,
+                                "\(wrapper.name): the override constant wins over PATH")
+                    expectEqual(
+                        wrapper.resolve([wrapper.overrideKey: dir.appendingPathComponent("absent").path, "PATH": dir.path]),
+                        nil, "\(wrapper.name): a broken override never falls back to PATH")
+                }
+
+                // A production fallback list that leads with `~/`, so no
+                // absolute entry can answer first.
+                let localBin = (home as NSString).appendingPathComponent(".local/bin")
+                try FileManager.default.createDirectory(atPath: localBin, withIntermediateDirectories: true)
+                let daemon = try writeStub(in: URL(fileURLWithPath: localBin), name: "loom-daemon", body: stubBody)
+                expectEqual(LoomAccountsCheck.resolveBinary(environment: ["HOME": home]), daemon,
+                            "loom-daemon: its own fallback list resolves ~/.local/bin against HOME")
+
+                // The one behaviour the fold changed (#462): the ssh copy had
+                // no `~/` handling, so a literal `~/` PATH entry was tried as
+                // a relative path. It now follows the rule the other three
+                // always had.
+                let ssh = try writeStub(in: URL(fileURLWithPath: pathBin), name: "ssh", body: stubBody)
+                expectEqual(AccountSyncRemote.resolveSSHBinary(environment: ["PATH": "~/pathbin", "HOME": home]), ssh,
+                            "ssh: a ~/ PATH entry resolves against HOME, as for the other three tools")
+            } catch {
+                checks += 1
+                failures.append("helper binary resolution test threw: \(error)")
             }
         }
     }
