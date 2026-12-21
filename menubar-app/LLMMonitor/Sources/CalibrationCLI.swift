@@ -139,7 +139,9 @@ enum CalibrationCLI {
             never 0. A day with fewer than --min-points accumulated points keeps
             its point count but reports no per-point ratio, because one weekly
             point is the measurement quantum and a smaller denominator produces
-            a precise-looking number that is not.
+            a precise-looking number that is not. --min-points 0 reports a ratio
+            for any day that consumed points at all; a day with zero points
+            never has one, whatever the threshold.
 
             Per-account token attribution is written only where an explicit
             session -> account mapping exists (token_sessions.override_account_id,
