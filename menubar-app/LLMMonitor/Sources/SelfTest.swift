@@ -73,10 +73,12 @@ enum SelfTest {
         ("LoomLiveCheckDecoding", { testLoomLiveCheckDecoding() }),
         ("LoomDaemonBinaryAndWorkspaceResolution", { testLoomDaemonBinaryAndWorkspaceResolution() }),
         ("LoomLiveCheckSpawnAgainstStub", { testLoomLiveCheckSpawnAgainstStub() }),
+        ("LoomLiveCheckHeldOpenDescendant", { testLoomLiveCheckHeldOpenDescendant() }),
         ("LoomLiveReadingPreferredOnlyWhenNewer", { testLoomLiveReadingPreferredOnlyWhenNewer() }),
         ("CodexPeerHostResolution", { testCodexPeerHostResolution() }),
         ("CodexPeerReadingsDocument", { testCodexPeerReadingsDocument() }),
         ("CodexPeerFetchAgainstStub", { testCodexPeerFetchAgainstStub() }),
+        ("CodexPeerFetchHeldOpenDescendant", { testCodexPeerFetchHeldOpenDescendant() }),
         ("CodexPeerReadingPreferredOnlyWhenNewer", { testCodexPeerReadingPreferredOnlyWhenNewer() }),
         ("CodexPeerExpiryPrecisionAndTiePrecedence", { testCodexPeerExpiryPrecisionAndTiePrecedence() }),
         ("CodexPeerLongHistoryFallback", { testCodexPeerLongHistoryFallback() }),
@@ -5727,6 +5729,60 @@ enum SelfTest {
         }
     }
 
+    /// The `holder` shape `testRunCapturingReturnsOutputHeldOpenByDescendant`
+    /// pins for the shared loop, at the live-check call site: the child exits
+    /// at once and a descendant keeps both pipes (and, on Linux, the child's
+    /// launch socket, which is what kept `Process.isRunning` true) open. The
+    /// wait must end at the child's own exit plus the drain bound — 5 s per
+    /// stream, so about 10 s here — never at the deadline or at the
+    /// descendant's exit, and the report the child printed must still be read
+    /// (#433, the #358 rule). The descendant outlives deadline plus drain
+    /// bound, so the loop this replaces drops the report instead of merely
+    /// being slow about it.
+    private static func testLoomLiveCheckHeldOpenDescendant() {
+        withSelfTestTempDir("loom-live-held-open") { dir in
+            do {
+                let now = Date()
+                let iso = ISO8601DateFormatter()
+                let oneLine = loomLiveCheckFixture(
+                    rankedAt: iso.string(from: now.addingTimeInterval(-30)),
+                    ahead: iso.string(from: now.addingTimeInterval(3600)),
+                    behind: iso.string(from: now.addingTimeInterval(-3600))
+                ).replacingOccurrences(of: "\n", with: " ")
+                let pidFile = dir.appendingPathComponent("holder.pid").path
+                let holder = try writeStub(in: dir, name: "loom-daemon-held-open", body: """
+                #!/bin/sh
+                sleep 45 &
+                echo $! > '\(pidFile)'
+                echo '\(oneLine)'
+                exit 1
+                """)
+                // SIGKILL, where `testRunCapturingReturnsOutputHeldOpenByDescendant`
+                // uses a bare `kill`: the holder was spawned from a
+                // cooperative-pool thread and inherited its blocked signal mask,
+                // so SIGTERM leaves it running out its sleep.
+                defer {
+                    _ = runShell("kill -9 \"$(cat '\(pidFile)')\" 2>/dev/null", environment: [:])
+                }
+
+                let started = Date()
+                let report = runBlockingReport({
+                    await LoomAccountsCheck.run(binary: holder, workspace: "/home/ubuntu", timeout: 30)
+                })
+                let elapsed = Date().timeIntervalSince(started)
+                expectEqual(report?.readings.count, 4,
+                             "a report printed before a descendant held the pipes is still read")
+                expectEqual(report?.reading(forProfile: "agent-1")?.rateLimit.weekly?.usedPercent, 43,
+                             "…decoded exactly as an ordinary report, exit status and all")
+                expect(elapsed < 20, "the wait ends at the child's own exit plus the drain bound, not at the "
+                    + "30 s deadline nor the 45 s descendant's exit (took \(String(format: "%.1f", elapsed))s)")
+            } catch {
+                checks += 1
+                failures.append("loom live check held-open test threw: \(error)")
+            }
+        }
+    }
+
     /// `pollCodexSnapshot`'s source choice: the live reading wins only when it
     /// is genuinely newer than the rollout snapshot, and never when it measured
     /// nothing. Drives the poller offline through its injection seam.
@@ -7174,6 +7230,54 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("codex peer fetch test threw: \(error)")
+            }
+        }
+    }
+
+    /// The `holder` shape `testRunCapturingReturnsOutputHeldOpenByDescendant`
+    /// pins for the shared loop, at the peer-fetch call site: `ssh` exits 0 at
+    /// once and a descendant keeps both pipes (and, on Linux, the child's
+    /// launch socket, which is what kept `Process.isRunning` true) open. The
+    /// wait must end at the child's own exit plus the drain bound — 5 s per
+    /// stream, so about 10 s here — and the document an exit-0 child printed
+    /// must still be read: the exit-status rule is unchanged, only the
+    /// unfinished drain no longer discards it (#433, the #358 rule).
+    private static func testCodexPeerFetchHeldOpenDescendant() {
+        withSelfTestTempDir("peer-fetch-held-open") { dir in
+            do {
+                let now = Date()
+                let payload = String(decoding: CodexPeerReadings.encodeDocument(readings: [
+                    CodexPeerReadings.Reading(
+                        profile: "agent-1", observedAt: now.addingTimeInterval(-60), plan: "pro",
+                        rateLimit: RateLimitSnapshot(weekly: RateLimitWindow(
+                            kind: .weekly, usedPercent: 61, resetAt: now.addingTimeInterval(3 * 86400)))),
+                ], generatedAt: now.addingTimeInterval(-30)), as: UTF8.self)
+                let pidFile = dir.appendingPathComponent("holder.pid").path
+                let holder = try writeStub(in: dir, name: "ssh-held-open", body: """
+                #!/bin/sh
+                sleep 45 &
+                echo $! > '\(pidFile)'
+                echo '\(payload)'
+                """)
+                // SIGKILL for the reason `testLoomLiveCheckHeldOpenDescendant` gives.
+                defer {
+                    _ = runShell("kill -9 \"$(cat '\(pidFile)')\" 2>/dev/null", environment: [:])
+                }
+
+                let started = Date()
+                let document = runBlockingDocument({
+                    await CodexPeerReadings.run(host: "worker-3", sshBinary: holder, timeout: 30, now: now)
+                })
+                let elapsed = Date().timeIntervalSince(started)
+                expectEqual(document?.readings.count, 1,
+                            "a document an exit-0 child printed before a descendant held the pipes is still read")
+                expectEqual(document?.readings.first?.rateLimit.weekly?.usedPercent, 61,
+                            "…decoded exactly as an ordinary document")
+                expect(elapsed < 20, "the wait ends at the child's own exit plus the drain bound, not at the "
+                    + "30 s deadline nor the 45 s descendant's exit (took \(String(format: "%.1f", elapsed))s)")
+            } catch {
+                checks += 1
+                failures.append("codex peer fetch held-open test threw: \(error)")
             }
         }
     }

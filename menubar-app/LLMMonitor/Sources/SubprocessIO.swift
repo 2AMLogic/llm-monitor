@@ -47,11 +47,13 @@ enum SubprocessIO {
 
     /// Run one short-lived tool to completion and capture both streams — the
     /// spawn/drain/deadline loop a one-shot helper call needs, spelled once.
-    /// `input`, when given, is written to the child's stdin and the pipe
-    /// closed; otherwise stdin is `/dev/null`. Nil only when nothing could be
-    /// spawned. Suspends on `Task.sleep` rather than `waitUntilExit()` (which
-    /// hangs off the main thread), and a child still running at `timeout`
-    /// takes SIGTERM then SIGKILL and comes back with a nil status.
+    /// `environment`, when given, is the child's whole environment; nil lets
+    /// it inherit this process's. `input`, when given, is written to the
+    /// child's stdin and the pipe closed; otherwise stdin is `/dev/null`. Nil
+    /// only when nothing could be spawned. Suspends on `Task.sleep` rather
+    /// than `waitUntilExit()` (which hangs off the main thread), and a child
+    /// still running at `timeout` takes SIGTERM then SIGKILL and comes back
+    /// with a nil status.
     ///
     /// A descendant can inherit the output pipes and hold them open long after
     /// the child itself is gone. `drainTimeout` bounds the wait for each
@@ -59,6 +61,7 @@ enum SubprocessIO {
     static func runCapturing(
         executable: String,
         arguments: [String],
+        environment: [String: String]? = nil,
         input: Data? = nil,
         timeout: TimeInterval,
         drainTimeout: TimeInterval = 5
@@ -67,6 +70,7 @@ enum SubprocessIO {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if let environment { process.environment = environment }
         let outPipe = Pipe()
         let errPipe = Pipe()
         let inPipe = input == nil ? nil : Pipe()
