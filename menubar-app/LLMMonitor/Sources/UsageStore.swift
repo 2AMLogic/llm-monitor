@@ -349,14 +349,15 @@ func isStrandedCodexIdentity(
 ///    `hasCodexHome` here reads only `accounts.codex_home`. The claim is
 ///    therefore stated in terms of the token/home shape, not `is_active`; see
 ///    the qualification recorded there.
-/// 3. *It carries live risk for no reachable benefit.* `deactivateCredential`
-///    has no callers anywhere in the package (superseded by `deleteAccount`,
-///    #106), so `is_active = 0` alongside a stored token only arises from
-///    importing a pre-#106 database. Meanwhile `openAIAccountCount()` shares
-///    this fragment and **fails closed** on purpose — undercounting OpenAI
-///    accounts is what licenses the ambient home. Making that count depend on a
-///    column nothing writes would move a host toward `.ambient` on the strength
-///    of an unreachable state.
+/// 3. *It carries live risk for no reachable benefit.* No code in the package
+///    deactivates a credential: `deactivateCredential`, the one function that
+///    set `is_active = 0` itself, was superseded by `deleteAccount` (#106) and
+///    has since been removed, so `is_active = 0` alongside a stored token only
+///    arises from importing a pre-#106 database. Meanwhile
+///    `openAIAccountCount()` shares this fragment and **fails closed** on
+///    purpose — undercounting OpenAI accounts is what licenses the ambient
+///    home. Making that count depend on a column nothing writes would move a
+///    host toward `.ambient` on the strength of an unreachable state.
 ///
 /// `SelfTest.testStoredTokenPredicateAgreesAcrossSurfaces` pins both halves of
 /// this decision.
