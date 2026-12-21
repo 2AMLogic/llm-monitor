@@ -2992,24 +2992,6 @@ class OAuthPoller: ObservableObject {
         }
     }
 
-    // MARK: - Deactivate Credential
-
-    func deactivateCredential(_ credential: OAuthCredential) {
-        guard let credId = credential.id,
-              FileManager.default.fileExists(atPath: dbPath) else { return }
-        do {
-            let db = try openDatabase(dbPath)
-            let now = ISO8601DateFormatter().string(from: Date())
-            try db.run(
-                "UPDATE oauth_credentials SET is_active = 0, updated_at = ? WHERE id = ?",
-                now, credId
-            )
-            flog.info("Deactivated credential \(credential.label)", category: fcat)
-        } catch {
-            flog.error("Failed to deactivate credential: \(error.localizedDescription)", category: fcat)
-        }
-    }
-
     // MARK: - Polling (each account once per interval, staggered)
 
     /// How often each account should be polled (seconds). Headless mode may

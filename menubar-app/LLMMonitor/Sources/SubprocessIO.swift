@@ -1,5 +1,5 @@
 import Foundation
-// `signal` / `sigaction` / `SIGPIPE` / `SIG_IGN` are POSIX, not Foundation:
+// `signal` / `SIGPIPE` / `SIG_IGN` are POSIX, not Foundation:
 // Linux's swift-corelibs-foundation does not re-export them, so the platform
 // module has to be imported explicitly for the headless build.
 #if canImport(Glibc)
@@ -147,30 +147,6 @@ enum SubprocessIO {
         signal(SIGPIPE, SIG_IGN)
         return true
     }()
-
-    /// True when SIGPIPE's current disposition is `SIG_IGN`.
-    ///
-    /// A read-only `sigaction` probe rather than `signal(SIGPIPE, SIG_IGN)`'s
-    /// return value: the latter would *install* the very disposition it reports,
-    /// which is useless to a self-test asking whether some other code path
-    /// installed it.
-    static var sigpipeIsIgnored: Bool {
-        var current = sigaction()
-        guard sigaction(SIGPIPE, nil, &current) == 0 else { return false }
-        #if canImport(Glibc)
-        let handler = current.__sigaction_handler.sa_handler
-        #else
-        let handler = current.__sigaction_u.__sa_handler
-        #endif
-        return handlerBits(handler) == handlerBits(SIG_IGN)
-    }
-
-    /// C function pointers are not `Equatable` in Swift, so dispositions are
-    /// compared by address. `SIG_DFL` is address 0, which is also what `nil`
-    /// maps to — harmless, since both answer "not ignored".
-    private static func handlerBits(_ handler: (@convention(c) (Int32) -> Void)?) -> UInt {
-        handler.map { UInt(bitPattern: unsafeBitCast($0, to: UnsafeRawPointer.self)) } ?? 0
-    }
 }
 
 /// Reads one child-process pipe to EOF on a dedicated thread.
