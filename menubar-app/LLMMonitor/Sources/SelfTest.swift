@@ -224,6 +224,7 @@ enum SelfTest {
         ("DeclaredIdentityRePropagates", { testDeclaredIdentityRePropagates() }),
         ("HeadlessEnvFileCanDeclareIdentities", { testHeadlessEnvFileCanDeclareIdentities() }),
         ("AbsentVocabularyIsDistinct", { testAbsentVocabularyIsDistinct() }),
+        ("AccountsListEmptyResults", { testAccountsListEmptyResults() }),
         ("AccountScopeTransfers", { testAccountScopeTransfers() }),
         ("AccountScopePull", { testAccountScopePull() }),
         ("AccountScopePasteKeepsPersonal", { testAccountScopePasteKeepsPersonal() }),
@@ -15099,6 +15100,42 @@ enum SelfTest {
         expectEqual(AccountSyncRemote.resolveSSHBinary(
             environment: [AccountSyncRemote.sshOverrideEnvKey: "/nonexistent/ssh", "PATH": "/usr/bin"]),
                     nil, "a non-executable ssh override resolves to nil instead of falling back to PATH")
+    }
+
+    private static func testAccountsListEmptyResults() {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping accounts list CLI checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        do {
+            try withSelfTestTempDir("accounts-list") { dir in
+                let path = dir.appendingPathComponent("usage.db").path
+                @MainActor func checkEmpty(_ scenario: String, args: [String] = [], message: String) throws {
+                    let command = ["\(reentryGuardEnvKey)=1", cli, "accounts", "list", "--db", path] + args
+                    let json = try AccountSyncRemote.runProcess(
+                        executable: "/usr/bin/env", arguments: command + ["--json"], timeout: 60)
+                    expectEqual(json.status, 0, "\(scenario): JSON exit status")
+                    let decoded = try? JSONSerialization.jsonObject(with: json.stdout)
+                    expectEqual((decoded as? [Any])?.count, 0, "\(scenario): stdout decodes to an empty JSON array")
+
+                    let text = try AccountSyncRemote.runProcess(executable: "/usr/bin/env", arguments: command, timeout: 60)
+                    expectEqual(text.status, 0, "\(scenario): text exit status")
+                    expectEqual(String(decoding: text.stdout, as: UTF8.self), message + "\n", "\(scenario): text output")
+                }
+
+                try checkEmpty("missing database", message: "No accounts registered yet (no database at \(path)).")
+                expect(!FileManager.default.fileExists(atPath: path), "listing a missing database must not create it")
+
+                UsageStore(dbPath: path).ensureDatabase()
+                try checkEmpty("empty database", message: "No accounts registered.")
+
+                let db = try openDatabase(path)
+                try db.run("INSERT INTO accounts (id, provider) VALUES ('claude-seat', 'anthropic')")
+                try checkEmpty("unmatched provider", args: ["--provider", "codex"], message: "No accounts for provider OpenAI.")
+            }
+        } catch {
+            expect(false, "accounts list fixture failed: \(error)")
+        }
     }
 
     private static func testAccountScopeTransfers() {
