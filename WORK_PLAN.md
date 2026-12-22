@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T18:04:06Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T23:17:50Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -26,7 +26,6 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#446**: Add an opt-in Developer ID signing and notarization step to build-macos-app.sh so Update Now can install a release *(held)*
-- **#457**: Number the first real release 2.3.0: Update Now can never install a release tagged v2.2.0
 - **#460**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing *(held)*
 
 ## Ready
@@ -39,15 +38,13 @@ _None._
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-_None._
+- **#447**: Reflow CLAUDE.md to one sentence per line so parallel PRs stop conflicting in it — open PR #461 (held)
 
 ## In Progress
 
 Issues currently being built (`loom:building`).
 
 - **#437**: Set both macOS bundle version fields from the built executable
-- **#447**: Reflow CLAUDE.md to one sentence per line so parallel PRs stop conflicting in it
-- **#457**: Number the first real release 2.3.0: Update Now can never install a release tagged v2.2.0
 
 ## PRs Awaiting Review
 
@@ -83,9 +80,9 @@ _None._
 |------|-------|
 | Operator merge-risk holds | 1 |
 | Very important | 0 |
-| Important | 3 |
+| Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 3 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 2 |
