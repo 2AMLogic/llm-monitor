@@ -14,6 +14,8 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ### 2026-12-21
 
+- **PR #474**: fix: make the loom-daemon self-test independent of host installs
+- **Issue #468** (closed): Self-test falsely reports a missing-binary check failure on hosts with loom-daemon installed
 - **PR #463**: fix: fold the transcript home redactor into redactHomePaths(inText:)
 - **PR #458**: fix: require a positive denominator for calibration per-point ratios
 - **Issue #454** (closed): Fold TranscriptImporter.redactPath into redactHomePaths(inText:): two free-text home redactors, each missing a case the other handles
