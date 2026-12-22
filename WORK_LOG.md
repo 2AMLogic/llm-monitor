@@ -12,6 +12,11 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-22
+
+- **PR #477**: refactor!: remove import-time OpenAI renewal and UsageProviderClient
+- **Issue #435** (closed): Remove the unused UsageProviderClient protocol and the import-time OpenAI token renewal left behind by #104
+
 ### 2026-12-21
 
 - **PR #474**: fix: make the loom-daemon self-test independent of host installs
