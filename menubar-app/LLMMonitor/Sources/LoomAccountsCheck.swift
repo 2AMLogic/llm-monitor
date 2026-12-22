@@ -106,11 +106,16 @@ enum LoomAccountsCheck {
     ]
 
     /// First executable `loom-daemon` among: the override, each `PATH` entry,
-    /// then `fallbackDirectories`. Nil when none exists — which is the ordinary
-    /// state of a host that does not run Loom, and means "fall back to rollout
-    /// snapshots", never an error.
+    /// then `fallbackDirectories` — the production list unless a caller supplies
+    /// its own, which is the seam `selftest` uses to name temp directories only:
+    /// the production list holds `/usr/local/bin` and `/usr/bin`, so a host with
+    /// the daemon installed there would otherwise decide that check's result
+    /// (#468). Nil when none exists — which is the ordinary state of a host that
+    /// does not run Loom, and means "fall back to rollout snapshots", never an
+    /// error.
     static func resolveBinary(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fallbackDirectories: [String] = fallbackDirectories
     ) -> String? {
         SubprocessIO.resolve(
             "loom-daemon", overrideName: "LOOM_DAEMON_BIN",

@@ -1416,12 +1416,13 @@ reach the database or `debug.log`.
 
 **Incremental by design.** A fleet host can hold 10⁵ transcripts. A file is
 opened only when its mtime is newer than the stamp recorded for it, so a
-re-run over an unchanged tree reads nothing. A transcript with usage keeps its
-stamp on its `token_sessions` row (`last_import_ts`); one that was read
-successfully and had no usage-bearing record (a user-only or empty transcript)
-keeps it in `token_scan_stamps` instead. That table is what lets a budgeted
-run advance past such a file to the older spend behind it instead of spending
-every run's slot on the same empty file. Each run opens at most 2000 files,
+re-run over an unchanged tree reads nothing. Each successful read records the
+observed mtime in `transcript_import_stamps` under a digest of the source path.
+Two files can share a redacted project path and session basename and still be
+imported independently. Databases from before per-source stamps re-read each
+unstamped file once within the normal budget to establish its source identity.
+A user-only or empty transcript also gets a stamp, so a
+budgeted run can advance past it to older spend. Each run opens at most 2000 files,
 newest first, and reports how many it deferred; re-run (or pass `--all`) to
 drain a backlog. Imports are idempotent — `token_usage.message_uuid` is
 UNIQUE, so re-importing a file that grew by one record inserts exactly that
@@ -1641,6 +1642,9 @@ summed) or `account`:
   `--min-points` (default 5) weekly points keeps its real point count but emits
   no `…_per_point` keys at all: with a 1-point quantum, a smaller denominator
   produces a precise-looking number that is not. Tune with `--min-points`.
+  `--min-points 0` reports a ratio for any day that consumed points at all; a
+  day with **zero** points never has one, whatever the threshold — its tokens
+  and cost are still emitted, because spend over no points is not a ratio.
 - **The current UTC day carries `"partial": true`.** It is only half observed,
   so it is not comparable with completed days.
 - **Per-account token attribution is opt-in and rare.** An account row always

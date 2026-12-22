@@ -59,6 +59,7 @@ enum SelfTest {
         ("OpenAIUsageResponseMapping", { testOpenAIUsageResponseMapping() }),
         ("OpenAIResetCredits", { testOpenAIResetCredits() }),
         ("ClaudeResetCredits", { testClaudeResetCredits() }),
+        ("ClaudeResetListBeforePoll", { testClaudeResetListBeforePoll() }),
         ("CodexAppServerResetCredits", { testCodexAppServerResetCredits() }),
         ("OpenAIRawFieldRedaction", { testOpenAIRawFieldRedaction() }),
         ("OpenAIFlattenTruncationIsDeterministic", { testOpenAIFlattenTruncationIsDeterministic() }),
@@ -180,11 +181,16 @@ enum SelfTest {
         ("TranscriptSchemaPreservesLegacyRows", { testTranscriptSchemaPreservesLegacyRows() }),
         ("TranscriptImportOverFixtureTree", { testTranscriptImportOverFixtureTree() }),
         ("TranscriptImportIsIncrementalAndIdempotent", { testTranscriptImportIsIncrementalAndIdempotent() }),
+        ("TranscriptImportDistinguishesSources", { testTranscriptImportDistinguishesSources() }),
+        ("TranscriptImportUpgradesLegacyStamps", { testTranscriptImportUpgradesLegacyStamps() }),
         ("TranscriptImportPersistsNoMessageContent", { testTranscriptImportPersistsNoMessageContent() }),
         ("TranscriptImportBudgetDefersRemainder", { testTranscriptImportBudgetDefersRemainder() }),
         ("TranscriptImportBudgetAdvancesPastUsageFreeFiles", { testTranscriptImportBudgetAdvancesPastUsageFreeFiles() }),
         ("TranscriptImportMissingRootIsTyped", { testTranscriptImportMissingRootIsTyped() }),
         ("TranscriptPathRedaction", { testTranscriptPathRedaction() }),
+        ("HomeRedactionSkipsRootHome", { testHomeRedactionSkipsRootHome() }),
+        ("CLIPathRedaction", { testCLIPathRedaction() }),
+        ("SQLiteUnreadableErrorPathRedaction", { testSQLiteUnreadableErrorPathRedaction() }),
         ("TranscriptRootResolution", { testTranscriptRootResolution() }),
         ("CalibrationReproducesReferenceSeries", { testCalibrationReproducesReferenceSeries() }),
         ("CalibrationResetOrderingTieBreaksOnRowid", { testCalibrationResetOrderingTieBreaksOnRowid() }),
@@ -192,11 +198,14 @@ enum SelfTest {
         ("CalibrationOrdersMixedISOShapesByInstant", { testCalibrationOrdersMixedISOShapesByInstant() }),
         ("CalibrationRecomputeIsIdempotent", { testCalibrationRecomputeIsIdempotent() }),
         ("CalibrationLowSignalDayHasNoRatio", { testCalibrationLowSignalDayHasNoRatio() }),
+        ("CalibrationZeroPointDayHasNoRatioAtZeroFloor", { testCalibrationZeroPointDayHasNoRatioAtZeroFloor() }),
+        ("CalibrationStoredNonFiniteRatioReadsAsUnknown", { testCalibrationStoredNonFiniteRatioReadsAsUnknown() }),
         ("CalibrationDayWithoutTokensOmitsCostEntirely", { testCalibrationDayWithoutTokensOmitsCostEntirely() }),
         ("CalibrationAttributesTokensOnlyViaExplicitMapping", { testCalibrationAttributesTokensOnlyViaExplicitMapping() }),
         ("CalibrationExcludesNonAnthropicAccounts", { testCalibrationExcludesNonAnthropicAccounts() }),
         ("CalibrationCostWeights", { testCalibrationCostWeights() }),
         ("CalibrationExportFormats", { testCalibrationExportFormats() }),
+        ("CalibrationMinPointsRejectsNonFinite", { testCalibrationMinPointsRejectsNonFinite() }),
         ("CalibrationDayBoundariesAreUTC", { testCalibrationDayBoundariesAreUTC() }),
         ("CalibrationWindowBoundIsPrefixSafe", { testCalibrationWindowBoundIsPrefixSafe() }),
         ("CalibrationGapRestartsTheDeltaBaseline", { testCalibrationGapRestartsTheDeltaBaseline() }),
@@ -5789,9 +5798,22 @@ enum SelfTest {
                     ]) == nil,
                     "an override that does not resolve fails loudly rather than silently using PATH"
                 )
-                expect(
-                    LoomAccountsCheck.resolveBinary(environment: ["PATH": "/nowhere", "HOME": "/nowhere"]) == nil,
-                    "a host with no loom-daemon has no live check — the snapshot path is the fallback"
+                // Every lookup location is this test's own: no override, a PATH
+                // that holds nothing, and a temp-only fallback list. The
+                // production list names /usr/local/bin and /usr/bin, so a host
+                // with loom-daemon installed there decided this answer (#468).
+                let emptyBin = dir.appendingPathComponent("empty-bin").path
+                try FileManager.default.createDirectory(atPath: emptyBin, withIntermediateDirectories: true)
+                let noDaemonOnPath = ["PATH": emptyBin, "HOME": dir.path]
+                expectEqual(
+                    LoomAccountsCheck.resolveBinary(
+                        environment: noDaemonOnPath, fallbackDirectories: ["~/.local/bin", emptyBin, dir.path]),
+                    stub, "a supplied fallback list is probed after PATH, in order"
+                )
+                expectEqual(
+                    LoomAccountsCheck.resolveBinary(
+                        environment: noDaemonOnPath, fallbackDirectories: ["~/.local/bin", emptyBin]),
+                    nil, "a host with no loom-daemon has no live check — the snapshot path is the fallback"
                 )
 
                 // The daemon shells out to the container runtime by name, so the
@@ -8984,6 +9006,75 @@ enum SelfTest {
         }
     }
 
+    private static func testClaudeResetListBeforePoll() {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping reset list CLI checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        do {
+            try withSelfTestTempDir("reset-list") { dir in
+                let path = dir.appendingPathComponent("usage.db").path
+                UsageStore(dbPath: path).ensureDatabase()
+                let poller = OAuthPoller(dbPath: path)
+                for seat in ["held", "unknown"] {
+                    poller.saveCredentialForAccount(accountId: seat, email: "\(seat)@example.test",
+                                                    orgName: nil, plan: "Max", accessToken: "fixture-\(seat)")
+                }
+
+                @MainActor func run(_ args: [String], input: Data? = nil) throws -> Data {
+                    let result = try AccountSyncRemote.runProcess(
+                        executable: "/usr/bin/env",
+                        arguments: ["\(reentryGuardEnvKey)=1", cli] + args + ["--db", path],
+                        input: input, timeout: 60)
+                    expectEqual(result.status, 0, "\(args) failed: \(String(decoding: result.stderr, as: UTF8.self))")
+                    return result.stdout
+                }
+                let expiry = ISO8601DateFormatter().string(from: Date().addingTimeInterval(7 * 86400))
+                let body = """
+                {"grants":[{"type":"weekly","resets_left":1,"usable_now":true,"ends_at":"\(expiry)"}]}
+                """
+                _ = try run(["claude", "resets", "import", "--account", "held", "-"], input: Data(body.utf8))
+
+                let ranking = try JSONSerialization.jsonObject(
+                    with: Data(contentsOf: dir.appendingPathComponent("ranking.json"))) as? [String: Any]
+                let exported = (ranking?["accounts"] as? [[String: Any]])?.first {
+                    $0["email"] as? String == "held@example.test"
+                }
+                let exportedCredits = exported?["reset_credits"] as? [String: Any]
+                expectEqual(exportedCredits?["available_count"] as? Int, 1, "import exported one held reset")
+
+                let rows = try JSONSerialization.jsonObject(with: run(["accounts", "list", "--json"])) as? [[String: Any]]
+                let held = rows?.first { $0["account"] as? String == "held@example.test" }
+                let unknown = rows?.first { $0["account"] as? String == "unknown@example.test" }
+                let credits = held?["reset_credits"] as? [String: Any]
+                let grant = (credits?["grants"] as? [[String: Any]])?.first
+                expectEqual(credits?["available_count"] as? Int, exportedCredits?["available_count"] as? Int,
+                            "listed and exported counts agree")
+                expectEqual(credits?["usable_now"] as? Bool, true, "the imported grant is usable")
+                expectEqual(credits?["ends_at"] as? String, expiry, "listed expiry")
+                let observed = credits?["observed_at"] as? String
+                expect(UsageRecord.parseISO(observed) != nil && observed == exportedCredits?["observed_at"] as? String,
+                       "list and export identify the same observation time")
+                expectEqual(grant?["type"] as? String, "weekly", "listed grant type")
+                expectEqual(unknown?["resets"] as? String, "resets: unknown", "the other seat has no reading")
+                expect(unknown?["reset_credits"] == nil, "unknown balance omitted")
+
+                let listing = String(decoding: try run(["accounts", "list"]), as: UTF8.self)
+                let lines = listing.split(separator: "\n").map { $0.split(separator: " ").joined(separator: " ") }
+                let heldLine = lines.first { $0.hasPrefix("held@example.test ") } ?? ""
+                expect(heldLine.contains("no reading — — resets: 1 weekly (expires in ") && heldLine.contains("[pasted "),
+                       "unpolled row shows the dated grant alongside unknown usage: \(heldLine)")
+                expect((held?["resets"] as? String)?.contains("resets: 1 weekly") == true, "JSON describes the held reset")
+                expect(lines.contains("unknown@example.test work no reading — — —"), "unimported seat retains its placeholders")
+                expect(listing.contains("0 usable"), "importing a reset does not make a seat usable")
+                let db = try openDatabase(path, readonly: true)
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM usage_history") as? Int64, 0, "usage history stays empty")
+            }
+        } catch {
+            expect(false, "ClaudeResetListBeforePoll threw: \(error)")
+        }
+    }
+
     private static func testOpenAIResetCredits() {
         do {
             // With the object: both counts decode, and flatten archives them
@@ -11487,6 +11578,12 @@ enum SelfTest {
                 #!/bin/sh
                 trap 'echo reaped > "$MARKER"' EXIT
                 echo "error: invalid value 'untrusted' for '--ask-for-approval' (config: \(home)/.codex-fixture/config.toml)" >&2
+                cat >&2 <<'DIAGNOSTIC'
+                open //home/alice/.codex/config.toml
+                open '/Users/Alice Smith/.codex/config.toml'
+                open "///home//Casey O'Brien" (from /mnt/backups/home/alice)
+                Cannot read the database at /Users/Alice Smith/usage.db (SQLite error 14).
+                DIAGNOSTIC
                 exit 2
                 """)
                 let argFailClient = CodexAppServerClient(
@@ -11510,8 +11607,16 @@ enum SelfTest {
                     }
                     expect(detail.contains("invalid value 'untrusted'"),
                            "the child's stderr is surfaced in the early-exit error: \(detail)")
-                    expect(!detail.contains(home) && detail.contains("~/.codex-fixture/config.toml"),
+                    expect(detail.contains("(config: ~/.codex-fixture/config.toml)"),
                            "a home path in the child's stderr is collapsed to ~ before it can be persisted: \(detail)")
+                    expect(detail.contains("open ~/.codex/config.toml"),
+                           "repeated leading slashes in child stderr still identify an absolute home: \(detail)")
+                    expect(detail.contains("open '~/.codex/config.toml'"),
+                           "the entire quoted account name is redacted from child stderr: \(detail)")
+                    expect(detail.contains(#"open "~" (from /mnt/backups/home/alice)"#),
+                           "a quoted bare home collapses and the interior home directory is preserved: \(detail)")
+                    expect(detail.contains("Cannot read the database at ~/usage.db (SQLite error 14)."),
+                           "an unquoted account with spaces is redacted from child stderr: \(detail)")
                 }
 
                 expectEqual(redactHomePaths(inText: "open /home/bob/.codex/auth.json: EACCES (see /Users/alice/x.log)"),
@@ -12510,6 +12615,15 @@ enum SelfTest {
                 expectEqual(second.messagesImported, 0, "a re-run imports no rows")
                 expectEqual(second.sessionsWritten, 0, "a re-run rewrites no sessions")
 
+                // A database from before per-source stamps has only the legacy
+                // session rows. Read each file once to establish its identity.
+                try openDatabase(dbPath).execute("DROP TABLE transcript_import_stamps")
+                let legacy = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 0)
+                expectEqual(legacy.filesRead, 3, "pre-upgrade files are read once to establish source stamps")
+                expectEqual(legacy.messagesImported, 0, "the backfill does not duplicate usage")
+                let migrated = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 0)
+                expectEqual(migrated.filesSkipped, 3, "all backfilled files are skipped on the next sync")
+
                 let db = try openDatabase(dbPath, readonly: true)
                 expectEqual(try db.scalar("SELECT COUNT(*) FROM token_usage") as? Int64, 4,
                             "the re-run neither duplicated nor lost rows")
@@ -12541,6 +12655,98 @@ enum SelfTest {
             } catch {
                 checks += 1
                 failures.append("transcript incremental import test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testTranscriptImportDistinguishesSources() {
+        withSelfTestTempDir("transcript-sources") { dir in
+            do {
+                let root = dir.appendingPathComponent("backups/home")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let mtime = Date().addingTimeInterval(-3600)
+                @MainActor func addFile(_ directory: String, uuid: String) throws {
+                    let line = assistantLine(uuid: uuid, timestamp: "2026-09-17T10:00:00Z", sessionId: "session-1")
+                    try writeTranscript(root.appendingPathComponent("\(directory)/session-1.jsonl"),
+                                        lines: [line], modified: mtime)
+                }
+                try addFile("project-a", uuid: "message-a")
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                try addFile("project-b", uuid: "message-b")
+                let second = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                expectEqual(second.filesRead, 1, "a same-name file with the same mtime in a second project is new")
+                let db = try openDatabase(dbPath, readonly: true)
+                func uuids() throws -> [String] {
+                    try db.prepare("SELECT message_uuid FROM token_usage ORDER BY message_uuid")
+                        .compactMap { $0[0] as? String }
+                }
+                expectEqual(try uuids(), ["message-a", "message-b"], "both projects' messages survive the second sync")
+                expectEqual(try db.scalar("SELECT project_path FROM token_sessions") as? String,
+                            redactHomePath(root.appendingPathComponent("project-b").path),
+                            "the stored project path preserves the interior backups/home directory")
+
+                // Both files belong to project-b, so even a correctly redacted
+                // project_path and the session basename cannot tell them apart.
+                try addFile("project-b/nested", uuid: "message-c")
+                let third = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(third.messagesImported, 1, "a different file sharing the display path gets its own stamp")
+                expectEqual(try uuids(), ["message-a", "message-b", "message-c"], "all three sources contributed usage")
+                let last = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                expectEqual(last.filesSkipped, 3, "all three unchanged sources are now skipped")
+
+                let empty = root.appendingPathComponent("project-b/empty/pair.jsonl")
+                try writeTranscript(empty, lines: [], modified: mtime)
+                let emptySync = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(emptySync.usageFreeStampsWritten, 1, "a usage-free source records its own stamp")
+                let paired = root.appendingPathComponent("project-b/other/pair.jsonl")
+                let usage = assistantLine(uuid: "message-d", timestamp: "2026-09-17T10:00:00Z", sessionId: "pair")
+                try writeTranscript(paired, lines: [usage], modified: mtime)
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(try uuids(), ["message-a", "message-b", "message-c", "message-d"],
+                            "the usage-free stamp cannot hide another file with usage")
+            } catch {
+                checks += 1
+                failures.append("transcript source identity test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testTranscriptImportUpgradesLegacyStamps() {
+        withSelfTestTempDir("transcript-legacy-stamps") { dir in
+            do {
+                let root = dir.appendingPathComponent("projects")
+                let project = root.appendingPathComponent("project-a")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let mtime = Date().addingTimeInterval(-3600)
+                let nested = project.appendingPathComponent("nested/s.jsonl")
+                let empty = project.appendingPathComponent("nested/empty.jsonl")
+                try writeTranscript(nested, lines: [assistantLine(uuid: "old-message", timestamp: "2026-09-17T10:00:00Z", sessionId: "s")], modified: mtime)
+                try writeTranscript(empty, lines: [], modified: mtime)
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                // The legacy database has the same session, usage and scan
+                // stamp rows, but no table recording full source identities.
+                try openDatabase(dbPath).execute("DROP TABLE transcript_import_stamps")
+                try FileManager.default.moveItem(at: nested, to: dir.appendingPathComponent("old-s.jsonl"))
+                try FileManager.default.moveItem(at: empty, to: dir.appendingPathComponent("old-empty.jsonl"))
+                try writeTranscript(project.appendingPathComponent("s.jsonl"), lines: [assistantLine(uuid: "new-message", timestamp: "2026-09-17T10:00:00Z", sessionId: "s")], modified: mtime)
+                try writeTranscript(project.appendingPathComponent("empty.jsonl"), lines: [assistantLine(uuid: "new-spend", timestamp: "2026-09-17T10:00:00Z", sessionId: "empty")], modified: mtime)
+
+                for _ in 0..<2 {
+                    let stats = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                    expectEqual(stats.filesRead, 1, "a legacy stamp cannot hide a different source")
+                    expectEqual(stats.messagesImported, 1, "each formerly ambiguous source contributes new usage")
+                }
+                let db = try openDatabase(dbPath, readonly: true)
+                let uuids = try db.prepare("SELECT message_uuid FROM token_usage ORDER BY message_uuid")
+                    .compactMap { $0[0] as? String }
+                expectEqual(uuids, ["new-message", "new-spend", "old-message"], "historical and replacement messages survive the upgrade")
+                expectEqual(try db.scalar("SELECT COUNT(*) FROM transcript_import_stamps") as? Int64, 2,
+                            "both replacement sources have durable stamps")
+                let unchanged = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual(unchanged.filesSkipped, 2, "the backfilled stamps skip the same sources next time")
+            } catch {
+                checks += 1
+                failures.append("transcript legacy stamp upgrade test threw: \(error)")
             }
         }
     }
@@ -12762,18 +12968,110 @@ enum SelfTest {
         }
     }
 
-    /// `redactPath` is what keeps a username out of `debug.log` and out of
+    /// `redactHomePaths(inText:)` keeps a username out of `debug.log` and
     /// `oauth_credentials.last_error`, both for a bare path and for a path
-    /// quoted inside a longer error message.
+    /// quoted inside a longer error message. The inputs are built from
+    /// `homeDirectoryForCurrentUser` on purpose: that is what the default
+    /// transcript root is built from, so this also pins that the redactor's
+    /// own home lookup collapses a path spelled that way.
     private static func testTranscriptPathRedaction() {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        expectEqual(TranscriptImporter.redactPath("\(home)/.claude/projects"),
+        expectEqual(redactHomePaths(inText: "\(home)/.claude/projects"),
                     "~/.claude/projects", "a bare home-relative path collapses to ~")
-        expectEqual(TranscriptImporter.redactPath("unable to open \(home)/.claude-monitor/usage.db (14)"),
+        expectEqual(redactHomePaths(inText: "unable to open \(home)/.claude-monitor/usage.db (14)"),
                     "unable to open ~/.claude-monitor/usage.db (14)",
                     "a path quoted mid-message is redacted too")
-        expectEqual(TranscriptImporter.redactPath("/var/tmp/elsewhere"), "/var/tmp/elsewhere",
+        expectEqual(redactHomePaths(inText: "/var/tmp/elsewhere"), "/var/tmp/elsewhere",
                     "a path outside the home directory is left alone")
+    }
+
+    /// A home of `/` — what Docker gives a uid with no passwd entry — must not
+    /// be "collapsed" (#454): every slash in the text would become `~`, which
+    /// rewrites paths that name nobody *and* hides `/home/<name>` from the
+    /// pattern that would have removed the name. The home is passed in because
+    /// this process cannot be given that one.
+    private static func testHomeRedactionSkipsRootHome() {
+        expectEqual(redactHomePaths(inText: "codex: /usr/local/bin/codex exited 2", home: "/"),
+                    "codex: /usr/local/bin/codex exited 2",
+                    "with a home of /, a path that names nobody is left untouched")
+        expectEqual(redactHomePaths(inText: "unable to open /home/alice/.llm-monitor/usage.db (14)", home: "/"),
+                    "unable to open ~/.llm-monitor/usage.db (14)",
+                    "with a home of /, another account's /home/<name> is still collapsed")
+        expectEqual(redactHomePaths(inText: "see /Users/alice/x.log", home: "/"),
+                    "see ~/x.log",
+                    "with a home of /, another account's /Users/<name> is still collapsed")
+        // The parameter is a home, not an off switch: any other value is
+        // collapsed exactly as this process's own would be.
+        expectEqual(redactHomePaths(inText: "open /srv/svc/.codex/auth.json: EACCES", home: "/srv/svc"),
+                    "open ~/.codex/auth.json: EACCES",
+                    "a passed-in home outside /Users and /home collapses to ~")
+        expectEqual(redactHomePaths(inText: "Scanning /home/al-review/.claude/projects", home: "/home/al"),
+                    "Scanning ~/.claude/projects", "a sibling's entire account name is redacted")
+        expectEqual(redactHomePaths(inText: "/srv/svc-old/file", home: "/srv/svc"),
+                    "/srv/svc-old/file", "the own home must match a whole path component")
+        expectEqual(redactHomePaths(inText: "file:///Users/al.review/log (from /srv/svc): denied", home: "/srv/svc"),
+                    "file://~/log (from ~): denied", "file URLs and punctuated home paths redact in diagnostics")
+        expectEqual(redactHomePaths(inText: "see “file:////home/al review/log” or ///srv/svc/log", home: "/srv/svc"),
+                    "see “file://~/log” or ~/log", "quoted file URLs and custom homes retain their suffixes")
+        expectEqual(redactHomePaths(inText: "open //home/Alice Smith/log (from /Users/Bob Jones/config)", home: "/home/Alice"),
+                    "open ~/log (from ~/config)", "slash-terminated unquoted account names include spaces")
+        expectEqual(redactHomePaths(inText: "compare /home/alice and /Users/bob/log", home: "/"),
+                    "compare ~ and ~/log", "prose between separate paths survives redaction")
+        expectEqual(redactHomePaths(inText: "compare /home/alice and file:///tmp/log", home: "/"),
+                    "compare ~ and file:///tmp/log", "a file URL after a bare home remains a separate path")
+        expectEqual(redactHomePaths(inText: "open /home/alice: EACCES (/tmp/log)", home: "/"),
+                    "open ~: EACCES (/tmp/log)", "diagnostic punctuation and surrounding text survive redaction")
+        expectEqual(redactHomePaths(inText: "open /home/Casey O'Brien/log", home: "/"),
+                    "open ~/log", "punctuation within an unquoted account name is redacted with the name")
+        expectEqual(redactHomePaths(inText: "open /mnt/backups/home/al/log or /mnt/Users/other/file", home: "/home/al"),
+                    "open /mnt/backups/home/al/log or /mnt/Users/other/file",
+                    "home directory names inside an unrelated path are preserved")
+    }
+
+    private static func testSQLiteUnreadableErrorPathRedaction() {
+        for path in ["/Users/Alice Smith/usage.db", "//home/Alice Smith/usage.db"] {
+            let error = SQLiteUnreadableError(path: path, underlying: SQLiteError(code: 14, message: "unable to open database file"))
+            let expected = "Cannot read the database at ~/usage.db (SQLite error 14: unable to open database file)."
+            expect(error.description.hasPrefix(expected), "the structured database path is redacted before formatting: \(error)")
+            expectEqual(redactHomePaths(inText: error.description), error.description,
+                        "the shared diagnostic redactor leaves the already-safe SQLite error intact")
+            expect(error.localizedDescription.contains("Make the file and its containing directory writable"),
+                   "the actionable database recovery instructions survive redaction")
+        }
+    }
+
+    private static func testCLIPathRedaction() {
+        guard let cli = resolveCLIBinary() else {
+            print("selftest: skipping CLI redaction checks (set LLM_MONITOR_CLI to the built CLI)")
+            return
+        }
+        do {
+            let name = "Selftest \(UUID().uuidString)"
+            for home in ["/Users/\(name)", "//home/\(name)"] {
+                let root = home + "/.claude/projects"
+                let db = home + "/usage.db"
+                let command = ["\(reentryGuardEnvKey)=1", cli]
+                let sync = try AccountSyncRemote.runProcess(
+                    executable: "/usr/bin/env", arguments: command + ["tokens", "sync", "--root", root, "--db", db], timeout: 60)
+                expectEqual(sync.status, 1, "sync reports the missing transcript root")
+                expectEqual(String(decoding: sync.stdout, as: UTF8.self),
+                            "Scanning ~/.claude/projects (up to \(TranscriptImporter.defaultFileBudget) file(s) this run)\n",
+                            "sync's scanning line redacts the entire home component")
+                expectEqual(String(decoding: sync.stderr, as: UTF8.self),
+                            "Error: No Claude Code transcript directory at ~/.claude/projects — nothing to import.\n",
+                            "sync's missing-root diagnostic redacts the entire home component")
+                for options in [[], ["--no-recompute"]] {
+                    let calibration = try AccountSyncRemote.runProcess(
+                        executable: "/usr/bin/env", arguments: command + ["calibrate", "--db", db] + options, timeout: 60)
+                    expectEqual(calibration.status, 1, "calibration reports a missing database")
+                    expectEqual(String(decoding: calibration.stderr, as: UTF8.self),
+                                "Error: No usage database at ~/usage.db — nothing to calibrate.\n",
+                                "calibration's missing-database diagnostic redacts the entire home component")
+                }
+            }
+        } catch {
+            expect(false, "CLI path redaction test threw: \(error)")
+        }
     }
 
     /// The transcript root honors Claude Code's own `CLAUDE_CONFIG_DIR` and
@@ -13407,6 +13705,214 @@ enum SelfTest {
         }
     }
 
+    /// The three per-point ratio columns, by their export name.
+    private static let calibrationRatioKeys = [
+        "raw_tokens_per_point", "cost_equivalent_tokens_per_point", "cost_usd_per_point",
+    ]
+
+    /// A row's three per-point ratios, in `calibrationRatioKeys` order.
+    private static func calibrationRatios(_ row: QuotaCalibration.DailyRow) -> [Double?] {
+        [row.rawTokensPerPoint, row.costEquivalentTokensPerPoint, row.costUSDPerPoint]
+    }
+
+    /// One assistant turn of 100 input + 20 output tokens (120 raw) on each of
+    /// `days`, in one session — mapped to `account` when one is given.
+    private static func insertCalibrationTurns(
+        _ db: Connection, session: String, account: String?, days: [String]
+    ) throws {
+        try db.run("""
+            INSERT INTO token_sessions (session_id, first_message_ts, override_account_id)
+            VALUES (?, ?, ?)
+        """, session, calibrationISO(day: days[0], secondsIntoDay: 0), account)
+        for day in days {
+            try db.run("""
+                INSERT INTO token_usage
+                    (session_id, timestamp, model, input_tokens, output_tokens,
+                     cache_creation_tokens, cache_read_tokens, message_uuid)
+                VALUES (?, ?, 'claude-sonnet-4-5-20250929', 100, 20, 0, 0, ?)
+            """, session, calibrationISO(day: day, secondsIntoDay: 7200), "uuid-\(session)-\(day)")
+        }
+    }
+
+    /// Asserts that `rows` export as a valid JSON document and a CSV in which
+    /// `day`'s pool row keeps its 120 raw tokens and reports no per-point
+    /// ratio. Returns the JSON document's rows for any further checks.
+    @discardableResult
+    private static func expectCalibrationExportOmitsRatios(
+        _ rows: [QuotaCalibration.DailyRow], poolDay day: String, _ label: String
+    ) throws -> [[String: Any]] {
+        // `JSONSerialization` throws on a non-finite number on Linux and
+        // *raises* on macOS, so a regression stops here as one failed check
+        // rather than taking the rest of the suite down with it.
+        guard rows.allSatisfy({ calibrationRatios($0).allSatisfy { $0?.isFinite ?? true } }) else {
+            checks += 1
+            failures.append("\(label): a non-finite ratio reached the export")
+            return []
+        }
+        let json = try QuotaCalibration.jsonString(
+            rows: rows, windowDays: 3, minPointsForRatio: 0, now: calibrationNow)
+        let parsed = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        let emitted = (parsed?["rows"] as? [[String: Any]]) ?? []
+        let poolJSON = emitted.first {
+            ($0["scope"] as? String) == "pool" && ($0["day"] as? String) == day
+        }
+        expectEqual(poolJSON?["raw_tokens"] as? Int, 120,
+                    "\(label): the JSON document keeps the day and its 120 tokens")
+        for key in calibrationRatioKeys {
+            expect(poolJSON != nil && poolJSON?[key] == nil,
+                   "\(label): JSON omits \(key) rather than emitting a number for it")
+        }
+
+        let csv = QuotaCalibration.csv(rows: rows, now: calibrationNow)
+        let fields = csv.split(separator: "\n").map(String.init)
+            .first { $0.hasPrefix("\(day),pool,") }?
+            .split(separator: ",", omittingEmptySubsequences: false).map(String.init) ?? []
+        func field(_ column: String) -> String? {
+            QuotaCalibration.csvColumns.firstIndex(of: column)
+                .flatMap { $0 < fields.count ? fields[$0] : nil }
+        }
+        expectEqual(field("raw_tokens"), "120", "\(label): the CSV row keeps its 120 tokens")
+        for key in calibrationRatioKeys {
+            expectEqual(field(key), "", "\(label): CSV leaves \(key) empty")
+        }
+        return emitted
+    }
+
+    /// A day with transcript spend but **zero** quota points has no per-point
+    /// ratio at any floor (#442). `--min-points 0` is a legitimate request —
+    /// "report a ratio however few points the day saw" — but it cannot make
+    /// zero a denominator: 120 tokens over 0 points is not a large number, it
+    /// is no number, and stored as `Inf` it made the whole JSON export fail.
+    private static func testCalibrationZeroPointDayHasNoRatioAtZeroFloor() {
+        withSelfTestTempDir("calibration-zero-points") { dir in
+            do {
+                let fixture = try calibrationFixture(dir, accounts: 1)
+                // 07-01: transcript spend and no quota sample at all.
+                // 07-02: the account reports, flat — zero points — and the
+                //        spend is mapped to it, so its account row meets the
+                //        same zero denominator the pool row does.
+                // 07-03: 2 points — under the default floor of 5, over zero.
+                let tokenOnly = "2026-07-01", flat = "2026-07-02", small = "2026-07-03"
+                let now = UsageRecord.parseISO("2026-07-03T12:00:00Z") ?? Date()
+                for (day, values) in [(flat, [10.0, 10.0, 10.0]), (small, [10.0, 11.0, 12.0])] {
+                    for (index, value) in values.enumerated() {
+                        try insertUsageRow(fixture.db, account: "acct-0",
+                                           at: calibrationISO(day: day, secondsIntoDay: 600 + index * 3600),
+                                           weekly: value)
+                    }
+                }
+                try insertCalibrationTurns(fixture.db, session: "sess-zero", account: "acct-0",
+                                           days: [tokenOnly, flat, small])
+
+                try QuotaCalibration.recompute(
+                    dbPath: fixture.path, days: 3, minPointsForRatio: 0, now: now)
+
+                // What the table holds, before any reader interprets it.
+                var zeroPointRows = 0
+                let stmt = try fixture.db.prepare("""
+                    SELECT day, scope, raw_tokens,
+                           typeof(raw_tokens_per_point),
+                           typeof(cost_equivalent_tokens_per_point),
+                           typeof(cost_usd_per_point)
+                    FROM quota_calibration_daily
+                    WHERE points_consumed = 0
+                """)
+                for row in stmt {
+                    zeroPointRows += 1
+                    let label = "\((row[0] as? String) ?? "?") \((row[1] as? String) ?? "?") row"
+                    expectEqual(row[2] as? Int64, 120, "\(label) keeps its 120 raw tokens")
+                    expectEqual((3...5).map { (row[$0] as? String) ?? "?" }, ["null", "null", "null"],
+                                "\(label) stores all three per-point ratios as SQL NULL")
+                }
+                expectEqual(zeroPointRows, 3,
+                            "07-01 pool, 07-02 pool and 07-02 account each saw zero points")
+
+                let rows = try QuotaCalibration.loadSeries(dbPath: fixture.path, days: 3, now: now)
+                let pool = Dictionary(
+                    uniqueKeysWithValues: rows.filter { $0.scope == .pool }.map { ($0.day, $0) })
+                for day in [tokenOnly, flat] {
+                    expectEqual(pool[day]?.pointsConsumed, 0.0, "\(day) consumed no points")
+                    expectEqual(pool[day]?.tokens?.raw, 120, "…and keeps its 120 tokens")
+                    expect(pool[day]?.costUSD != nil,
+                           "…and their absolute cost — only the ratios are undefined")
+                    expect(pool[day].map { calibrationRatios($0) == [nil, nil, nil] } == true,
+                           "\(day) reports no per-point ratio even at a zero floor")
+                }
+                let flatAccount = rows.first { $0.scope == .account && $0.day == flat }
+                expectEqual(flatAccount?.tokens?.raw, 120, "the mapped account row carries the spend too")
+                expect(flatAccount.map { calibrationRatios($0) == [nil, nil, nil] } == true,
+                       "…and divides by its own zero points no more than the pool does")
+
+                // Zero stays a valid floor: 2 points is under the default 5,
+                // but it is a denominator, so this day reports its ratios.
+                expectEqual(pool[small]?.pointsConsumed, 2.0, "07-03 consumed 2 points")
+                expectEqual(pool[small]?.rawTokensPerPoint, 60.0,
+                            "…and at a zero floor reports 120 tokens / 2 points")
+                expect(pool[small]?.costUSDPerPoint.map { $0.isFinite && $0 > 0 } == true,
+                       "…with a finite cost per point")
+
+                let emitted = try expectCalibrationExportOmitsRatios(
+                    rows, poolDay: tokenOnly, "token-only day")
+                let smallJSON = emitted.first {
+                    ($0["scope"] as? String) == "pool" && ($0["day"] as? String) == small
+                }
+                expectEqual(smallJSON?["raw_tokens_per_point"] as? Double, 60.0,
+                            "the positive day's ratio is in the same document")
+            } catch {
+                checks += 1
+                failures.append("calibration zero-point test threw: \(error)")
+            }
+        }
+    }
+
+    /// A database that already holds a non-finite ratio — left there by a
+    /// pre-#442 `calibrate --min-points 0` — must still export (#442).
+    /// `loadSeries` is the one read path (`--no-recompute`, the chart, the
+    /// alert), so an `Inf` there reads back as unknown exactly like NULL: the
+    /// ratio keys are omitted and the day's own counts stay visible.
+    private static func testCalibrationStoredNonFiniteRatioReadsAsUnknown() {
+        withSelfTestTempDir("calibration-stored-inf") { dir in
+            do {
+                let fixture = try calibrationFixture(dir, accounts: 0)
+                let day = "2026-07-01"
+                let now = UsageRecord.parseISO("2026-07-01T12:00:00Z") ?? Date()
+                try insertCalibrationTurns(fixture.db, session: "sess-inf", account: nil, days: [day])
+                try QuotaCalibration.recompute(dbPath: fixture.path, days: 1, now: now)
+
+                // The row the old division left behind: 120 tokens over zero
+                // points, stored as +Inf in all three ratio columns.
+                try fixture.db.run("""
+                    UPDATE quota_calibration_daily
+                    SET raw_tokens_per_point = ?, cost_equivalent_tokens_per_point = ?,
+                        cost_usd_per_point = ?
+                    WHERE day = ? AND scope = 'pool'
+                """, Double.infinity, Double.infinity, Double.infinity, day)
+                var storedInfinities = 0
+                let stmt = try fixture.db.prepare("""
+                    SELECT raw_tokens_per_point, cost_equivalent_tokens_per_point,
+                           cost_usd_per_point
+                    FROM quota_calibration_daily WHERE day = ? AND scope = 'pool'
+                """)
+                for row in stmt.bind(day) {
+                    storedInfinities += row.filter { ($0 as? Double)?.isInfinite == true }.count
+                }
+                expectEqual(storedInfinities, 3, "the fixture really holds three stored infinities")
+
+                // `--no-recompute`: read what is stored, rewrite nothing.
+                let rows = try QuotaCalibration.loadSeries(dbPath: fixture.path, days: 1, now: now)
+                let pool = rows.first { $0.scope == .pool && $0.day == day }
+                expectEqual(pool?.tokens?.raw, 120,
+                            "the affected row is still read — its day and tokens stay visible")
+                expect(pool.map { calibrationRatios($0) == [nil, nil, nil] } == true,
+                       "a stored non-finite ratio reads back as unknown, exactly like NULL")
+                try expectCalibrationExportOmitsRatios(rows, poolDay: day, "stored-infinity row")
+            } catch {
+                checks += 1
+                failures.append("calibration stored-non-finite test threw: \(error)")
+            }
+        }
+    }
+
     /// A day with points but **no** transcript coverage reports no token
     /// columns at all. Zero would read as "this quota was free", which is the
     /// inverse of the alarm this series exists to raise.
@@ -13722,6 +14228,20 @@ enum SelfTest {
                 checks += 1
                 failures.append("calibration export test threw: \(error)")
             }
+        }
+    }
+
+    private static func testCalibrationMinPointsRejectsNonFinite() {
+        expectEqual(CalibrationCLI.parseMinPoints("0"), 0, "zero stays a valid floor")
+        expectEqual(CalibrationCLI.parseMinPoints("5"), 5, "an integer threshold parses")
+        expectEqual(CalibrationCLI.parseMinPoints("2.5"), 2.5, "a fractional threshold parses")
+        expectEqual(CalibrationCLI.parseMinPoints("1e3"), 1000, "exponent notation parses")
+        for raw in ["inf", "Inf", "INF", "infinity", "Infinity", "+inf", "1e400"] {
+            expect(CalibrationCLI.parseMinPoints(raw) == nil,
+                   "'\(raw)' is not finite and is rejected")
+        }
+        for raw in ["-inf", "-infinity", "nan", "NaN", "-1", "-0.5", "abc", ""] {
+            expect(CalibrationCLI.parseMinPoints(raw) == nil, "'\(raw)' is rejected")
         }
     }
 

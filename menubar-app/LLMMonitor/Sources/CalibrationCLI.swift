@@ -10,7 +10,8 @@ import Foundation
 ///
 /// The output goes to **stdout** and carries no identity beyond the opaque
 /// account ids. Older ids that contain an email are replaced with stable aliases.
-/// A database path is only ever echoed through `QuotaCalibration.redactPath`.
+/// Bare database paths go through `redactHomePath(_:)`, and free-form diagnostics
+/// go through `redactHomePaths(inText:)`.
 enum CalibrationCLI {
     /// `args` is everything after the `calibrate` subcommand itself.
     static func main(_ args: [String]) -> Never {
@@ -41,8 +42,8 @@ enum CalibrationCLI {
                     i += 1
                 case "--min-points":
                     let raw = CLIArgs.requireValue(args, i, option: "--min-points")
-                    guard let value = Double(raw), value >= 0 else {
-                        CLIArgs.fail("--min-points requires a non-negative number")
+                    guard let value = parseMinPoints(raw) else {
+                        CLIArgs.fail("--min-points requires a finite non-negative number")
                     }
                     minPoints = value
                     i += 1
@@ -109,6 +110,11 @@ enum CalibrationCLI {
         case csv
     }
 
+    static func parseMinPoints(_ raw: String) -> Double? {
+        guard let value = Double(raw), value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+
     private static func printUsage() {
         print("""
             llm-monitor calibrate — daily quota-calibration series: what one
@@ -139,7 +145,9 @@ enum CalibrationCLI {
             never 0. A day with fewer than --min-points accumulated points keeps
             its point count but reports no per-point ratio, because one weekly
             point is the measurement quantum and a smaller denominator produces
-            a precise-looking number that is not.
+            a precise-looking number that is not. --min-points 0 reports a ratio
+            for any day that consumed points at all; a day with zero points
+            never has one, whatever the threshold.
 
             Per-account token attribution is written only where an explicit
             session -> account mapping exists (token_sessions.override_account_id,
