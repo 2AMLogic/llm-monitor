@@ -14,6 +14,8 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ### 2026-12-22
 
+- **PR #480**: docs: name 2.3.0 as the release to publish and mark 2.2.0 unpublished
+- **Issue #457** (closed): Number the first real release 2.3.0: Update Now can never install a release tagged v2.2.0
 - **PR #477**: refactor!: remove import-time OpenAI renewal and UsageProviderClient
 - **Issue #435** (closed): Remove the unused UsageProviderClient protocol and the import-time OpenAI token renewal left behind by #104
 
