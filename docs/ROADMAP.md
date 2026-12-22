@@ -14,11 +14,16 @@ Status as of 2026-12-05, `main` @ `00e6a76`.
 
 ## Where it stands
 
-Release state: **2.2.0** is prepared on `main` (`UsageStore.swift` reads
-`static let current = "2.2.0"`, `scripts/build-macos-app.sh` carries `2.2.0`,
-and `CHANGELOG.md` has `## [2.2.0] - 2026-11-14`), but is **not yet
-published**; the latest tag and published GitHub release are still **v2.1.0**
-(2026-09-26).
+Release state: the next release to publish is **2.3.0** (operator ruling
+2026-12-22, #457). **2.2.0** was prepared on `main` on 2026-11-14
+(`UsageStore.swift` reads `static let current = "2.2.0"`,
+`scripts/build-macos-app.sh` carries `2.2.0`, and `CHANGELOG.md` has
+`## [2.2.0] - 2026-11-14`) and will not be published under that number: Update
+Now (#323, on `main` since 2026-12-07) offers only a strictly newer release,
+and every build that has it reports 2.2.0, so a release tagged `v2.2.0` would
+be offered to none of them. The version strings stay at 2.2.0 until the
+attended release step changes them. The latest tag and published GitHub
+release are still **v2.1.0** (2026-09-26).
 
 Done and on `main`:
 
@@ -41,7 +46,8 @@ Done and on `main`:
   static-stdlib `llm-monitor-linux-x64` binary and attaches it to each
   published release.
 
-Post-2.2.0 changes already recorded in `CHANGELOG.md` `[Unreleased]` (all
+Changes since the 2.2.0 prep, already recorded in `CHANGELOG.md` `[Unreleased]`
+and shipping in 2.3.0 together with the `[2.2.0]` section (all
 closed/merged): per-provider popover tabs and `llm-monitor accounts list`
 (#297, #302), Codex unused limit-reset credits in `codex list`, the popover,
 and `ranking.json` (#298, #299), the read-only `ResetAdvisor` (#303, #304,
@@ -55,8 +61,9 @@ reset-row tie-breaking (#310, #311).
 
 - **Prepared the 2.2.0 release** (#287, PR #293 — closed 2026-11-14). Rolled
   `CHANGELOG.md` and bumped `UsageStore.swift` and `scripts/build-macos-app.sh`
-  to `2.2.0`. Publishing the tag/release remains an attended step under
-  "Blocked and waiting".
+  to `2.2.0`. That version was never published: the release is numbered 2.3.0
+  instead (#457), and publishing it remains an attended step under "Blocked
+  and waiting".
 - **`selftest --list` and `--filter`** (#288, PR #292 — closed 2026-11-14).
 - **`install-linux.sh --from-release` non-x86_64 guard** (#289, PR #294 —
   closed 2026-11-14). Checks `uname -m` before downloading via
@@ -72,7 +79,7 @@ reset-row tie-breaking (#310, #311).
 
 None right now: no open issue can be started today without an open PR already
 in flight or a human decision. All open feature issues either have open PRs
-under "Next" or are held under "Blocked and waiting", and publishing 2.2.0 is
+under "Next" or are held under "Blocked and waiting", and publishing 2.3.0 is
 an attended maintainer step.
 
 ## Next
@@ -118,10 +125,17 @@ an attended maintainer step.
 
 ## Blocked and waiting
 
-- **Publishing v2.2.0 (attended maintainer step).** Release prep is on `main`
-  (#287, PR #293 — closed), while the latest published release is still
-  `v2.1.0`. Tagging and publishing requires a maintainer and triggers
-  `publish-linux-release-asset` to attach `llm-monitor-linux-x64`.
+- **Publishing v2.3.0 (attended maintainer step).** The first release after
+  `v2.1.0` is numbered 2.3.0, not the prepared 2.2.0 (operator ruling
+  2026-12-22, #457): every build that has Update Now reports 2.2.0 and is
+  offered only a strictly newer release, so 2.3.0 is the number that lets this
+  release serve as the live test of Update Now (operator ruling 2026-12-07 on
+  PR #325). `main` still carries the 2.2.0 prep (#287, PR #293 — closed). The
+  release step changes the version strings to 2.3.0 when it tags, not in a
+  prep PR beforehand, because a build made between a bump and the publish
+  would report 2.3.0 and not be offered the release. Tagging and publishing
+  requires a maintainer and triggers `publish-linux-release-asset` to attach
+  `llm-monitor-linux-x64`.
 - **CodeQL gate holds on open feature PRs** (PRs #321, #334, #340, #352, #356,
   #393 — all open with `loom:ci-failure` and `loom:operator`). The repo ruling
   (#341, closed) makes GitHub's default-setup CodeQL check advisory for

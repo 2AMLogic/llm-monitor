@@ -92,6 +92,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.2.0] - 2026-11-14
 
+Prepared on `main` on this date but never published: no `v2.2.0` tag or release
+exists, and these changes ship in the next published release (#457).
+
 ### Added
 
 - **Codex usage for Loom profiles comes from `loom-daemon accounts check --live`**
