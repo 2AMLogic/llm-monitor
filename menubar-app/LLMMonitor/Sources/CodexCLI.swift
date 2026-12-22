@@ -912,11 +912,11 @@ enum CodexCLI {
     /// import has silently produced a row that will stop updating and never say
     /// why.
     ///
-    /// The decision and the wording both come from `OAuthPoller`, shared with
-    /// the popover's "Import Codex Account" button, which reaches
-    /// `importCodexCredential` without passing through this CLI at all. Warn
-    /// only: the import succeeded and the row is worth having (it names an
-    /// identity, and `reportStrandedCodexIdentities` keeps reporting it).
+    /// The decision and the wording both come from `OAuthPoller`. This CLI is
+    /// their only caller: the popover no longer offers a credential import
+    /// (#226 replaced it with CODEX_HOME registration). Warn only: the import
+    /// succeeded and the row is worth having (it names an identity, and
+    /// `reportStrandedCodexIdentities` keeps reporting it).
     private static func warnIfImportWillStrand(_ poller: OAuthPoller, accountId: String) {
         guard poller.importWillStrand(accountId: accountId) else { return }
         FileHandle.standardError.write(
@@ -1021,11 +1021,12 @@ enum CodexCLI {
                     go stale or race Codex CLI's own token rotation. `import`
                     remains for hosts without a usable `codex` binary.
 
-                    OpenAI access tokens live about 10 days. The poller renews
-                    them proactively from the stored refresh token; if renewal
-                    ever fails, the account's token dot turns yellow (still
-                    valid, renewal failing) or red (expired). Re-running this
-                    command re-imports a fresh credential.
+                    Nothing renews the stored tokens: this app never spends a
+                    refresh token, and it clears the stored copy at its next
+                    launch (#104). From then on polling reads through the Codex
+                    home itself, never the stored copy. An access token that
+                    has already expired fails the import with a 401; run
+                    `codex login` in that home, then import again.
 
             readings Print this host's Codex readings as the JSON document a
                     peer host mirrors from (`CodexPeerReadings`): profile

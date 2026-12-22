@@ -621,6 +621,11 @@ credential is validated against the live usage endpoint before it's stored, and
 the account's email, plan, and OpenAI account id all come back in that same
 response — there's no separate profile call.
 
+The import renews nothing. An access token that has already expired is rejected
+with a 401, and the import fails with a message that says to run `codex login`
+in that home first; a token that is still valid imports as it is. Only the
+Codex CLI that owns a home ever spends its refresh token.
+
 Prefer `codex add`: it stores no token at all. `codex import` still stores one
 transiently to validate the credential and identify the account, but a
 healing migration nulls it out again on the app's very next launch (#104) —
@@ -1902,9 +1907,9 @@ llm-monitor/
 │       ├── ResetAdvisor.swift      # Read-only advice on when to spend a stored limit reset
 │       ├── PercentSeverity.swift   # Shared >95 / >=90 severity bands for popover, chart, menubar
 │       ├── UsageChartView.swift    # Per-account chart window
-│       ├── OAuthPoller.swift       # Per-provider polling, token add/import/refresh
+│       ├── OAuthPoller.swift       # Per-provider polling, token add/import
 │       ├── AnthropicAPI.swift      # Anthropic client (ping + rate-limit headers)
-│       ├── OpenAIAPI.swift         # OpenAI/Codex client (wham/usage + token refresh)
+│       ├── OpenAIAPI.swift         # OpenAI/Codex client (wham/usage read + auth.json parsing)
 │       ├── CodexAppServer.swift    # Codex app-server JSON-RPC client (usage with no stored credential)
 │       ├── CodexCLI.swift          # `llm-monitor codex provision|add|list|import` CLI surface
 │       ├── CodexProfiles.swift     # Read-only view of Loom's pooled Codex profiles (rollout snapshots)
@@ -1918,7 +1923,7 @@ llm-monitor/
 │       ├── QuotaCalibration.swift  # Daily tokens/cost per weekly rate-limit point + dated price table
 │       ├── CalibrationCLI.swift    # `llm-monitor calibrate` CLI surface (JSON/CSV export)
 │       ├── RateLimitWindow.swift   # Provider-agnostic window/snapshot model
-│       ├── UsageProviderClient.swift # UsageProviderClient protocol + credentials
+│       ├── UsageProviderClient.swift # Shared provider types (usage snapshot, API errors)
 │       ├── SelfTest.swift          # `llm-monitor selftest` portable-core assertions
 │       ├── RollTokenView.swift     # Roll Token wizard window (rotate long-lived tokens)
 │       ├── TokenRoller.swift       # Revoke-all browser-console script generator

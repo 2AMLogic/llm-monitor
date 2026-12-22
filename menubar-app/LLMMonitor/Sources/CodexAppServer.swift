@@ -1142,38 +1142,3 @@ final class CodexAppServerClient: Sendable {
         return true
     }
 }
-
-// MARK: - UsageProviderClient conformance
-
-/// Conforms even though the protocol is credential-shaped and nothing
-/// currently dispatches to this client through the protocol type generically
-/// — `OAuthPoller.pollOpenAI` calls `fetchUsage()` on the concrete type
-/// directly (its tier ladder, not generic dispatch, picks the transport).
-/// Conforming keeps `AnthropicAPIClient` / `OpenAIAPIClient` /
-/// `CodexAppServerClient` interchangeable as `UsageProviderClient` for any
-/// future generic caller; widening the protocol itself for a two-provider app
-/// is not worth it (option (b) in the issue). The alternative of smuggling
-/// the codex home through `ProviderCredentials.accessToken` is explicitly
-/// rejected: it would put a filesystem path in the one field every redaction
-/// rule treats as a secret.
-extension CodexAppServerClient: UsageProviderClient {
-    var provider: AccountProvider { .openai }
-
-    /// **`credentials` is intentionally ignored.** This transport hands the
-    /// entire credential lifecycle to the Codex CLI — having nothing to pass is
-    /// the whole point, not an oversight. Call `fetchUsage()` directly where the
-    /// honest signature is available.
-    func fetchUsage(_ credentials: ProviderCredentials) async throws -> ProviderUsageSnapshot {
-        try await fetchUsage()
-    }
-
-    /// `account/read` carries no account id on any verified version, so this
-    /// returns the same empty key `fetchUsage` does. Callers keep the id they
-    /// already hold.
-    func identifyAccount(_ credentials: ProviderCredentials) async throws -> String {
-        try await fetchUsage().accountKey
-    }
-
-    // `refreshCredentials` takes the protocol's default nil: there is nothing to
-    // refresh, which is this client's entire thesis.
-}

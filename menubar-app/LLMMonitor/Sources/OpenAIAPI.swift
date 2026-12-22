@@ -26,11 +26,11 @@ import FoundationNetworking
 ///   `secondary_window`, so "primary = session" is provably wrong.
 /// - **Identity rides along.** `email` / `plan_type` / `account_id` come back in
 ///   the same response; there is no separate profile call.
-/// - **Access tokens expire (~10 days).** `refresh(_:)` renews one via
-///   `POST https://auth.openai.com/oauth/token`. This app no longer stores an
-///   OpenAI credential to poll with (#104), so nothing calls this proactively
-///   any more — `addOpenAIAccount` is the one remaining caller, renewing an
-///   already-stale credential once, up front, at import time.
+/// - **Access tokens expire (~10 days), and this client never renews one.**
+///   OpenAI rotates the refresh token on every renewal, so the only party that
+///   may spend a Codex home's refresh token is the Codex CLI that owns it. A
+///   bearer that has expired gets a 401 here, which `addOpenAIAccount` turns
+///   into a message naming `codex login` (#435).
 ///
 /// The `/backend-api/codex/usage` route is **not** used: it is Cloudflare
 /// bot-challenged and answers 403 with an HTML interstitial.
@@ -467,22 +467,6 @@ indirect enum JSONValue: Codable {
     }
 }
 
-// MARK: - Refresh-token response
-
-/// `POST https://auth.openai.com/oauth/token` reply.
-struct OpenAITokenRefreshResponse: Decodable {
-    let accessToken: String?
-    let refreshToken: String?
-    /// Lifetime of the new access token in seconds, when stated.
-    let expiresIn: Double?
-
-    static func decode(_ data: Data) throws -> OpenAITokenRefreshResponse {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(OpenAITokenRefreshResponse.self, from: data)
-    }
-}
-
 // MARK: - API client
 
 // Genuinely Sendable: the only stored property is `URLSession` (itself
@@ -492,11 +476,6 @@ final class OpenAIAPIClient: Sendable {
     /// The live-verified usage endpoint. The `/backend-api/codex/usage` variant
     /// is Cloudflare-challenged (403) and must not be used.
     static let usageURL = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
-    /// Refresh endpoint, confirmed from Codex CLI's own login log.
-    static let tokenURL = URL(string: "https://auth.openai.com/oauth/token")!
-    /// Codex CLI's public OAuth client id — a public identifier, not a secret.
-    static let oauthClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
-    static let oauthScope = "openid profile email"
 
     private let session: URLSession
 
@@ -590,98 +569,6 @@ final class OpenAIAPIClient: Sendable {
         )
     }
 
-    // MARK: Token refresh
-
-    /// Renew an access token with the stored refresh token.
-    ///
-    /// Returns nil when there is nothing to refresh (no refresh token stored) so
-    /// callers keep using the current credential; throws when the endpoint
-    /// rejects the exchange, which is the loud-failure path the poller turns
-    /// into a visible token-health state.
-    ///
-    /// OpenAI rotates refresh tokens: the reply may carry a *new* `refresh_token`
-    /// that must replace the stored one, so the result is always persisted whole
-    /// rather than merged field-by-field.
-    func refresh(_ credentials: ProviderCredentials) async throws -> ProviderCredentials? {
-        guard let refreshToken = credentials.refreshToken, !refreshToken.isEmpty else {
-            return nil
-        }
-
-        var request = URLRequest(url: Self.tokenURL)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let body: [String: String] = [
-            "client_id": Self.oauthClientID,
-            "grant_type": "refresh_token",
-            "refresh_token": refreshToken,
-            "scope": Self.oauthScope,
-        ]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            flog.error("Network error refreshing OpenAI token: \(error.localizedDescription)", category: fcat)
-            throw ProviderAPIError.networkError(error)
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw ProviderAPIError.invalidResponse
-        }
-
-        guard (200..<300).contains(http.statusCode) else {
-            // Log only the OAuth error *code*, never the body (it echoes the
-            // request, refresh token included).
-            let code = Self.oauthErrorCode(data) ?? "http_\(http.statusCode)"
-            flog.error("OpenAI token refresh rejected (\(http.statusCode)/\(code))", category: fcat)
-            throw http.statusCode == 400 || http.statusCode == 401
-                ? ProviderAPIError.unauthorized
-                : ProviderAPIError.httpError(http.statusCode)
-        }
-
-        let decoded: OpenAITokenRefreshResponse
-        do {
-            decoded = try OpenAITokenRefreshResponse.decode(data)
-        } catch {
-            flog.error("Could not decode OpenAI token refresh response", category: fcat)
-            throw ProviderAPIError.invalidResponse
-        }
-
-        guard let accessToken = decoded.accessToken, !accessToken.isEmpty else {
-            flog.error("OpenAI token refresh returned no access_token", category: fcat)
-            throw ProviderAPIError.invalidResponse
-        }
-
-        // Prefer the stated lifetime; fall back to the token's own `exp` claim,
-        // which is what `~/.codex/auth.json` gives us on import.
-        let expiresAt = decoded.expiresIn.map { Date().addingTimeInterval($0) }
-            ?? Self.accessTokenExpiry(accessToken)
-
-        flog.info(
-            "Refreshed OpenAI access token (expires \(expiresAt.map { ISO8601DateFormatter().string(from: $0) } ?? "unknown"))",
-            category: fcat
-        )
-
-        return ProviderCredentials(
-            accessToken: accessToken,
-            // Rotation: keep the new refresh token when one came back.
-            refreshToken: decoded.refreshToken?.isEmpty == false ? decoded.refreshToken : refreshToken,
-            expiresAt: expiresAt
-        )
-    }
-
-    /// The `error` field of an OAuth error body (e.g. `invalid_grant`), or nil.
-    /// Only this short machine-readable code is ever surfaced.
-    static func oauthErrorCode(_ data: Data) -> String? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        if let error = obj["error"] as? String, !error.isEmpty { return error }
-        if let error = obj["error"] as? [String: Any], let code = error["code"] as? String { return code }
-        return nil
-    }
-
     // MARK: JWT expiry
 
     /// Read the `exp` claim out of a JWT access token **without verifying it** —
@@ -708,26 +595,6 @@ final class OpenAIAPIClient: Sendable {
         let remainder = s.count % 4
         if remainder > 0 { s += String(repeating: "=", count: 4 - remainder) }
         return Data(base64Encoded: s)
-    }
-}
-
-// MARK: - UsageProviderClient conformance
-
-extension OpenAIAPIClient: UsageProviderClient {
-    var provider: AccountProvider { .openai }
-
-    func fetchUsage(_ credentials: ProviderCredentials) async throws -> ProviderUsageSnapshot {
-        try await fetchUsage(accessToken: credentials.accessToken)
-    }
-
-    /// Identity comes back with usage, so identification is the same (free,
-    /// read-only) call rather than a separate profile fetch.
-    func identifyAccount(_ credentials: ProviderCredentials) async throws -> String {
-        try await fetchUsage(credentials).accountKey
-    }
-
-    func refreshCredentials(_ credentials: ProviderCredentials) async throws -> ProviderCredentials? {
-        try await refresh(credentials)
     }
 }
 

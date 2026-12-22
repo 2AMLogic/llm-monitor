@@ -297,36 +297,3 @@ final class AnthropicAPIClient: Sendable {
         return Date(timeIntervalSince1970: epoch)
     }
 }
-
-// MARK: - UsageProviderClient conformance
-
-/// Anthropic as one provider among several. This is a pure adaptation layer —
-/// `fetchUsage` is `pingToken` and `identifyAccount` is `identifyToken`, both
-/// re-expressed in the shared types. Behavior for Anthropic accounts is
-/// unchanged; the poll loop still calls `pingToken` directly today.
-extension AnthropicAPIClient: UsageProviderClient {
-    var provider: AccountProvider { .anthropic }
-
-    func fetchUsage(_ credentials: ProviderCredentials) async throws -> ProviderUsageSnapshot {
-        let ping = try await pingToken(accessToken: credentials.accessToken)
-        return ProviderUsageSnapshot(
-            provider: .anthropic,
-            accountKey: ping.organizationId,
-            httpStatus: ping.httpStatus,
-            rateLimit: ping.rateLimit,
-            // Anthropic's rate-limit headers carry no identity beyond the org
-            // id; email/plan come from elsewhere (the account list files).
-            email: nil,
-            plan: nil,
-            rawFields: ping.rawHeaders
-        )
-    }
-
-    func identifyAccount(_ credentials: ProviderCredentials) async throws -> String {
-        try await identifyToken(accessToken: credentials.accessToken)
-    }
-
-    // refreshCredentials: the protocol's default (nil) is correct here —
-    // Anthropic subscription OAuth tokens are long-lived (~1yr) and this app
-    // never refreshes them; a dead token is rolled by the user instead.
-}
