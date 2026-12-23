@@ -101,6 +101,9 @@ enum SelfTest {
         ("ClaudeTokenSeatAwareClipboardFormat", { runClaudeSeatFixture(verifySeatAwareClipboardFormat) }),
         ("ClaudeTokenPasteReplacement", { runClaudeSeatFixture(verifyClaudePasteReplacement) }),
         ("CodexPasteKeepsSharedEmailHomes", { runClaudeSeatFixture(verifyCodexPasteKeepsSharedEmailHomes) }),
+        ("CodexImportRenewsNothing", {
+            runClaudeSeatFixture(protocolClass: CodexImportFixtureProtocol.self, verifyCodexImportRenewsNothing)
+        }),
         ("ClaudeTokenPasteKeepsSeatAtIndex100", { runClaudeSeatFixture(verifyPasteKeepsSeatAtIndex100) }),
         ("ClaudeTokenRetiredSeatData", { runClaudeSeatFixture(verifyRetiredSeatData) }),
         ("ClaudeTokenDelayedResponses", { runClaudeSeatFixture(verifyDelayedClaudeResponses) }),
@@ -3650,13 +3653,16 @@ enum SelfTest {
                     "a metadata-only record can restore its unoccupied organization ID")
     }
 
-    private static func runClaudeSeatFixture(_ verify: @escaping @MainActor (URL, URLSession) async throws -> Void) {
+    private static func runClaudeSeatFixture(
+        protocolClass: AnyClass = ClaudeSeatFixtureProtocol.self,
+        _ verify: @escaping @MainActor (URL, URLSession) async throws -> Void
+    ) {
         withSelfTestTempDir("claude-seat-imports") { dir in
             let loop = CFRunLoopGetCurrent()
             var done = false
             let task = Task {
                 let config = URLSessionConfiguration.ephemeral
-                config.protocolClasses = [ClaudeSeatFixtureProtocol.self]
+                config.protocolClasses = [protocolClass]
                 let session = URLSession(configuration: config)
                 defer { session.invalidateAndCancel() }
                 do {
@@ -3982,6 +3988,126 @@ enum SelfTest {
             expectEqual(try db.prepare("SELECT session_percent FROM usage_history WHERE account_id = ?")
                 .bind(label).compactMap { $0[0] as? Double }, [Double(i + 1)], "\(label) keeps its own history")
         }
+    }
+
+    /// OpenAI as `verifyCodexImportRenewsNothing` needs it. The usage endpoint
+    /// answers 401 for a bearer whose own `exp` claim has passed and the usage
+    /// fixture otherwise. Any other URL is answered with a well-formed token
+    /// grant, so an import that renewed its credential would show up twice: as
+    /// a second recorded request, and as a stored token that is not the one
+    /// imported.
+    private final class CodexImportFixtureProtocol: URLProtocol, @unchecked Sendable {
+        private static let lock = NSLock()
+        private nonisolated(unsafe) static var recorded: [String] = []
+
+        /// `<method> <url>` for every request since the previous call.
+        static func takeRequests() -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            let requests = recorded
+            recorded = []
+            return requests
+        }
+
+        private static func record(_ request: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            recorded.append(request)
+        }
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            guard let url = request.url else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                return
+            }
+            Self.record("\(request.httpMethod ?? "GET") \(url.absoluteString)")
+            let isUsage = url == OpenAIAPIClient.usageURL
+            let bearer = (request.value(forHTTPHeaderField: "Authorization") ?? "")
+                .replacingOccurrences(of: "Bearer ", with: "")
+            let expired = OpenAIAPIClient.accessTokenExpiry(bearer).map { $0 <= Date() } ?? false
+            let body: String
+            if !isUsage {
+                body = #"{"access_token":"renewed-access","refresh_token":"renewed-refresh","expires_in":864000}"#
+            } else {
+                body = expired ? "{}" : SelfTest.openAIUsageFixture
+            }
+            let response = HTTPURLResponse(url: url, statusCode: isUsage && expired ? 401 : 200,
+                                           httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {}
+    }
+
+    /// `codex import` renews nothing (#435). The credential is validated as it
+    /// is, so the usage read is the only request an import makes: an access
+    /// token that has expired fails with a message naming `codex login` and
+    /// registers nothing, and one that is merely close to expiry is stored
+    /// exactly as it was imported.
+    private static func verifyCodexImportRenewsNothing(in dir: URL, session: URLSession) async throws {
+        let path = dir.appendingPathComponent("usage.db").path
+        UsageStore(dbPath: path).ensureDatabase()
+        let poller = OAuthPoller(dbPath: path, openAIClient: OpenAIAPIClient(session: session))
+        let usageRead = ["GET \(OpenAIAPIClient.usageURL.absoluteString)"]
+
+        // An `auth.json` whose access token's `exp` claim is `seconds` from now.
+        func authFile(_ name: String, expiresIn seconds: Int) throws -> (path: String, access: String, expiry: Date) {
+            let exp = Int(Date().timeIntervalSince1970) + seconds
+            let access = "\(b64url("{\"alg\":\"none\"}")).\(b64url("{\"exp\":\(exp)}")).sig"
+            let file = dir.appendingPathComponent(name)
+            try Data("""
+            {"tokens": {"access_token": "\(access)", "refresh_token": "rt.fixture", "account_id": "acct-fixture"}}
+            """.utf8).write(to: file)
+            return (file.path, access, Date(timeIntervalSince1970: TimeInterval(exp)))
+        }
+
+        _ = CodexImportFixtureProtocol.takeRequests()
+        let expired = try authFile("expired.json", expiresIn: -3600)
+        let refused = await poller.importCodexCredential(path: expired.path)
+        expectEqual(CodexImportFixtureProtocol.takeRequests(), usageRead,
+                    "an expired credential is sent to the usage endpoint only, never renewed")
+        expect(refused.accountId == nil, "an expired access token fails the import")
+        expect(refused.error?.contains("`codex login`") == true,
+               "the failure names `codex login` (got: \(refused.error ?? "no error"))")
+        let db = try openDatabase(path, readonly: true)
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM accounts") as? Int64, 0,
+                    "a refused import registers no account")
+        expectEqual(try db.scalar("SELECT COUNT(*) FROM oauth_credentials") as? Int64, 0,
+                    "a refused import stores no credential")
+
+        // Thirty minutes of validity left: inside the six hours the import used
+        // to renew ahead of, and still a token OpenAI accepts.
+        let closing = try authFile("closing.json", expiresIn: 1800)
+        let imported = await poller.importCodexCredential(path: closing.path)
+        expectEqual(CodexImportFixtureProtocol.takeRequests(), usageRead,
+                    "a credential close to expiry is validated as it is, never renewed")
+        expectEqual(imported.accountId, "acct-fixture", "a still-valid access token imports")
+        let stored = try db.prepare("""
+            SELECT access_token, refresh_token, token_expires_at FROM oauth_credentials WHERE account_id = ?
+            """).bind("acct-fixture").map { $0.map { $0 as? String } }
+        expectEqual(stored.count, 1, "the import stores one credential")
+        expectEqual(stored.first?[0], closing.access, "the access token is stored as imported")
+        expectEqual(stored.first?[1], "rt.fixture", "the refresh token is stored as imported")
+        expectEqual(stored.first?[2].flatMap { UsageRecord.parseISO($0) }, closing.expiry,
+                    "the stored expiry is the access token's own exp claim")
+
+        // The pasted-account path shares the import, and so the message.
+        let pasted = await poller.importFromEnvString("""
+            ACCOUNT_EMAIL_1=fixture@example.test
+            ACCOUNT_PROVIDER_1=openai
+            ACCOUNT_KEY_1=\(expired.access)
+            ACCOUNT_REFRESH_1=rt.fixture
+            """)
+        expectEqual(CodexImportFixtureProtocol.takeRequests(), usageRead,
+                    "a pasted expired credential is not renewed either")
+        expectEqual(pasted.map(\.success), [false], "a pasted expired credential is refused")
+        expect(pasted.first?.error?.contains("`codex login`") == true,
+               "the pasted failure names `codex login` too (got: \(pasted.first?.error ?? "no error"))")
     }
 
     private static func verifyClaudePasteReplacement(in dir: URL, session: URLSession) async throws {
@@ -9735,33 +9861,6 @@ enum SelfTest {
         expect(OpenAIAPIClient.accessTokenExpiry("") == nil, "an empty token yields nil")
         expect(OpenAIAPIClient.accessTokenExpiry("\(b64url("{}")).\(b64url("{\"sub\":\"x\"}")).sig") == nil,
                "a JWT without exp yields nil")
-
-        // Expiry drives proactive renewal, and an Anthropic credential (no
-        // stated expiry) must never report as expiring.
-        let expiring = ProviderCredentials(accessToken: "x", refreshToken: "rt",
-                                           expiresAt: Date().addingTimeInterval(600))
-        expect(expiring.isExpiring(within: 3600), "a token expiring in 10 min is expiring")
-        expect(expiring.isRefreshable, "a stored refresh token makes it refreshable")
-        let anthropic = ProviderCredentials(accessToken: "sk-ant-oat01-x")
-        expect(!anthropic.isExpiring(within: 3600), "no stated expiry never reports as expiring")
-        expect(!anthropic.isRefreshable, "no refresh token means not refreshable")
-
-        // OAuth error bodies surface only their machine-readable code. Both the
-        // flat RFC 6749 form and the nested form `auth.openai.com` actually
-        // returns (verified live with a deliberately-invalid refresh token)
-        // are handled.
-        expectEqual(OpenAIAPIClient.oauthErrorCode(Data("{\"error\":\"invalid_grant\"}".utf8)),
-                    "invalid_grant", "flat OAuth error code is extracted")
-        expectEqual(
-            OpenAIAPIClient.oauthErrorCode(Data("""
-            {"error":{"message":"Invalid refresh token.","type":"invalid_request_error",
-                      "param":null,"code":"invalid_refresh_token"}}
-            """.utf8)),
-            "invalid_refresh_token",
-            "the nested error shape auth.openai.com returns is extracted"
-        )
-        expect(OpenAIAPIClient.oauthErrorCode(Data("not json".utf8)) == nil,
-               "a non-JSON error body yields nil")
     }
 
     /// Codex CLI's `auth.json`, parsed from an explicit scratch path — never a

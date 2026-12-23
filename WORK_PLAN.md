@@ -8,12 +8,11 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-21T23:43:17Z (snapshot; compare against live labels)_
+_Generated: 2026-12-22T23:17:50Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#455**: chore: read both bundle version fields from the built executable *(held: champion critical-file hold)*
 - **#461**: docs: reflow CLAUDE.md to one sentence per line with a CI cap *(held: champion critical-file hold)*
 
 ## Very Important
@@ -27,7 +26,6 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#446**: Add an opt-in Developer ID signing and notarization step to build-macos-app.sh so Update Now can install a release *(held)*
-- **#457**: Number the first real release 2.3.0: Update Now can never install a release tagged v2.2.0 *(held)*
 - **#460**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing *(held)*
 
 ## Ready
@@ -40,14 +38,13 @@ _None._
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-_None._
+- **#447**: Reflow CLAUDE.md to one sentence per line so parallel PRs stop conflicting in it — open PR #461 (held)
 
 ## In Progress
 
 Issues currently being built (`loom:building`).
 
 - **#437**: Set both macOS bundle version fields from the built executable
-- **#447**: Reflow CLAUDE.md to one sentence per line so parallel PRs stop conflicting in it
 
 ## PRs Awaiting Review
 
@@ -59,7 +56,7 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#455**: chore: read both bundle version fields from the built executable — closes #437 *(held: champion critical-file hold)*
+- **#455**: chore: read both bundle version fields from the built executable — closes #437
 - **#461**: docs: reflow CLAUDE.md to one sentence per line with a CI cap — closes #447 *(held: champion critical-file hold)*
 
 ## Proposed
@@ -71,9 +68,7 @@ Issues carrying `loom:curated`.
 ## Proposed (Architect / Hermit)
 
 - **#446**: Add an opt-in Developer ID signing and notarization step to build-macos-app.sh so Update Now can install a release *(architect)* *(held)*
-- **#457**: Number the first real release 2.3.0: Update Now can never install a release tagged v2.2.0 *(architect)* *(held)*
 - **#460**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing *(architect)* *(held)*
-- **#435**: Remove the unused UsageProviderClient protocol and the import-time OpenAI token renewal left behind by #104 *(hermit)* *(held)*
 
 ## Epics
 
@@ -83,15 +78,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 2 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
-| Important | 3 |
+| Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 2 |
+| In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 2 |
 | Curated | 1 |
-| Architect / Hermit proposals | 4 |
+| Architect / Hermit proposals | 2 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->

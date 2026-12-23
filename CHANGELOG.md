@@ -51,6 +51,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `~/.claude-monitor` directory to `~/.llm-monitor` is kept, so a straggler
   1.x host still upgrades cleanly. Older 2.x clients initiating account sync
   with an upgraded peer need `--remote-bin llm-monitor`.
+- **`codex import` no longer renews an OpenAI token** (#435). Importing an
+  `auth.json`, or pasting an OpenAI entry that carries a key, used to post the
+  refresh token to OpenAI when the access token had expired or had under six
+  hours left. OpenAI rotates the refresh token on every renewal and this app
+  never writes `auth.json`, so that renewal could invalidate the login the
+  Codex home still held. The import now validates the credential as it is: a
+  still-valid access token imports as before, and an expired one fails with a
+  401 and a message that says to run `codex login` in that home. The unused
+  `UsageProviderClient` protocol is removed with it.
 
 ### Fixed
 
@@ -82,6 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or `--binary` instead of installing an incompatible `x86_64` binary.
 
 ## [2.2.0] - 2026-11-14
+
+Prepared on `main` on this date but never published: no `v2.2.0` tag or release
+exists, and these changes ship in the next published release (#457).
 
 ### Added
 

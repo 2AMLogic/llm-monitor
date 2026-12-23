@@ -68,9 +68,12 @@ Write this file one sentence per line, indenting continuation lines to the list 
   - `CSQLite/` - System-library target mapping Linux libsqlite3
   - `Sources/RateLimitWindow.swift` - Provider-agnostic rate-limit model (`AccountProvider`, `RateLimitWindow`, `RateLimitSnapshot`).
     Window kind is **derived from the window's duration**, never its position in the provider response, and every window is optional — an account may legitimately report no session window.
-  - `Sources/UsageProviderClient.swift` - `UsageProviderClient` protocol + `ProviderCredentials` / `ProviderUsageSnapshot` / `ProviderAPIError` (aliased as `AnthropicAPIError`)
-  - `Sources/AnthropicAPI.swift` - API client (usage, profile, token refresh); conforms to `UsageProviderClient`
-  - `Sources/OpenAIAPI.swift` - OpenAI/Codex client: `GET chatgpt.com/backend-api/wham/usage` (never `/backend-api/codex/usage` — Cloudflare-challenged), `POST auth.openai.com/oauth/token` refresh, and `CodexAuth` (reads `~/.codex/auth.json`, honoring `$CODEX_HOME`).
+  - `Sources/UsageProviderClient.swift` - The two types every provider client shares: `ProviderUsageSnapshot` and `ProviderAPIError` (aliased as `AnthropicAPIError`).
+    The file keeps its name, but the protocol it was named for is gone (#435): nothing dispatched through it after #123, so each client is called as its concrete type, and a new provider adds a plain class the way `ZaiAPIClient` did.
+  - `Sources/AnthropicAPI.swift` - API client (usage, profile, token refresh)
+  - `Sources/OpenAIAPI.swift` - OpenAI/Codex client: `GET chatgpt.com/backend-api/wham/usage` (never `/backend-api/codex/usage` — Cloudflare-challenged) and `CodexAuth` (reads `~/.codex/auth.json`, honoring `$CODEX_HOME`).
+    **It renews nothing** (#435): no request goes to OpenAI's token endpoint, because OpenAI rotates a refresh token on every use and this app never writes `auth.json`, so only the Codex CLI that owns a home may spend its refresh token.
+    `codex import` therefore validates a credential as it is, and an expired access token fails with a 401 whose message names `codex login` (`OAuthPoller.rejectedOpenAICredentialMessage`).
     Access tokens live ~10 days; expiry comes from the token's own `exp` claim.
     **Never log a token or a raw response body** — `OpenAIUsageResponse.flatten` redacts PII/credential keys at *every* nesting depth before anything is archived or logged.
   - `Sources/CodexAppServer.swift` - `CodexAppServerClient`: reads Codex usage by spawning `codex -s read-only -a never app-server` and speaking JSON-RPC over its stdio, so **no OpenAI credential is read, stored, or refreshed by this app**.

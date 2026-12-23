@@ -411,6 +411,12 @@ class OAuthPoller: ObservableObject {
     /// then create/update the account from the identity that same response
     /// carries (`account_id`, `email`, `plan_type` — no separate profile call).
     ///
+    /// The credential is validated **as it is** and nothing is renewed (#435):
+    /// the usage read is the only request this makes. An access token that has
+    /// expired is rejected with a 401 and the import fails with
+    /// `rejectedOpenAICredentialMessage`; one that is still valid is stored
+    /// unchanged, however close to expiry it is.
+    ///
     /// Returns the OpenAI account id on success.
     func addOpenAIAccount(
         accessToken: String,
@@ -420,28 +426,14 @@ class OAuthPoller: ObservableObject {
         let accessToken = accessToken.filter { !$0.isWhitespace }
         guard !accessToken.isEmpty else { return (nil, "Token is empty") }
 
-        var credentials = ProviderCredentials(
-            accessToken: accessToken,
-            refreshToken: refreshToken,
-            // Fall back to the token's own `exp` claim when the caller has no
-            // stated expiry — an OpenAI access token lives ~10 days and the
-            // poller must know when to renew it.
-            expiresAt: expiresAt ?? OpenAIAPIClient.accessTokenExpiry(accessToken)
-        )
-
-        // Renew up front if the imported credential is already stale, so an
-        // account added from an old auth.json works immediately.
-        if credentials.isExpiring(within: refreshLeadTime), credentials.isRefreshable {
-            if let refreshed = try? await openAIClient.refresh(credentials) {
-                credentials = refreshed
-            }
-        }
-
         let snapshot: ProviderUsageSnapshot
         do {
-            snapshot = try await openAIClient.fetchUsage(credentials)
+            snapshot = try await openAIClient.fetchUsage(accessToken: accessToken)
         } catch {
             flog.error("addOpenAIAccount: usage fetch failed: \(error.localizedDescription)", category: fcat)
+            if case ProviderAPIError.unauthorized = error {
+                return (nil, Self.rejectedOpenAICredentialMessage)
+            }
             return (nil, "Invalid OpenAI credential: \(error.localizedDescription)")
         }
 
@@ -458,11 +450,13 @@ class OAuthPoller: ObservableObject {
             email: snapshot.email,
             orgName: nil,
             plan: snapshot.plan ?? "ChatGPT",
-            accessToken: credentials.accessToken,
+            accessToken: accessToken,
             source: "codex",
             provider: .openai,
-            refreshToken: credentials.refreshToken,
-            tokenExpiresAt: credentials.expiresAt
+            refreshToken: refreshToken,
+            // Fall back to the token's own `exp` claim when the caller states
+            // no expiry: `auth.json` carries none of its own.
+            tokenExpiresAt: expiresAt ?? OpenAIAPIClient.accessTokenExpiry(accessToken)
         )
 
         writeSnapshotToDB(accountId: accountId, snapshot: snapshot)
@@ -470,6 +464,18 @@ class OAuthPoller: ObservableObject {
         flog.info("addOpenAIAccount: account \(accountId.prefix(8))... plan \(snapshot.plan ?? "?")", category: fcat)
         return (accountId, nil)
     }
+
+    /// What an import says when OpenAI rejects the credential it was handed
+    /// (#435). The import renews nothing, because the only party that may spend
+    /// a Codex home's refresh token is the Codex CLI that owns it, so the
+    /// remedy is a fresh login there and the message has to name it. One
+    /// literal, shared by `codex import` and a pasted account entry, because
+    /// `SelfTest` pins it. It names no home path and no identity.
+    nonisolated static let rejectedOpenAICredentialMessage =
+        "Invalid OpenAI credential: \(ProviderAPIError.unauthorizedMessage). This app renews no "
+        + "OpenAI token: run `codex login` in the Codex home the credential came from, then "
+        + "register that home with `llm-monitor codex add --home <path>` (stores no token) or "
+        + "import it again."
 
     /// The account row a fresh OpenAI import must land on. Rows created before
     /// the native-id era are keyed by a locally generated UUID rather than
@@ -2205,12 +2211,13 @@ class OAuthPoller: ObservableObject {
     /// entry carries an email and credential. A non-Anthropic (OpenAI/Codex)
     /// entry additionally carries:
     ///   - `ACCOUNT_PROVIDER_N` — the provider tag (e.g. `openai`)
-    ///   - `ACCOUNT_REFRESH_N` — its refresh token, the credential the import
-    ///     path actually needs long-term, since the access token in
-    ///     `ACCOUNT_KEY_N` expires in ~10 days
-    ///   - `ACCOUNT_EXPIRES_N` — the access token's own expiry (ISO 8601), so
-    ///     an importing host knows to renew proactively rather than waiting
-    ///     for a 401
+    ///   - `ACCOUNT_REFRESH_N` — its refresh token. An importing host stores
+    ///     it beside the access token and never spends it: this app renews no
+    ///     OpenAI token (#435)
+    ///   - `ACCOUNT_EXPIRES_N` — the access token's own expiry (ISO 8601),
+    ///     which an importing host stores as `token_expires_at`. Nothing is
+    ///     renewed, so an entry whose access token has expired fails its
+    ///     import
     ///
     /// If the export contains Claude credentials, every email is written to
     /// `ACCOUNT_SEAT_EMAIL_N`. The legacy importer requires `ACCOUNT_EMAIL_N`,
@@ -4197,15 +4204,6 @@ class OAuthPoller: ObservableObject {
         }
         return "\(credential.label)'s Codex home\(home) is now logged in as \(identity), not the account this row is registered against. Register this account's own home with `llm-monitor codex add --home <path>`, or run `llm-monitor codex provision <label>`."
     }
-
-    // MARK: - Import-Time Token Renewal
-
-    /// How far ahead of expiry a credential is renewed. Used only by
-    /// `addOpenAIAccount`'s upfront renewal of a just-imported credential
-    /// (#104 removed the proactive per-poll renewal loop this constant used
-    /// to also drive, since polling no longer holds a stored OpenAI token to
-    /// renew).
-    let refreshLeadTime: TimeInterval = 6 * 3600
 
     // MARK: - Write Usage Data to DB
 
