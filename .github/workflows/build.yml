@@ -100,6 +100,15 @@ jobs:
       - name: Test Linux installer upgrades
         run: bash scripts/test-install-linux.sh
 
+      # CLAUDE.md is written one sentence per line so that parallel PRs
+      # editing one entry merge cleanly; the cap catches an entry that was
+      # joined back into a single paragraph line.
+      - name: Test the CLAUDE.md line-length check
+        run: bash scripts/test-check-claude-md-lines.sh
+
+      - name: Check CLAUDE.md line length
+        run: bash scripts/check-claude-md-lines.sh
+
       - name: Install SQLite dev headers
         run: apt-get update && apt-get install -y libsqlite3-dev
 
