@@ -12,6 +12,11 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-23
+
+- **PR #461**: docs: reflow CLAUDE.md to one sentence per line with a CI cap
+- **Issue #447** (closed): Reflow CLAUDE.md to one sentence per line so parallel PRs stop conflicting in it
+
 ### 2026-12-22
 
 - **PR #480**: docs: name 2.3.0 as the release to publish and mark 2.2.0 unpublished
@@ -228,8 +233,4 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 ### 2026-10-25
 
 - **Issue #265** (closed): syncClaudeTokenFiles rewrites accounts.env, fighting external managers (claudeauth)
-
-### 2026-10-23
-
-- **Issue #246** (closed): Linux: top-bar tray indicator (AppIndicator) reading ranking.json
 
