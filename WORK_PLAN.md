@@ -8,12 +8,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-22T23:17:50Z (snapshot; compare against live labels)_
+_Generated: 2026-12-23T23:02:23Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#461**: docs: reflow CLAUDE.md to one sentence per line with a CI cap *(held: champion critical-file hold)*
+_None._
 
 ## Very Important
 
@@ -38,7 +38,7 @@ _None._
 
 `loom:issue` issues an open linked PR already holds — native admission would refuse them (`OPEN_PR`); listed with the PR and its stage, not counted above.
 
-- **#447**: Reflow CLAUDE.md to one sentence per line so parallel PRs stop conflicting in it — open PR #461 (held)
+_None._
 
 ## In Progress
 
@@ -57,7 +57,6 @@ _None._
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
 - **#455**: chore: read both bundle version fields from the built executable — closes #437
-- **#461**: docs: reflow CLAUDE.md to one sentence per line with a CI cap — closes #447 *(held: champion critical-file hold)*
 
 ## Proposed
 
@@ -78,14 +77,14 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 1 |
+| Operator merge-risk holds | 0 |
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 2 |
+| Approved PRs awaiting merge | 1 |
 | Curated | 1 |
 | Architect / Hermit proposals | 2 |
 | Active epics | 0 |
