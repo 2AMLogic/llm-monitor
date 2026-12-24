@@ -955,6 +955,45 @@ build from a disposable copy on macOS, and CI runs that on request:
 gh workflow run build.yml --ref <branch-name> -f packaging_test=true
 ```
 
+**Signed build for a release.** Update Now replaces the installed app only
+with a bundle that passes its signature gate (see [Staying Current](#staying-current-macos)):
+`codesign --verify --deep --strict`, Gatekeeper's `spctl --assess --type
+execute`, and a Developer ID team identifier. The default build above cannot
+pass it, so a release packaged that way is refused on every Mac. To package one
+that Update Now installs, run the script on macOS with the Developer ID
+Application certificate in your login keychain:
+
+```bash
+LLM_MONITOR_SIGNING_IDENTITY="Developer ID Application: <name> (<team id>)" \
+LLM_MONITOR_NOTARY_PROFILE="<profile>" \
+./scripts/build-macos-app.sh
+```
+
+- `LLM_MONITOR_SIGNING_IDENTITY` is the certificate's name or SHA-1 hash, as
+  `security find-identity -v -p codesigning` lists it. The script signs the
+  bundle with the hardened runtime and a secure timestamp, then checks it with
+  `codesign --verify --deep --strict`.
+- `LLM_MONITOR_NOTARY_PROFILE` names a `notarytool` keychain profile, created
+  once with `xcrun notarytool store-credentials "<profile>"`. The script
+  submits the signed bundle to Apple's notary service, waits for the verdict,
+  and staples the ticket to the bundle. Nothing is submitted to Apple unless
+  this is set.
+- Either way the script then builds `build/LLMMonitor.zip` with `ditto` (the
+  tool the updater extracts with, so the stapled ticket survives the round
+  trip), extracts that archive the way the updater does, and runs the gate's
+  two commands on the extracted bundle. In the notarized mode any failure —
+  signing, notarization, or a refused bundle — exits non-zero and removes
+  `LLMMonitor.zip`, so an archive that exists passed the gate.
+- Without a profile the build is signed but not notarized: Gatekeeper still
+  refuses it on first launch and Update Now cannot install it. The script says
+  so and keeps the archive, which is useful for testing the refusal path.
+- With neither variable set the script behaves as before.
+
+The first signed release is still a manual download for every existing
+install: the gate compares the release's team with the running app's, and the
+published v2.1.0 app has none. Installs of the signed release update in place
+from then on.
+
 When replacing `/Applications/LLMMonitor.app`, you must `rm -rf` the old
 bundle before copying — `cp -R` over a running app does not replace the
 binary. See `CLAUDE.md` for the exact sequence.
