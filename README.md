@@ -955,6 +955,14 @@ build from a disposable copy on macOS, and CI runs that on request:
 gh workflow run build.yml --ref <branch-name> -f packaging_test=true
 ```
 
+A release is cut with `/repo:release`. Its steps for this repository are in
+[`.repo/release-policy.md`](.repo/release-policy.md): the changelog's format,
+a local build of `LLMMonitor.zip` from the tagged commit before the tag is
+pushed, and publication with the archive attached — Update Now offers nothing
+for a release without it. After publishing, `scripts/check-release.sh vX.Y.Z`
+reads the release the way the app does and waits for
+`llm-monitor-linux-x64` to be attached.
+
 When replacing `/Applications/LLMMonitor.app`, you must `rm -rf` the old
 bundle before copying — `cp -R` over a running app does not replace the
 binary. See `CLAUDE.md` for the exact sequence.

@@ -428,6 +428,12 @@ Write this file one sentence per line, indenting continuation lines to the list 
 ## Version Management
 
 - App version: `AppVersion.current` in `UsageStore.swift` is the only place a release edits. `build-macos-app.sh` runs the executable it just built with `--version` and writes that value into both `CFBundleVersion` and `CFBundleShortVersionString`; it fails the packaging when the output is not `llm-monitor <major>.<minor>.<patch>`. `scripts/test-build-macos-app.sh` covers this with a stubbed build on any host (CI runs it in `build-macos`), and `--real` packages a real release build on macOS, which CI runs only on request (`gh workflow run build.yml --ref <branch> -f packaging_test=true`).
+- Releases are cut with `/repo:release`, and `.repo/release-policy.md` holds this repository's steps as its seams (#460): the changelog's bracketed `[Unreleased]` fold, the User-Agent sync before the release commit, a local build of `LLMMonitor.zip` from the tagged commit before the tag is pushed, publishing with the archive attached, and `scripts/check-release.sh` on the published release.
+  `.claude/commands/release.md` only points there, so a step is added to the policy, never to that file; `.claude/commands/repo/release.md` is installed by Repo Skills and stays unedited.
+  A release without a `LLMMonitor.zip` carrying a `sha256:` digest is silent on every Mac, because `ReleaseFeed.selection` offers nothing without it.
+- `scripts/check-release.sh <tag>` reads a published release the way `ReleaseFeed.selection` does (`UpdateFeed.swift`): a version-shaped, stable tag that `releases/latest` returns, and that archive with a `sha256:` digest.
+  It then waits for the `release: published` run of `build.yml` to attach `llm-monitor-linux-x64` and fails if that run ends without it.
+  Keep its rules in step with `UpdateFeed.swift`: `scripts/test-check-release.sh` pins them with a stubbed `gh` that hands every `--jq` filter to the real `jq`, and CI runs it on macOS (bash 3.2) and Linux.
 - User-Agent version: `claudeCodeUserAgent` constant in `AnthropicAPI.swift` (auto-updated at build time)<!-- BEGIN LOOM ORCHESTRATION -->
 This repository uses [Loom](https://github.com/rjwalters/loom) for AI-powered development orchestration — see the Loom repository for the full guide (roles, labels, worktrees, configuration). When installed, Loom also writes a locally-substituted copy of that guide to `.loom/CLAUDE.md`.
 <!-- END LOOM ORCHESTRATION -->
