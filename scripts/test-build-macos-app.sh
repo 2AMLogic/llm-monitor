@@ -93,7 +93,7 @@ set_constant() {
 
 write_stubs() {
     local name
-    mkdir -p "$fixture/stubs" "$fixture/signing-stubs" "$fixture/tmp"
+    mkdir -p "$fixture/stubs" "$fixture/signing-stubs"
     # Stands in for `swift build -c release`: "compiles" the Swift constant
     # into an executable that answers --version the way main.swift does.
     # FAKE_VERSION_COMMAND replaces that answer to model a broken executable.
@@ -187,7 +187,6 @@ run_packaging() {
         "PATH=$fixture/stubs:${signing_tools_dir:+$signing_tools_dir:}/usr/bin:/bin:/usr/sbin"
         ALLOW_STALE_USER_AGENT=1
         "FAKE_VERSION_COMMAND=${2:-}"
-        "TMPDIR=$fixture/tmp"
         "SIGNING_TOOLS_LOG=$fixture/signing.log"
     )
     add_env LLM_MONITOR_SIGNING_IDENTITY "$identity"
@@ -213,9 +212,12 @@ expect_packaging_failure() {
 }
 
 # The stub calls recorded by the last run, with the project tree and the
-# script's scratch directory (under TMPDIR) replaced by <root> and <work>.
+# script's scratch directory replaced by <root> and <work>. `mktemp -d` puts
+# that directory under TMPDIR on Linux and under the user's temporary
+# directory on macOS; in both it is a path ending in a `tmp.<name>` component.
 recorded_calls() {
-    sed -e "s|$root|<root>|g" -e "s|$fixture/tmp/*tmp\.[A-Za-z0-9]*|<work>|g" "$fixture/signing.log"
+    sed -E -e "s|$root|<root>|g" \
+        -e 's|(/[A-Za-z0-9._-]+)+/tmp\.[A-Za-z0-9]+|<work>|g' "$fixture/signing.log"
 }
 
 # expect_calls <label> <expected calls, one per argument>: exactly these, in
