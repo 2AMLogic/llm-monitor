@@ -8,7 +8,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-23T23:02:23Z (snapshot; compare against live labels)_
+_Generated: 2026-12-24T08:49:16Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -25,8 +25,8 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-- **#446**: Add an opt-in Developer ID signing and notarization step to build-macos-app.sh so Update Now can install a release *(held)*
-- **#460**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing *(held)*
+- **#446**: Add an opt-in Developer ID signing and notarization step to build-macos-app.sh so Update Now can install a release
+- **#460**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing
 
 ## Ready
 
@@ -44,7 +44,7 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#437**: Set both macOS bundle version fields from the built executable
+_None._
 
 ## PRs Awaiting Review
 
@@ -56,7 +56,7 @@ _None._
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#455**: chore: read both bundle version fields from the built executable — closes #437
+_None._
 
 ## Proposed
 
@@ -66,8 +66,8 @@ Issues carrying `loom:curated`.
 
 ## Proposed (Architect / Hermit)
 
-- **#446**: Add an opt-in Developer ID signing and notarization step to build-macos-app.sh so Update Now can install a release *(architect)* *(held)*
-- **#460**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing *(architect)* *(held)*
+- **#446**: Add an opt-in Developer ID signing and notarization step to build-macos-app.sh so Update Now can install a release *(architect)*
+- **#460**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing *(architect)*
 
 ## Epics
 
@@ -81,10 +81,10 @@ _None._
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 1 |
+| In Progress (`loom:building`) | 0 |
 | Held, no other bucket | 2 |
 | PRs awaiting review | 0 |
-| Approved PRs awaiting merge | 1 |
+| Approved PRs awaiting merge | 0 |
 | Curated | 1 |
 | Architect / Hermit proposals | 2 |
 | Active epics | 0 |

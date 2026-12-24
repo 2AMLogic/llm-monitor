@@ -12,6 +12,11 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-24
+
+- **PR #455**: chore: read both bundle version fields from the built executable
+- **Issue #437** (closed): Set both macOS bundle version fields from the built executable
+
 ### 2026-12-23
 
 - **PR #461**: docs: reflow CLAUDE.md to one sentence per line with a CI cap

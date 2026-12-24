@@ -16,6 +16,13 @@ Write this file one sentence per line, indenting continuation lines to the list 
   cp -R build/LLMMonitor.app /Applications/LLMMonitor.app
   open /Applications/LLMMonitor.app
   ```
+- `scripts/build-macos-app.sh` has an opt-in signed mode (#446) for the in-app updater's signature gate (#323): `LLM_MONITOR_SIGNING_IDENTITY` names a Developer ID Application certificate (name or SHA-1 hash, in the login keychain) and signs the bundle with the hardened runtime and a secure timestamp; `LLM_MONITOR_NOTARY_PROFILE` names a `notarytool` keychain profile and additionally submits the bundle to Apple, waits for the verdict, and staples the ticket.
+  With neither set the script is unchanged, and its output cannot be installed by Update Now (the closing note says so).
+  Credentials stay in the login keychain — nothing signing-related enters the repository or CI, and `publish-linux-release-asset` stays Linux-only.
+  The order is fixed: sign after `Info.plist` is written and before any archive, then in the notarized mode a submission zip goes to Apple, the ticket is stapled to the bundle, and only then is the final `LLMMonitor.zip` built with `ditto -c -k --sequesterRsrc --keepParent` — the tool the updater extracts with, so the stapled ticket survives the round trip.
+  The script then extracts the finished archive as `AppUpdater` does (`ditto -x -k`) and runs the gate's own `codesign --verify --deep --strict` and `spctl --assess --type execute` on the extracted bundle; in the notarized mode any failure exits non-zero and removes `LLMMonitor.zip` (fail closed), while in the sign-only mode a Gatekeeper refusal is expected and only reported, because that mode exists for signed-but-unnotarized fixtures.
+  A signed build also removes any `LLMMonitor.zip` an earlier build left in `build/` before it starts, so after a failed signed build "the zip exists" always means "the gate passed".
+  `scripts/test-build-macos-app.sh` covers the signed flow on any host with stub `codesign`/`spctl`/`xcrun`/`ditto` (the exact call sequence and flags, fail-closed at every step), and on macOS also runs the two checks that need no credentials against the real tools: the default build reports no team identifier, and an identity missing from the keychain leaves no `LLMMonitor.zip`.
 
 ## Headless / Linux
 
@@ -421,7 +428,7 @@ Write this file one sentence per line, indenting continuation lines to the list 
     Digit runs compare by value without parsing to `Int` (significant-digit count, then lexically), so a run past `Int.max` can't overflow.
     Used for the Account column and as the tiebreak when usage figures are equal.
   - `Assets/` - App icon (`AppIcon.icns` + 1024px master PNG + `icon-master.source.json` generation recipe)
-- `scripts/build-macos-app.sh` - Build script that compiles and creates the .app bundle (bundles the icon)
+- `scripts/build-macos-app.sh` - Build script that compiles and creates the .app bundle (bundles the icon); its opt-in signed mode is under "Build & Install" (#446).
 - `scripts/llm-monitor.service` - Sample systemd user unit for Linux headless mode
 - `build/` - Build output (LLMMonitor.app and .zip)
 
