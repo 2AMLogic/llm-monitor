@@ -1,10 +1,11 @@
 # Release policy — llm-monitor
 
-The app version lives in a Swift source constant plus two plist strings in the
-build script (see CLAUDE.md "Version Management"). The `bump:` command below
-rewrites all three in one pass so they can never drift apart.
+The app version lives in one Swift source constant (see CLAUDE.md "Version
+Management"). The packaging script reads it back from the executable it just
+built and writes that value into both bundle version fields, so the `bump:`
+command below edits the constant and nothing else.
 
 ## version-source
 
 - read: `sed -n 's/.*static let current = "\([0-9.]*\)".*/\1/p' menubar-app/LLMMonitor/Sources/UsageStore.swift`
-- bump: `sed -i '' "s/static let current = \"[0-9.]*\"/static let current = \"$1\"/" menubar-app/LLMMonitor/Sources/UsageStore.swift && sed -i '' "s|<string>[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*</string>|<string>$1</string>|g" scripts/build-macos-app.sh`
+- bump: `sed -i '' "s/static let current = \"[0-9.]*\"/static let current = \"$1\"/" menubar-app/LLMMonitor/Sources/UsageStore.swift`

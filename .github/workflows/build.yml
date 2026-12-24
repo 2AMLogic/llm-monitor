@@ -25,8 +25,17 @@ on:
   # Actions settings. `workflow_dispatch` lets a run be queued directly
   # against any branch/PR head, independent of webhook delivery, via
   # `gh workflow run build.yml --ref <branch>` or the Actions UI "Run
-  # workflow" button. No inputs needed.
+  # workflow" button. No inputs are needed for that. `packaging_test` is an
+  # opt-in extra: it adds a real release build and packaging run to
+  # build-macos, the one way to exercise `scripts/build-macos-app.sh` on macOS
+  # without a Mac (`-f packaging_test=true`). It stays off every other run
+  # because a release build is a second full compile on a macOS runner.
   workflow_dispatch:
+    inputs:
+      packaging_test:
+        description: "Also run the real macOS packaging test (release build)"
+        type: boolean
+        default: false
 
 # Merge-queue runs must never be cancelled or superseded by PR/push runs:
 # they get their own group keyed by the group's unique head SHA
@@ -65,6 +74,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Stubbed `swift build`, so this takes seconds: the bundle's two version
+      # fields must come from the executable the packaging script just built.
+      - name: Test macOS packaging script (stubbed build)
+        run: bash scripts/test-build-macos-app.sh
+
       # Package.swift passes `-swift-version 6`, which Swift 5.x compilers
       # (e.g. Xcode 15.x) reject (`error: invalid value '6'`). Don't rely on
       # the runner image's default Xcode: explicitly select the newest
@@ -90,6 +104,13 @@ jobs:
         run: |
           cd menubar-app/LLMMonitor
           .build/debug/LLMMonitor selftest
+
+      # Opt-in (see `workflow_dispatch` above): bump the patch version with the
+      # release policy's own command, package a real release build, and compare
+      # both plist fields with what the bundled executable prints.
+      - name: Test macOS packaging script (real release build)
+        if: github.event_name == 'workflow_dispatch' && inputs.packaging_test
+        run: bash scripts/test-build-macos-app.sh --real
 
   build-linux:
     runs-on: ubuntu-latest

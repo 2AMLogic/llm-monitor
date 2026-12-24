@@ -918,7 +918,7 @@ a published GitHub Release.
 that normally queue a run can silently stop firing for a stretch of time —
 with no change to the workflow file, Actions settings, or repo state (see
 [#66](https://github.com/rjwalters/llm-monitor/issues/66)). Since the
-workflow also carries a bare `workflow_dispatch:` trigger, you can queue a run
+workflow also carries a `workflow_dispatch:` trigger, you can queue a run
 directly against any branch (including an open PR's head) without depending
 on that webhook:
 
@@ -943,6 +943,17 @@ The script auto-detects the installed `claude-code` version (from
 `claude --version`, falling back to the npm global listing) and patches
 the User-Agent string in `AnthropicAPI.swift` before compiling. Output:
 `build/LLMMonitor.app` and `build/LLMMonitor.zip`.
+
+The bundle's `CFBundleVersion` and `CFBundleShortVersionString` are read back
+from the executable the script just built, so a release edits one constant
+(`AppVersion.current` in `UsageStore.swift`) and packaging fails if the
+executable does not report a version. `bash scripts/test-build-macos-app.sh`
+checks this with a stubbed build on any host; `--real` packages a real release
+build from a disposable copy on macOS, and CI runs that on request:
+
+```bash
+gh workflow run build.yml --ref <branch-name> -f packaging_test=true
+```
 
 When replacing `/Applications/LLMMonitor.app`, you must `rm -rf` the old
 bundle before copying — `cp -R` over a running app does not replace the
