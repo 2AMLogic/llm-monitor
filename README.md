@@ -1868,6 +1868,12 @@ required even for a static build (already present on Ubuntu 24.04).
 ~/.llm-monitor/debug.log
 ```
 
+The log is written by more than one process at once — the poll loop (or the
+app) and any CLI command run beside it — so each line is appended to the file
+as it stands rather than written at a position remembered when the file was
+opened. Past 1 MB the log is renamed to `debug.log.1` (one backup is kept),
+and a process that was already writing continues in the new file.
+
 ### Database
 
 ```
