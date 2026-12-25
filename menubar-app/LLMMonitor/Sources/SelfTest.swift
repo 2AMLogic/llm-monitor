@@ -143,6 +143,12 @@ enum SelfTest {
         ("CodexAppServerMapping", { testCodexAppServerMapping() }),
         ("CodexAppServerRedaction", { testCodexAppServerRedaction() }),
         ("CodexSnapshotOfflinePathWritesNoLog", { testCodexSnapshotOfflinePathWritesNoLog() }),
+        ("FileLoggerInterleavedWritersLoseNoLine", { testFileLoggerInterleavedWritersLoseNoLine() }),
+        ("FileLoggerAdoptsRotatedLog", { testFileLoggerAdoptsRotatedLog() }),
+        ("FileLoggerOversizedLogRotatesOnce", { testFileLoggerOversizedLogRotatesOnce() }),
+        ("FileLoggerConcurrentWritersRotateOnce", { testFileLoggerConcurrentWritersRotateOnce() }),
+        ("FileLoggerFailedWriteDropsLine", { testFileLoggerFailedWriteDropsLine() }),
+        ("FileLoggerSingleWriterRotation", { testFileLoggerSingleWriterRotation() }),
         ("CodexBinaryResolution", { testCodexBinaryResolution() }),
         ("HelperBinaryResolution", { testHelperBinaryResolution() }),
         ("CodexProvisionArgParsing", { testCodexProvisionArgParsing() }),
@@ -10272,6 +10278,232 @@ enum SelfTest {
 
         expectEqual(after, before,
                     "snapshot() must stay free of I/O — the offline selftest path must never write to debug.log")
+    }
+
+    // MARK: - debug.log with several writers (#487)
+
+    /// `debug.log` has one writer per process — the app or the headless
+    /// daemon, plus any one-shot CLI run beside it — and nothing arbitrates
+    /// between them. These checks stand in for those processes with two
+    /// `FileLogger` instances on one temporary path, each with its own serial
+    /// queue, and read the file back the way an operator would.
+    private static let fileLoggerCategory = "FileLoggerTest"
+
+    /// Runs `body` against a temporary directory and proves the user's real
+    /// `debug.log` did not grow: `FileLogger.shared` takes its path from
+    /// `AppPaths.dataDirectory`, so the checks below construct their own
+    /// loggers through `FileLogger(logPath:)` and never touch it (#116).
+    private static func withFileLoggerScratch<T>(
+        _ suffix: String, _ body: @MainActor (URL) throws -> T
+    ) rethrows -> T {
+        let realLog = AppPaths.path("debug.log")
+        FileLogger.shared.sync()
+        let before = FileManager.default.contents(atPath: realLog)?.count ?? 0
+        let result = try withSelfTestTempDir("file-logger-\(suffix)", body)
+        FileLogger.shared.sync()
+        let after = FileManager.default.contents(atPath: realLog)?.count ?? 0
+        expectEqual(after, before, "file-logger-\(suffix): the real debug.log is left unchanged")
+        return result
+    }
+
+    /// Every line of the log at `path` as the message it carries, in file
+    /// order, or nil for the element when the line is torn or not a line this
+    /// logger wrote. nil for the whole file when it cannot be read or does not
+    /// end with a newline.
+    private static func fileLoggerMessages(at path: String) -> [String?]? {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8),
+              text.isEmpty || text.hasSuffix("\n") else { return nil }
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.last == "" { lines.removeLast() }
+        return lines.map { fileLoggerMessage(in: $0) }
+    }
+
+    /// The message of one line, with its `yyyy-MM-dd HH:mm:ss.SSS` timestamp,
+    /// level and category removed.
+    private static func fileLoggerMessage(in line: String) -> String? {
+        let parts = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[0].count == 10, parts[1].count == 12, parts[1].contains("."),
+              ["[INFO]", "[WARN]", "[ERROR]"].contains(parts[2]),
+              parts[3] == "[\(fileLoggerCategory)]" else { return nil }
+        return String(parts[4])
+    }
+
+    /// Asserts `messages` is exactly `expected`: every line present once, and
+    /// none torn or duplicated.
+    private static func expectFileLoggerMessages(
+        _ messages: [String?], expected: [String], _ label: String
+    ) {
+        expectEqual(messages.filter { $0 == nil }.count, 0, "\(label): torn lines")
+        let whole = messages.compactMap { $0 }
+        expect(Set(whole).count == whole.count, "\(label): no line is duplicated")
+        let missing = Set(expected).subtracting(whole)
+        expect(missing.isEmpty,
+               "\(label): \(missing.count) of \(expected.count) line(s) missing, e.g. \(missing.sorted().prefix(3))")
+        let unexpected = Set(whole).subtracting(expected)
+        expect(unexpected.isEmpty, "\(label): unexpected line(s): \(unexpected.sorted().prefix(3))")
+    }
+
+    /// Both writers used to remember their own offset from the moment they
+    /// opened the file, so whichever wrote second wrote over the other's
+    /// lines. Every line from both must be present and whole.
+    private static func testFileLoggerInterleavedWritersLoseNoLine() {
+        withFileLoggerScratch("interleaved") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            let first = FileLogger(logPath: path)
+            let second = FileLogger(logPath: path)
+            // No `sync()` between the calls: the two queues drain on two
+            // threads at once, the way two processes write.
+            let count = 300
+            for i in 0..<count {
+                first.info("from A #\(i)", category: fileLoggerCategory)
+                second.info("from B #\(i)", category: fileLoggerCategory)
+            }
+            first.sync()
+            second.sync()
+            expectFileLoggerMessages(fileLoggerMessages(at: path) ?? [],
+                                     expected: (0..<count).flatMap { ["from A #\($0)", "from B #\($0)"] },
+                                     "interleaved writers")
+        }
+    }
+
+    /// Only the process that rotates used to reopen its handle; another one
+    /// kept writing into the renamed `debug.log.1`, over whatever was there.
+    /// A line written after another logger rotated must land in the new
+    /// `debug.log`, and the backup must not change.
+    private static func testFileLoggerAdoptsRotatedLog() {
+        withFileLoggerScratch("adopt") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            // Eight lines of 58-59 bytes: the sixth crosses the limit, so the
+            // last two are written to the new log, which stays under it.
+            let limit: UInt64 = 300
+            let rotating = FileLogger(logPath: path, maxBytes: limit)
+            let bystander = FileLogger(logPath: path, maxBytes: limit)
+            for i in 0..<8 { rotating.info("from A #\(i)", category: fileLoggerCategory) }
+            rotating.sync()
+
+            let backup = FileManager.default.contents(atPath: path + ".1")
+            let current = fileLoggerMessages(at: path) ?? []
+            let restarted = current.first ?? nil
+            expect((backup?.count ?? 0) > Int(limit), "A's own writes rotate the log: the backup is oversized")
+            expect(restarted?.hasPrefix("from A #") == true && restarted != "from A #0",
+                   "and the new debug.log starts at a later line")
+            expectFileLoggerMessages(current + (fileLoggerMessages(at: path + ".1") ?? []),
+                                     expected: (0..<8).map { "from A #\($0)" }, "after A's rotation")
+
+            bystander.info("from B after A rotated", category: fileLoggerCategory)
+            bystander.sync()
+            expectEqual(fileLoggerMessages(at: path)?.last, "from B after A rotated",
+                        "B's next line lands in the new debug.log")
+            expectEqual(FileManager.default.contents(atPath: path + ".1"), backup,
+                        "and leaves the backup exactly as A wrote it")
+        }
+    }
+
+    /// Two processes that both hold the same oversized file must rotate it
+    /// once: the second rotation would replace the large `debug.log.1` with
+    /// the nearly empty file the first one had just created.
+    private static func testFileLoggerOversizedLogRotatesOnce() {
+        withFileLoggerScratch("rotate-once") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            // Oversized before either logger opens it, so both hold the same
+            // too-large file and both find it too large.
+            let oversized = Data(String(repeating: "old line\n", count: 40).utf8)
+            expect(FileManager.default.createFile(atPath: path, contents: oversized),
+                   "an oversized log is in place before either logger opens it")
+            let a = FileLogger(logPath: path, maxBytes: 200)
+            let b = FileLogger(logPath: path, maxBytes: 200)
+            a.info("from A", category: fileLoggerCategory)
+            a.sync()
+            b.info("from B", category: fileLoggerCategory)
+            b.sync()
+            expectEqual(fileLoggerMessages(at: path), ["from A", "from B"],
+                        "one rotation: both lines land in the new debug.log")
+            expectEqual(FileManager.default.contents(atPath: path + ".1"), oversized,
+                        "the large file is the backup, and stays so")
+            expect(!FileManager.default.fileExists(atPath: path + ".2"), "one backup is kept")
+        }
+    }
+
+    /// The same race while both writers are still writing, not only one
+    /// after the other: the log crosses the limit with both attached to it.
+    /// One rotation must follow, so `debug.log.1` is the oversized file.
+    private static func testFileLoggerConcurrentWritersRotateOnce() {
+        withFileLoggerScratch("concurrent") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            let limit: UInt64 = 4096
+            let a = FileLogger(logPath: path, maxBytes: limit)
+            let b = FileLogger(logPath: path, maxBytes: limit)
+            // About 7 KB through a 4 KB limit: too much for one file and too
+            // little for a second rotation of the remainder.
+            let count = 60
+            for i in 0..<count {
+                a.info("from A #\(i)", category: fileLoggerCategory)
+                b.info("from B #\(i)", category: fileLoggerCategory)
+            }
+            a.sync()
+            b.sync()
+            let backup = FileManager.default.contents(atPath: path + ".1")?.count ?? 0
+            let current = FileManager.default.contents(atPath: path)?.count ?? 0
+            expect(backup > Int(limit), "the backup is the oversized file, not a nearly empty one")
+            expect(current <= Int(limit), "the remainder stays in the new debug.log")
+            expect(!FileManager.default.fileExists(atPath: path + ".2"), "one backup is kept")
+            expectFileLoggerMessages((fileLoggerMessages(at: path) ?? [])
+                                     + (fileLoggerMessages(at: path + ".1") ?? []),
+                                     expected: (0..<count).flatMap { ["from A #\($0)", "from B #\($0)"] },
+                                     "concurrent writers across the limit")
+        }
+    }
+
+    /// A logging failure must cost the line, never the process: the old
+    /// non-throwing `write(_:)` raised an exception instead.
+    private static func testFileLoggerFailedWriteDropsLine() {
+        withFileLoggerScratch("failed-write") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            let readOnly = FileLogger(logPath: path, openFlags: O_RDONLY | O_CREAT)
+            readOnly.info("dropped: the log is open read-only", category: fileLoggerCategory)
+            readOnly.sync()
+            expectEqual(FileManager.default.contents(atPath: path)?.count, 0,
+                        "a write that fails leaves nothing in the log, and the process running")
+
+            let writer = FileLogger(logPath: path)
+            writer.info("written", category: fileLoggerCategory)
+            writer.sync()
+            expectEqual(fileLoggerMessages(at: path), ["written"], "the log is still written afterwards")
+        }
+    }
+
+    /// Negative control: with a single writer the log still rotates past the
+    /// 1 MB limit and keeps exactly one backup.
+    private static func testFileLoggerSingleWriterRotation() {
+        withFileLoggerScratch("single-writer") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            let logger = FileLogger(logPath: path)
+            let limit = Int(FileLogger.defaultMaxBytes)
+            // About 1.2 MB of lines per batch: one rotation each.
+            let count = 20_000
+            for i in 0..<count { logger.info("line #\(i)", category: fileLoggerCategory) }
+            logger.sync()
+            expect((FileManager.default.contents(atPath: path + ".1")?.count ?? 0) > limit,
+                   "the log rotated past 1 MB")
+            let carried = fileLoggerMessages(at: path) ?? []
+            expect(carried.count < count, "the new log holds only the lines written after the rotation")
+            expectFileLoggerMessages(carried + (fileLoggerMessages(at: path + ".1") ?? []),
+                                     expected: (0..<count).map { "line #\($0)" }, "single writer, first rotation")
+
+            // The next oversized log replaces that backup instead of stacking
+            // a second one, so the lines of the first backup are gone by design.
+            for i in 0..<count { logger.info("again #\(i)", category: fileLoggerCategory) }
+            logger.sync()
+            expect((FileManager.default.contents(atPath: path + ".1")?.count ?? 0) > limit,
+                   "the second oversized log rotates too")
+            expect(!FileManager.default.fileExists(atPath: path + ".2"), "still one backup")
+            expectFileLoggerMessages((fileLoggerMessages(at: path) ?? [])
+                                     + (fileLoggerMessages(at: path + ".1") ?? []),
+                                     expected: carried.compactMap { $0 } + (0..<count).map { "again #\($0)" },
+                                     "single writer, second rotation")
+            expect(!(fileLoggerMessages(at: path + ".1") ?? []).contains("line #0"),
+                   "the backup was replaced, not stacked")
+        }
     }
 
     /// A Finder-launched `.app` inherits launchd's minimal `PATH`, so
