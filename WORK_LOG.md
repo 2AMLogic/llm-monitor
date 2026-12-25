@@ -14,6 +14,8 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ### 2026-12-24
 
+- **PR #484**: build: add opt-in Developer ID signing and notarization to build-macos-app.sh
+- **Issue #446** (closed): Add an opt-in Developer ID signing and notarization step to build-macos-app.sh so Update Now can install a release
 - **PR #455**: chore: read both bundle version fields from the built executable
 - **Issue #437** (closed): Set both macOS bundle version fields from the built executable
 
