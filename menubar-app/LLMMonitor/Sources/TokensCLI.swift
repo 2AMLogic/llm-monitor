@@ -106,11 +106,12 @@ enum TokensCLI {
 
             The scan is incremental: a transcript is opened only when its mtime
             is newer than the stamp recorded for it, so a re-run over an
-            unchanged tree reads nothing. Imports are idempotent — each record
-            is keyed by its message uuid.
+            unchanged tree reads nothing. Imports are idempotent — each response
+            is keyed by its message id (or the line's uuid when it has none),
+            however many lines or files repeat it.
 
-            Only per-message counters, the model name, the uuid and the
-            timestamp are stored. Message content is never read into the
+            Only per-message counters, the model name, the uuid, the message
+            id and the timestamp are stored. Message content is never read into the
             database or the log.
             """)
     }

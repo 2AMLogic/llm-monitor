@@ -319,6 +319,20 @@ enum QuotaCalibration {
 
         let weightsVersion: String
         let computedAt: String
+
+        /// Which counting rule the day's tokens were summed under (#486).
+        var tokenCounting: TokenCounting = .perMessage
+    }
+
+    /// How a day's `token_usage` rows were counted. Per-line days count a
+    /// response once per content block, so their ratios run about twice as
+    /// high and must not be compared with per-message days.
+    enum TokenCounting: Int, Sendable {
+        /// Every row is from before responses were counted by `message.id`.
+        case perLine = 0
+        case perMessage = 1
+        /// Both, e.g. while the one-time re-read is still draining.
+        case mixed = 2
     }
 
     /// The four `token_usage` counters, summed.
@@ -451,8 +465,8 @@ enum QuotaCalibration {
                     cache_creation_tokens, cache_read_tokens, raw_tokens,
                     cost_equivalent_tokens, cost_usd, raw_tokens_per_point,
                     cost_equivalent_tokens_per_point, cost_usd_per_point,
-                    weights_version, computed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    weights_version, computed_at, token_counting
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """)
             for row in computed.rows {
                 try insert.bind(values: [
@@ -462,7 +476,7 @@ enum QuotaCalibration {
                     row.tokens?.cacheCreation, row.tokens?.cacheRead, row.tokens?.raw,
                     row.costEquivalentTokens, row.costUSD, row.rawTokensPerPoint,
                     row.costEquivalentTokensPerPoint, row.costUSDPerPoint,
-                    row.weightsVersion, row.computedAt,
+                    row.weightsVersion, row.computedAt, row.tokenCounting.rawValue,
                 ]).run()
             }
             try db.execute("COMMIT")
@@ -546,6 +560,7 @@ enum QuotaCalibration {
 
         for day in days where day >= window.startDay && day <= window.endDay {
             let dayPoints = points.byDay[day] ?? DayPoints()
+            let firstRow = series.rows.count
 
             // --- Pool row -------------------------------------------------
             let poolTokens = tokens.pool[day]
@@ -578,6 +593,11 @@ enum QuotaCalibration {
                     tokens: tokens.byAccount[day]?[accountId],
                     minPointsForRatio: minPointsForRatio,
                     weights: weights, computedAt: computedAt))
+            }
+
+            let counting = tokens.counting[day] ?? .perMessage
+            for index in firstRow..<series.rows.count {
+                series.rows[index].tokenCounting = counting
             }
         }
 
@@ -749,6 +769,8 @@ enum QuotaCalibration {
         /// an explicit mapping.
         var byAccount: [String: [String: TokenAggregate]] = [:]
         var unknownModels: Set<String> = []
+        /// Counting rule per day with tokens.
+        var counting: [String: TokenCounting] = [:]
     }
 
     /// Sums `token_usage` per UTC day, pool-wide and (where an explicit
@@ -776,6 +798,10 @@ enum QuotaCalibration {
             ? "LEFT JOIN token_sessions p ON p.session_id = s.parent_session_id"
             : ""
 
+        // `message_id` is NULL only on rows written one per line (#486).
+        let perLine = tableColumns(db, "token_usage").contains("message_id")
+            ? "SUM(u.message_id IS NULL)" : "COUNT(*)"
+
         // Grouped in SQL: a fleet host holds ~10^5 `token_usage` rows and the
         // distinct (day, model, account) triples number in the hundreds.
         // `substr(timestamp, 1, 10)` is the UTC day because transcript
@@ -787,7 +813,8 @@ enum QuotaCalibration {
                    COALESCE(u.model, '') AS model,
                    \(mapping) AS mapped_account,
                    SUM(u.input_tokens), SUM(u.output_tokens),
-                   SUM(u.cache_creation_tokens), SUM(u.cache_read_tokens)
+                   SUM(u.cache_creation_tokens), SUM(u.cache_read_tokens),
+                   \(perLine), COUNT(*)
             FROM token_usage u
             LEFT JOIN token_sessions s ON s.session_id = u.session_id
             \(parentJoin)
@@ -805,6 +832,11 @@ enum QuotaCalibration {
                 input: intValue(row[3]), output: intValue(row[4]),
                 cacheCreation: intValue(row[5]), cacheRead: intValue(row[6]))
             guard !totals.isEmpty else { continue }
+
+            let oldRows = intValue(row[7])
+            let counting: TokenCounting = oldRows == 0
+                ? .perMessage : (oldRows == intValue(row[8]) ? .perLine : .mixed)
+            series.counting[day] = (series.counting[day] ?? counting) == counting ? counting : .mixed
 
             let resolved = weights.price(for: model)
             if !resolved.recognized && !model.isEmpty {
@@ -848,6 +880,10 @@ enum QuotaCalibration {
         guard !tableColumns(db, "quota_calibration_daily").isEmpty else { return [] }
         let window = Window(days: max(1, days), now: now)
 
+        // A table not yet migrated holds only per-line days.
+        let countingColumn = tableColumns(db, "quota_calibration_daily").contains("token_counting")
+            ? "token_counting" : "0"
+
         var rows: [DailyRow] = []
         let scopeClause = scope.map { " AND scope = '\($0.rawValue)'" } ?? ""
         let stmt = try db.prepare("""
@@ -856,7 +892,7 @@ enum QuotaCalibration {
                    cache_creation_tokens, cache_read_tokens,
                    cost_equivalent_tokens, cost_usd, raw_tokens_per_point,
                    cost_equivalent_tokens_per_point, cost_usd_per_point,
-                   weights_version, computed_at
+                   weights_version, computed_at, \(countingColumn)
             FROM quota_calibration_daily
             WHERE day >= ?\(scopeClause)
             ORDER BY day ASC, scope DESC, account_id ASC
@@ -882,7 +918,8 @@ enum QuotaCalibration {
                 costEquivalentTokensPerPoint: ratioValue(row[13]),
                 costUSDPerPoint: ratioValue(row[14]),
                 weightsVersion: (row[15] as? String) ?? "",
-                computedAt: (row[16] as? String) ?? ""))
+                computedAt: (row[16] as? String) ?? "",
+                tokenCounting: TokenCounting(rawValue: intValue(row[17])) ?? .mixed))
         }
         return rows
     }
@@ -1113,6 +1150,23 @@ enum QuotaCalibration {
     ) -> [StepChangeAlert] {
         guard threshold > 0, recentWindowDays > 0, baselineWindowDays > 0 else { return [] }
 
+        // Per-line and per-message ratios differ by about 2x for the same work
+        // (#486), so each is judged only against its own kind, with its own
+        // latch, and mixed days are not judged at all. Otherwise the upgrade
+        // itself would read as a step change.
+        return [TokenCounting.perLine, .perMessage].flatMap { counting in
+            stepChangeAlerts(
+                poolRows: poolRows.filter { $0.tokenCounting == counting },
+                recentWindowDays: recentWindowDays, baselineWindowDays: baselineWindowDays,
+                minBaselineDays: minBaselineDays, threshold: threshold,
+                eligibilityFraction: eligibilityFraction)
+        }.sorted { $0.day < $1.day }
+    }
+
+    private static func stepChangeAlerts(
+        poolRows: [DailyRow], recentWindowDays: Int, baselineWindowDays: Int,
+        minBaselineDays: Int, threshold: Double, eligibilityFraction: Double
+    ) -> [StepChangeAlert] {
         let values = alertEligibleValues(
             poolRows: poolRows, baselineWindowDays: baselineWindowDays,
             minHistory: minBaselineDays, fraction: eligibilityFraction)
