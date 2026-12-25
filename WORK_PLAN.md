@@ -8,12 +8,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-25T01:11:40Z (snapshot; compare against live labels)_
+_Generated: 2026-12-25T02:49:18Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#485**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip *(held: champion critical-file hold)*
+- **#491**: fix: verify the Linux release download without gh, and fall back when gh is not logged in *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -25,13 +25,13 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-- **#460**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing
+- **#486**: Count each Claude response once in the transcript importer: lines that share a message.id are summed
 
 ## Ready
 
 Human-approved issues (`loom:issue`) ready for implementation — excluding held (`loom:blocked`/`loom:operator`/`loom:frozen`), `loom:building`, and issues with an open linked PR (native admission `OPEN_PR`; listed under Issues with Open PRs).
 
-_None._
+- **#486**: Count each Claude response once in the transcript importer: lines that share a message.id are summed
 
 ## Issues with Open PRs (Not Dispatchable)
 
@@ -43,31 +43,33 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#460**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing
+- **#487**: Stop debug.log losing lines when the app and a CLI command log at the same time
+- **#488**: Verify the Linux release download without gh, and fall back when gh is not logged in
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#494**: fix: keep every debug.log line when the app and a CLI command log at once
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-- **#485**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip — closes #460 *(held: champion critical-file hold)*
+- **#491**: fix: verify the Linux release download without gh, and fall back when gh is not logged in — closes #488 *(held: champion merge-risk hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
 - **#249**: Opt in to selected Z.ai shared-pool seats and show sub-1% quota usage *(curated)* *(held)*
+- **#486**: Count each Claude response once in the transcript importer: lines that share a message.id are summed *(curated)*
 - **#487**: Stop debug.log losing lines when the app and a CLI command log at the same time *(curated)*
 - **#488**: Verify the Linux release download without gh, and fall back when gh is not logged in *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#460**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing *(architect)*
+_None._
 
 ## Epics
 
@@ -80,12 +82,12 @@ _None._
 | Operator merge-risk holds | 1 |
 | Very important | 0 |
 | Important | 1 |
-| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 1 |
+| Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 1 |
+| In Progress (`loom:building`) | 2 |
 | Held, no other bucket | 2 |
-| PRs awaiting review | 0 |
+| PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 1 |
-| Curated | 3 |
-| Architect / Hermit proposals | 1 |
+| Curated | 4 |
+| Architect / Hermit proposals | 0 |
 | Active epics | 0 |
 <!-- guide:plan-body:end -->
