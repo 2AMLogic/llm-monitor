@@ -48,9 +48,15 @@ safe to re-run for upgrades.
 Binary source (exactly one required):
   --from-release [TAG]   Download the llm-monitor-linux-x64 asset from a
                           GitHub Release (latest if TAG is omitted) and
-                          verify its checksum when the release API publishes
-                          one. The asset is x86_64-only: other architectures
-                          (aarch64/arm64) are refused before any download.
+                          verify its checksum against the digest the release
+                          publishes; a mismatch stops the install. The
+                          metadata comes from the 'gh' CLI when that works,
+                          otherwise from the public GitHub API via curl (no
+                          gh login needed); needs jq. Unreachable metadata
+                          or a release without a digest installs with a
+                          warning. The asset is x86_64-only: other
+                          architectures (aarch64/arm64) are refused before
+                          any download.
   --from-source           Build inside the swift:6.1 Docker image (SQLite
                           headers preinstalled) as the invoking user, with
                           --static-swift-stdlib (requires docker, no local
@@ -165,43 +171,93 @@ require_x64_for_release() {
 }
 
 acquire_from_release() {
-    local api_path resolved_tag digest
+    local api_path api_url resolved_tag digest release_json metadata_source
+    local http_status="" curl_status=0 metadata_reason url
     require_x64_for_release "${LLM_MONITOR_INSTALL_MACHINE:-$(uname -m)}"
+    command -v jq >/dev/null 2>&1 \
+        || fail "--from-release needs 'jq' to read the release metadata — install the jq package, or use --from-source/--binary instead."
     if [[ -n "$RELEASE_TAG" ]]; then
         api_path="repos/$REPO/releases/tags/$RELEASE_TAG"
     else
         api_path="repos/$REPO/releases/latest"
     fi
+    api_url="https://api.github.com/$api_path"
 
+    # The metadata (tag + asset digest) comes from 'gh api' when that works
+    # and otherwise from the public GitHub API with curl: the repository is
+    # public, so no gh login is needed. -L follows the 301 the API answers
+    # for a moved repository path. The asset is then downloaded from the
+    # release the metadata named, so the digest and the bytes describe the
+    # same release even if a new one is published in between.
+    release_json="" metadata_source=""
     if command -v gh >/dev/null 2>&1; then
         log "Fetching release metadata via 'gh api $api_path'..."
-        local release_json
-        release_json="$(gh api "$api_path" 2>/dev/null)" \
-            || fail "Could not fetch release metadata for '$api_path'. Check network/gh auth, or use --from-source/--binary instead."
-        resolved_tag="$(printf '%s' "$release_json" | jq -r '.tag_name // empty')"
-        [[ -n "$resolved_tag" ]] || fail "No release found for '$api_path'."
-        digest="$(printf '%s' "$release_json" | jq -r --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .digest // empty')"
-
-        log "Downloading $ASSET_NAME from release $resolved_tag..."
-        gh release download "$resolved_tag" --repo "$REPO" --pattern "$ASSET_NAME" --dir "$STAGE_DIR" --clobber \
-            || fail "Download failed for release '$resolved_tag' asset '$ASSET_NAME'."
-        mv "$STAGE_DIR/$ASSET_NAME" "$STAGE_BIN"
-
-        if [[ -n "$digest" ]]; then
-            verify_digest "$STAGE_BIN" "$digest"
+        if release_json="$(gh api "$api_path")"; then
+            metadata_source="gh"
         else
-            warn "Release asset has no published checksum digest — skipping checksum verification."
+            # gh's own error (not logged in, no network) is already on stderr.
+            warn "'gh api $api_path' failed — falling back to the public GitHub API via curl."
         fi
+    fi
+    if [[ -z "$metadata_source" ]]; then
+        command -v curl >/dev/null 2>&1 \
+            || fail "Neither a working 'gh' nor 'curl' is available to fetch the release metadata from $api_url."
+        log "Fetching release metadata via curl from $api_url..."
+        # No -f here: the status code is the diagnosis (403 = rate limited).
+        http_status="$(curl -sSL -o "$STAGE_DIR/release.json" -w '%{http_code}' "$api_url")" && curl_status=0 || curl_status=$?
+        # A failed transfer reports 000, which is not an answer.
+        [[ "$curl_status" == 0 ]] || http_status=""
+        if [[ "$http_status" == "200" ]]; then
+            release_json="$(cat "$STAGE_DIR/release.json")"
+            metadata_source="curl"
+        elif [[ "$http_status" == "404" ]]; then
+            fail "No release found at $api_url (the GitHub API answered HTTP 404). Use --from-source/--binary, or name another tag."
+        fi
+    fi
+
+    resolved_tag="" digest=""
+    if [[ -n "$metadata_source" ]]; then
+        resolved_tag="$(printf '%s' "$release_json" | jq -r '.tag_name // empty')" \
+            || fail "Could not read the release metadata for '$api_path' as JSON."
+        [[ -n "$resolved_tag" ]] || fail "No release found at '$api_path'."
+        digest="$(printf '%s' "$release_json" | jq -r --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .digest // empty')" \
+            || fail "Could not read the release metadata for '$api_path' as JSON."
+        log "Release $resolved_tag (metadata via $metadata_source)."
     else
-        local url
-        if [[ -n "$RELEASE_TAG" ]]; then
-            url="https://github.com/$REPO/releases/download/$RELEASE_TAG/$ASSET_NAME"
+        # Unverified, as before: the pinned tag, if any, still names the release.
+        resolved_tag="$RELEASE_TAG"
+        if [[ -n "$http_status" ]]; then
+            metadata_reason="the GitHub API answered HTTP $http_status for $api_url"
         else
-            url="https://github.com/$REPO/releases/latest/download/$ASSET_NAME"
+            metadata_reason="curl exit $curl_status reaching $api_url"
         fi
-        warn "'gh' CLI not found — downloading directly via curl (no checksum verification available this way)."
-        command -v curl >/dev/null 2>&1 || fail "Neither 'gh' nor 'curl' is available to download the release asset."
-        curl -fsSL -o "$STAGE_BIN" "$url" || fail "Download failed: $url"
+        warn "Could not fetch release metadata ($metadata_reason) — downloading without checksum verification."
+    fi
+
+    case "$metadata_source" in
+        gh)
+            log "Downloading $ASSET_NAME from release $resolved_tag..."
+            gh release download "$resolved_tag" --repo "$REPO" --pattern "$ASSET_NAME" --dir "$STAGE_DIR" --clobber \
+                || fail "Download failed for release '$resolved_tag' asset '$ASSET_NAME'."
+            mv "$STAGE_DIR/$ASSET_NAME" "$STAGE_BIN"
+            ;;
+        *)
+            command -v curl >/dev/null 2>&1 \
+                || fail "Neither a working 'gh' nor 'curl' is available to download the release asset."
+            if [[ -n "$resolved_tag" ]]; then
+                url="https://github.com/$REPO/releases/download/$resolved_tag/$ASSET_NAME"
+            else
+                url="https://github.com/$REPO/releases/latest/download/$ASSET_NAME"
+            fi
+            log "Downloading $ASSET_NAME from $url..."
+            curl -fsSL -o "$STAGE_BIN" "$url" || fail "Download failed: $url"
+            ;;
+    esac
+
+    if [[ -n "$digest" ]]; then
+        verify_digest "$STAGE_BIN" "$digest"
+    elif [[ -n "$metadata_source" ]]; then
+        warn "Release asset has no published checksum digest — skipping checksum verification."
     fi
 }
 

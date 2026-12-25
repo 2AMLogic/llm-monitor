@@ -429,6 +429,13 @@ Write this file one sentence per line, indenting continuation lines to the list 
     Used for the Account column and as the tiebreak when usage figures are equal.
   - `Assets/` - App icon (`AppIcon.icns` + 1024px master PNG + `icon-master.source.json` generation recipe)
 - `scripts/build-macos-app.sh` - Build script that compiles and creates the .app bundle (bundles the icon); its opt-in signed mode is under "Build & Install" (#446).
+- `scripts/install-linux.sh` / `scripts/test-install-linux.sh` - One-command install/upgrade of the headless daemon (`--from-release [TAG] | --from-source | --binary PATH`), with an offline test of every path.
+  `--from-release` reads the release metadata with `gh api` when that works and otherwise from the public GitHub API with `curl -sSL` (#488), so a host with no `gh` — or one whose `gh` is installed but not logged in, where the old script stopped — still verifies the asset against the published `sha256:` digest; `jq` is a hard requirement of the flag, checked before any network access.
+  `curl -L` is required: the script's `REPO` is still the pre-rename `rjwalters/llm-monitor`, for which the API answers `301` to `repos/<repo>/releases/…`.
+  The metadata request deliberately omits `-f` and reads `%{http_code}`: `200` is metadata, `404` is "no such release" and stops the install, and anything else (a `403` rate limit, a `5xx`) is a warning that names the status followed by an **unverified** download, as the old no-`gh` path always did; a failed transfer reports `000`, which is not an answer, so that warning names curl's exit code instead.
+  The asset is downloaded from the release the metadata named (the resolved tag, else the pinned tag, else `latest/download`), so the digest and the bytes describe the same release even if a new one is published in between; the download goes through `gh release download` only when `gh api` supplied the metadata, and through `curl` otherwise.
+  Keep the two stubs and the tool allowlist in the test together: the installer runs with a `PATH` of symlinked external programs only (`bash` included), because prepending a stub directory leaves the host's own `gh` and `jq` visible and "no `gh`" / "no `jq`" have to mean absent; the stub `curl` answers the repository path with a `301` unless `-L` is passed, so dropping the flag fails the test.
+  CI installs `jq` before the test: the `swift:6.1` image has neither it nor a compiler (the test then falls back to a `#!/bin/sh` candidate).
 - `scripts/llm-monitor.service` - Sample systemd user unit for Linux headless mode
 - `build/` - Build output (LLMMonitor.app and .zip)
 

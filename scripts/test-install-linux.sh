@@ -5,14 +5,17 @@ trap 'echo "Installer test failed on line $LINENO: $BASH_COMMAND" >&2' ERR
 installer="$(dirname "$0")/install-linux.sh"
 fixture=$(mktemp -d)
 test_home="$fixture/home"
+release_home="$fixture/release-home"
 cleanup() {
-    if [[ -f "$test_home/service.pid" ]]; then
-        pid=$(cat "$test_home/service.pid" 2>/dev/null || true)
-        if [[ -n "${pid:-}" ]]; then
-            kill "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
+    for home in "$test_home" "$release_home"; do
+        if [[ -f "$home/service.pid" ]]; then
+            pid=$(cat "$home/service.pid" 2>/dev/null || true)
+            if [[ -n "${pid:-}" ]]; then
+                kill "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+            fi
         fi
-    fi
+    done
     rm -rf "$fixture"
 }
 trap cleanup EXIT
@@ -155,15 +158,19 @@ running_exe_id() {
     stat -Lc '%d:%i' "/proc/$pid/exe"
 }
 
+# PATH the installer runs with; the --from-release checks below replace it
+# with one that really lacks gh, jq and curl.
+installer_path="$fixture/stubs:$PATH"
+
 run_install() {
-    HOME="$test_home" PATH="$fixture/stubs:$PATH" bash "$installer" --binary "$fixture/candidate" > "$fixture/output" 2>&1 || {
+    HOME="$test_home" PATH="$installer_path" bash "$installer" --binary "$fixture/candidate" > "$fixture/output" 2>&1 || {
         cat "$fixture/output" >&2
         return 1
     }
 }
 
 run_install_expect_fail() {
-    if HOME="$test_home" PATH="$fixture/stubs:$PATH" bash "$installer" --binary "$fixture/candidate" "$@" > "$fixture/output" 2>&1; then
+    if HOME="$test_home" PATH="$installer_path" bash "$installer" --binary "$fixture/candidate" "$@" > "$fixture/output" 2>&1; then
         echo "Expected installer to fail, but it succeeded:" >&2
         cat "$fixture/output" >&2
         exit 1
@@ -300,3 +307,259 @@ run_install
 grep -Fq "Data directory conflict at $legacy" "$fixture/output"
 test "$(readlink "$legacy")" = storage
 test "$(cat "$data/marker")" = marker
+
+# --- --from-release, offline --------------------------------------------------
+#
+# Stub gh and curl answer from files under $HOME, and the installer runs with
+# a PATH holding only the external programs it uses: prepending a stub
+# directory would leave the host's own gh and jq visible, and "no gh" / "no
+# jq" have to mean absent. LLM_MONITOR_INSTALL_MACHINE lets this run anywhere.
+command -v jq >/dev/null 2>&1 || { echo "test-install-linux.sh needs jq to exercise --from-release" >&2; exit 1; }
+
+stubs="$fixture/stubs"
+release_gh_stub="$fixture/release-gh-stub"
+release_curl_stub="$fixture/release-curl-stub"
+release_tools="$fixture/release-tools"
+release_jq="$fixture/release-jq"
+release_asset="$release_home/asset"
+release_bin="$release_home/.local/bin/llm-monitor"
+release_output="$fixture/release-output"
+asset_name=llm-monitor-linux-x64
+repo=$(sed -n 's/^REPO="\(.*\)"$/\1/p' "$installer")
+mkdir -p "$release_home" "$release_gh_stub" "$release_curl_stub" "$release_tools" "$release_jq"
+
+cat > "$release_gh_stub/gh" <<'STUB'
+#!/bin/sh
+# Offline stand-in for the GitHub CLI; every call is logged to $HOME/gh.log.
+# $HOME/gh-down makes 'gh api' fail, as it does when nobody is logged in.
+case "$1 ${2:-}" in
+    "api repos/"*)
+        echo "$*" >> "$HOME/gh.log"
+        if [ -f "$HOME/gh-down" ]; then
+            echo "gh: not logged in (stub)" >&2
+            exit 1
+        fi
+        cat "$HOME/api.json"
+        ;;
+    "release download")
+        echo "$*" >> "$HOME/gh.log"
+        [ ! -f "$HOME/download-down" ] || exit 1
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --dir) dir=$2 ;;
+                --pattern) pattern=$2 ;;
+            esac
+            shift
+        done
+        cp "$HOME/asset" "$dir/$pattern"
+        ;;
+    *)
+        echo "Unexpected gh call: $*" >&2
+        exit 99
+        ;;
+esac
+STUB
+
+cat > "$release_curl_stub/curl" <<'STUB'
+#!/bin/sh
+# Offline stand-in for curl; every URL is logged to $HOME/curl.log. A GitHub
+# API request is answered from $HOME/api.json with the status in
+# $HOME/api-status (200 unless set), and fails like a dead network when
+# $HOME/api-down exists (curl's own exit 7 and a 000 status). $HOME/api-redirect
+# makes it a 301 with an empty body unless -L is passed, as the real API
+# answers a moved repository path. A release download serves $HOME/asset,
+# failing with curl's HTTP-error exit when $HOME/download-down exists.
+out=/dev/null write_out=0 follow=0 url= status=200 exit_code=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) out=$2; shift ;;
+        -w) write_out=1; shift ;;
+        -*)
+            opts=${1#-}
+            while [ -n "$opts" ]; do
+                case "$opts" in
+                    f*|s*|S*) ;;
+                    L*) follow=1 ;;
+                    *) echo "curl stub: unsupported option -$opts" >&2; exit 99 ;;
+                esac
+                opts=${opts#?}
+            done
+            ;;
+        *) url=$1 ;;
+    esac
+    shift
+done
+echo "$url" >> "$HOME/curl.log"
+case "$url" in
+    https://api.github.com/*)
+        if [ -f "$HOME/api-down" ]; then
+            status=000 exit_code=7
+        elif [ -f "$HOME/api-redirect" ] && [ "$follow" = 0 ]; then
+            status=301
+            : > "$out"
+        else
+            [ ! -f "$HOME/api-status" ] || status=$(cat "$HOME/api-status")
+            cat "$HOME/api.json" > "$out"
+        fi
+        ;;
+    https://github.com/*/releases/*/*)
+        [ ! -f "$HOME/download-down" ] || exit 22
+        cp "$HOME/asset" "$out"
+        ;;
+    *)
+        echo "curl stub: unexpected URL $url" >&2
+        exit 99
+        ;;
+esac
+if [ "$write_out" = 1 ]; then printf '%s' "$status"; fi
+exit "$exit_code"
+STUB
+chmod +x "$release_gh_stub/gh" "$release_curl_stub/curl"
+
+# Only what install-linux.sh runs besides gh, jq and curl, so those three are
+# absent unless a scenario's PATH adds a stub or the real jq.
+for tool in awk bash cat chmod cmp cp dirname grep head install ldd mkdir mktemp mv readlink rm sed sha256sum sleep stat touch uname whoami; do
+    tool_path=$(command -v "$tool") || { echo "test-install-linux.sh needs '$tool' on PATH" >&2; exit 1; }
+    ln -s "$tool_path" "$release_tools/$tool"
+done
+ln -s "$(command -v jq)" "$release_jq/jq"
+
+path_no_gh="$release_curl_stub:$stubs:$release_tools:$release_jq"
+path_gh="$release_gh_stub:$release_curl_stub:$stubs:$release_tools:$release_jq"
+
+run_release_install() {
+    HOME="$release_home" PATH="$installer_path" LLM_MONITOR_INSTALL_MACHINE=x86_64 \
+        bash "$installer" --from-release "$@" > "$release_output" 2>&1 || {
+        cat "$release_output" >&2
+        return 1
+    }
+}
+
+run_release_install_expect_fail() {
+    if HOME="$release_home" PATH="$installer_path" LLM_MONITOR_INSTALL_MACHINE=x86_64 \
+        bash "$installer" --from-release "$@" > "$release_output" 2>&1; then
+        echo "Expected the release install to fail, but it succeeded:" >&2
+        cat "$release_output" >&2
+        exit 1
+    fi
+}
+
+expect_unverified() {
+    if grep -Fq 'Checksum verified' "$release_output"; then
+        echo 'An unverified install logged "Checksum verified":' >&2
+        cat "$release_output" >&2
+        exit 1
+    fi
+}
+
+set_release_metadata() {
+    # $1 is the asset's JSON digest ('"sha256:…"' or null); $2 is the tag.
+    cat > "$release_home/api.json" <<JSON
+{"tag_name": "$2", "assets": [{"name": "$asset_name", "digest": $1}]}
+JSON
+}
+
+build_candidate "release-build"
+cp "$fixture/candidate" "$release_asset"
+cp "$release_asset" "$fixture/release-good"
+good_digest="\"sha256:$(sha256sum "$release_asset" | awk '{print $1}')\""
+touch "$release_home/api-redirect"
+
+# No gh: the public API supplies the tag and the digest (the request follows
+# the redirect), and the asset comes from the release the metadata named.
+set_release_metadata "$good_digest" v2.1.0
+installer_path="$path_no_gh"
+run_release_install
+grep -Fq 'Checksum verified' "$release_output"
+cmp "$release_asset" "$release_bin"
+test ! -e "$release_home/gh.log"
+grep -Fxq "https://api.github.com/repos/$repo/releases/latest" "$release_home/curl.log"
+grep -Fxq "https://github.com/$repo/releases/download/v2.1.0/$asset_name" "$release_home/curl.log"
+
+# No gh, wrong bytes: stop before installing anything.
+build_candidate "release-build-tampered"
+cp "$fixture/candidate" "$release_asset"
+run_release_install_expect_fail
+grep -Fq 'Checksum mismatch' "$release_output"
+expect_unverified
+cmp "$fixture/release-good" "$release_bin"
+cp "$fixture/release-good" "$release_asset"
+
+# gh present but failing: curl supplies the metadata and the download, verified.
+touch "$release_home/gh-down"
+installer_path="$path_gh"
+: > "$release_home/curl.log"
+run_release_install
+grep -Fq 'Checksum verified' "$release_output"
+grep -Fq 'falling back' "$release_output"
+grep -Fxq "api repos/$repo/releases/latest" "$release_home/gh.log"
+grep -Fxq "https://api.github.com/repos/$repo/releases/latest" "$release_home/curl.log"
+cmp "$release_asset" "$release_bin"
+
+# gh working: metadata and download both go through it, still verified.
+rm "$release_home/gh-down"
+: > "$release_home/gh.log"
+: > "$release_home/curl.log"
+run_release_install
+grep -Fq 'Checksum verified' "$release_output"
+grep -Fxq "api repos/$repo/releases/latest" "$release_home/gh.log"
+grep -Eq "^release download v2\.1\.0 --repo $repo --pattern $asset_name --dir .+ --clobber$" "$release_home/gh.log"
+test ! -s "$release_home/curl.log"
+
+# A pinned tag names that tag on both paths.
+run_release_install v2.1.0
+grep -Fxq "api repos/$repo/releases/tags/v2.1.0" "$release_home/gh.log"
+grep -Eq '^release download v2\.1\.0 ' "$release_home/gh.log"
+touch "$release_home/gh-down"
+run_release_install v2.1.0
+grep -Fxq "https://api.github.com/repos/$repo/releases/tags/v2.1.0" "$release_home/curl.log"
+
+# A release without a digest warns and installs, as before.
+set_release_metadata null v2.1.0
+installer_path="$path_no_gh"
+run_release_install
+expect_unverified
+grep -Fq 'no published checksum digest' "$release_output"
+
+# An API that refuses (rate limited) or cannot be reached: warn with the
+# reason, still download, and never claim a verification.
+echo 403 > "$release_home/api-status"
+: > "$release_home/curl.log"
+run_release_install
+expect_unverified
+grep -Fq 'HTTP 403' "$release_output"
+grep -Fq 'without checksum verification' "$release_output"
+grep -Fxq "https://github.com/$repo/releases/latest/download/$asset_name" "$release_home/curl.log"
+rm "$release_home/api-status"
+touch "$release_home/api-down"
+: > "$release_home/curl.log"
+run_release_install
+expect_unverified
+grep -Fq 'curl exit 7' "$release_output"
+if grep -Fq 'HTTP 000' "$release_output"; then
+    echo 'A failed transfer was reported as an HTTP answer:' >&2
+    cat "$release_output" >&2
+    exit 1
+fi
+run_release_install v2.1.0
+grep -Fxq "https://github.com/$repo/releases/download/v2.1.0/$asset_name" "$release_home/curl.log"
+
+# An unknown release stops rather than downloading something unverified.
+rm "$release_home/api-down"
+echo 404 > "$release_home/api-status"
+run_release_install_expect_fail
+grep -Fq 'No release found' "$release_output"
+
+# No jq: stop before any network access, whichever tools are present.
+rm "$release_home/api-status"
+: > "$release_home/curl.log"
+: > "$release_home/gh.log"
+installer_path="$release_curl_stub:$stubs:$release_tools"
+run_release_install_expect_fail
+grep -Fq "needs 'jq'" "$release_output"
+test ! -s "$release_home/curl.log"
+installer_path="$release_gh_stub:$release_curl_stub:$stubs:$release_tools"
+run_release_install_expect_fail v2.1.0
+grep -Fq "needs 'jq'" "$release_output"
+test ! -s "$release_home/curl.log"
+test ! -s "$release_home/gh.log"
