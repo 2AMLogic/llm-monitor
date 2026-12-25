@@ -12,6 +12,11 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #485**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip
+- **Issue #460** (closed): Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing
+
 ### 2026-12-24
 
 - **PR #484**: build: add opt-in Developer ID signing and notarization to build-macos-app.sh
@@ -236,8 +241,4 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 - **PR #268**: ci: move build-macos runner from macos-14 to macos-15
 - **Issue #267** (closed): CI: move macos-14 runner pins to macos-15 before the 2026-11-02 image retirement
-
-### 2026-10-25
-
-- **Issue #265** (closed): syncClaudeTokenFiles rewrites accounts.env, fighting external managers (claudeauth)
 
