@@ -14,6 +14,10 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ### 2026-12-25
 
+- **PR #494**: fix: keep every debug.log line when the app and a CLI command log at once
+- **PR #492**: docs: refresh the roadmap for the December merges and today's tracker
+- **Issue #487** (closed): Stop debug.log losing lines when the app and a CLI command log at the same time
+- **Issue #489** (closed): Refresh docs/ROADMAP.md: five of six Next items are merged and the CodeQL hold list is out of date
 - **PR #485**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip
 - **Issue #460** (closed): Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing
 
