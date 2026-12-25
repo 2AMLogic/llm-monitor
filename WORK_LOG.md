@@ -14,6 +14,8 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ### 2026-12-25
 
+- **PR #498**: fix: count each Claude response once in the transcript importer (#486)
+- **Issue #486** (closed): Count each Claude response once in the transcript importer: lines that share a message.id are summed
 - **PR #494**: fix: keep every debug.log line when the app and a CLI command log at once
 - **PR #492**: docs: refresh the roadmap for the December merges and today's tracker
 - **Issue #487** (closed): Stop debug.log losing lines when the app and a CLI command log at the same time
