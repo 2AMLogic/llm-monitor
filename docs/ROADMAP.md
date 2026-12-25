@@ -16,14 +16,13 @@ Status as of 2026-12-05, `main` @ `00e6a76`.
 
 Release state: the next release to publish is **2.3.0** (operator ruling
 2026-12-22, #457). **2.2.0** was prepared on `main` on 2026-11-14
-(`UsageStore.swift` reads `static let current = "2.2.0"`,
-`scripts/build-macos-app.sh` carries `2.2.0`, and `CHANGELOG.md` has
-`## [2.2.0] - 2026-11-14`) and will not be published under that number: Update
-Now (#323, on `main` since 2026-12-07) offers only a strictly newer release,
-and every build that has it reports 2.2.0, so a release tagged `v2.2.0` would
-be offered to none of them. The version strings stay at 2.2.0 until the
-attended release step changes them. The latest tag and published GitHub
-release are still **v2.1.0** (2026-09-26).
+(`UsageStore.swift` reads `static let current = "2.2.0"`, and
+`CHANGELOG.md` has `## [2.2.0] - 2026-11-14`) and will not be published under
+that number: Update Now (#323, on `main` since 2026-12-07) offers only a
+strictly newer release, and every build that has it reports 2.2.0, so a
+release tagged `v2.2.0` would be offered to none of them. The version string
+stays at 2.2.0 until the attended release step changes it. The latest tag and
+published GitHub release are still **v2.1.0** (2026-09-26).
 
 Done and on `main`:
 
@@ -135,7 +134,11 @@ an attended maintainer step.
   prep PR beforehand, because a build made between a bump and the publish
   would report 2.3.0 and not be offered the release. Tagging and publishing
   requires a maintainer and triggers `publish-linux-release-asset` to attach
-  `llm-monitor-linux-x64`.
+  `llm-monitor-linux-x64`. The step is `/repo:release`, whose seams for this
+  repository live in `.repo/release-policy.md` (#460): they build
+  `LLMMonitor.zip` from the tagged commit before the tag is pushed, publish
+  with it attached, and `scripts/check-release.sh` then confirms the
+  published release the way Update Now reads it.
 - **CodeQL gate holds on open feature PRs** (PRs #321, #334, #340, #352, #356,
   #393 — all open with `loom:ci-failure` and `loom:operator`). The repo ruling
   (#341, closed) makes GitHub's default-setup CodeQL check advisory for
