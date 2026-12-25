@@ -1472,8 +1472,11 @@ host carry a large share of the real spend. Override the root with
 `--root <dir>`, `$CLAUDE_CONFIG_DIR` (Claude Code's own variable), or
 `$LLM_MONITOR_TRANSCRIPT_ROOT`.
 
-**What it stores.** Per message: uuid, timestamp, model name and the four
-token counters. **Never the message content.** Transcripts contain user data
+**What it stores.** Per response: uuid, message id, timestamp, model name and
+the four token counters. Claude Code writes one response as several transcript
+lines that each repeat its usage, so responses are counted once per
+`message.id` (the largest value of each counter), and per line `uuid` only when
+a line has no id. **Never the message content.** Transcripts contain user data
 and file contents; the importer decodes only counters, so nothing else can
 reach the database or `debug.log`.
 
@@ -1487,9 +1490,21 @@ unstamped file once within the normal budget to establish its source identity.
 A user-only or empty transcript also gets a stamp, so a
 budgeted run can advance past it to older spend. Each run opens at most 2000 files,
 newest first, and reports how many it deferred; re-run (or pass `--all`) to
-drain a backlog. Imports are idempotent — `token_usage.message_uuid` is
-UNIQUE, so re-importing a file that grew by one record inserts exactly that
-one record.
+drain a backlog. Imports are idempotent — a response is one row however often
+it is read: a file that grew by another block of the same response, or a
+resumed session that replays it in another file, updates that row.
+
+**Upgrading from per-line counting.** Earlier versions added a response once
+per line, which roughly doubled token totals. After the upgrade every
+transcript is read once more, within the same per-run budget, and its rows are
+folded, so **token totals drop**. Rows whose transcript has since been deleted
+are kept and stay counted per line. Calibration days record which rule they
+were summed under: the step-change alert compares per-line days only with
+per-line days and corrected days only with corrected days, and skips days that
+still mix the two. It is therefore quiet until enough corrected days exist,
+and a real step that coincides with the upgrade is not reported. Stored
+calibration days older than the recompute window keep their old values, so
+their tokens per point run about twice as high as later ones.
 
 **Attribution is deliberately absent.** `inferred_account_id` is left NULL.
 Transcripts carry no account identity at all, and the pre-v2.0 importer's

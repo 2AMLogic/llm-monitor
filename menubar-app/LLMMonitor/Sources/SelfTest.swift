@@ -188,6 +188,10 @@ enum SelfTest {
         ("UnattributedTokenDataFallsBackToHostTotal", { testUnattributedTokenDataFallsBackToHostTotal() }),
         ("TranscriptSchemaMatchesLegacyShape", { testTranscriptSchemaMatchesLegacyShape() }),
         ("TranscriptSchemaPreservesLegacyRows", { testTranscriptSchemaPreservesLegacyRows() }),
+        ("TranscriptImportCountsEachResponseOnce", { testTranscriptImportCountsEachResponseOnce() }),
+        ("TranscriptImportFoldsAcrossImportsAndFiles", { testTranscriptImportFoldsAcrossImportsAndFiles() }),
+        ("TranscriptImportRecountsPerLineRows", { testTranscriptImportRecountsPerLineRows() }),
+        ("CalibrationAlertIgnoresCountingRuleChange", { testCalibrationAlertIgnoresCountingRuleChange() }),
         ("TranscriptImportOverFixtureTree", { testTranscriptImportOverFixtureTree() }),
         ("TranscriptImportIsIncrementalAndIdempotent", { testTranscriptImportIsIncrementalAndIdempotent() }),
         ("TranscriptImportDistinguishesSources", { testTranscriptImportDistinguishesSources() }),
@@ -12657,8 +12661,8 @@ enum SelfTest {
                 expectEqual(orderedColumns(db, "token_sessions"),
                             legacyTokenSessionColumns + ["parent_session_id"],
                             "token_sessions keeps the legacy column order, plus parent_session_id")
-                expectEqual(orderedColumns(db, "token_usage"), legacyTokenUsageColumns,
-                            "token_usage matches the legacy column list exactly")
+                expectEqual(orderedColumns(db, "token_usage"), legacyTokenUsageColumns + ["message_id"],
+                            "token_usage keeps the legacy column order, plus message_id")
 
                 // The UNIQUE constraint on message_uuid *is* the idempotency
                 // key — a schema that dropped it would let re-imports double
@@ -12723,8 +12727,8 @@ enum SelfTest {
                 expectEqual(try db.scalar(
                     "SELECT message_uuid FROM token_usage WHERE session_id = 'legacy-sess'"
                 ) as? String, "legacy-uuid", "legacy message rows keep their idempotency key")
-                expectEqual(orderedColumns(db, "token_usage"), legacyTokenUsageColumns,
-                            "migration does not reshape a legacy token_usage table")
+                expectEqual(orderedColumns(db, "token_usage"), legacyTokenUsageColumns + ["message_id"],
+                            "migration only appends to a legacy token_usage table")
                 expectEqual(orderedColumns(db, "token_sessions"),
                             legacyTokenSessionColumns + ["parent_session_id"],
                             "migration only appends to a legacy token_sessions table")
@@ -12754,19 +12758,231 @@ enum SelfTest {
         cacheCreation: Int = 2,
         cacheRead: Int = 1,
         isSidechain: Bool = false,
-        model: String = "claude-sonnet-5"
+        model: String = "claude-sonnet-5",
+        messageId: String? = nil
     ) -> String {
-        """
+        // nil: an id of this line's own. "": no `message.id` at all.
+        let id = messageId ?? "msg_\(uuid)"
+        let idMember = id.isEmpty ? "" : "\"id\":\"\(id)\","
+        return """
         {"type":"assistant","uuid":"\(uuid)","timestamp":"\(timestamp)",\
         "sessionId":"\(sessionId)","isSidechain":\(isSidechain),\
         "cwd":"/home/fixture/project","gitBranch":"main","version":"2.0.0",\
-        "message":{"id":"msg_\(uuid)","role":"assistant","model":"\(model)",\
+        "message":{\(idMember)"role":"assistant","model":"\(model)",\
         "content":[{"type":"text","text":"\(transcriptContentMarker)"}],\
         "usage":{"input_tokens":\(input),"output_tokens":\(output),\
         "cache_creation_input_tokens":\(cacheCreation),"cache_read_input_tokens":\(cacheRead),\
         "service_tier":"standard","cache_creation":{"ephemeral_5m_input_tokens":\(cacheCreation),\
         "ephemeral_1h_input_tokens":0},"server_tool_use":{"web_search_requests":0}}}}
         """
+    }
+
+    // MARK: One row per response (#486)
+
+    /// One line of the response `id`: its own `uuid`, the shared `message.id`.
+    private static func responseLine(
+        _ uuid: String, _ id: String, output: Int = 5, second: Int = 1, session: String = "s"
+    ) -> String {
+        assistantLine(uuid: uuid, timestamp: "2026-09-17T10:00:0\(second).000Z",
+                      sessionId: session, output: output, messageId: id)
+    }
+
+    private static func tokenTotals(_ db: Connection) throws -> [Int64] {
+        for row in try db.prepare("""
+            SELECT COUNT(*), IFNULL(SUM(input_tokens), 0), IFNULL(SUM(output_tokens), 0),
+                   IFNULL(SUM(cache_creation_tokens), 0), IFNULL(SUM(cache_read_tokens), 0)
+            FROM token_usage
+            """) {
+            return row.map { $0 as? Int64 ?? -1 }
+        }
+        return []
+    }
+
+    private static func testTranscriptImportCountsEachResponseOnce() {
+        withSelfTestTempDir("token-response") { dir in
+            do {
+                let root = dir.appendingPathComponent("projects")
+                let file = root.appendingPathComponent("p/s.jsonl")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                try writeTranscript(file, lines: [
+                    // Three content blocks of one response.
+                    responseLine("a1", "m1"), responseLine("a2", "m1"), responseLine("a3", "m1"),
+                    // Growing output: the final value counts.
+                    responseLine("b1", "m2", output: 1), responseLine("b2", "m2", output: 40),
+                    // Two responses with identical counters stay two.
+                    responseLine("c1", "m3"), responseLine("d1", "m4"),
+                    // No `message.id`: keyed on the uuid, as before.
+                    responseLine("e1", ""), responseLine("e2", ""), responseLine("e2", ""),
+                ], modified: Date().addingTimeInterval(-60))
+
+                let stats = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                let db = try openDatabase(dbPath)
+                expectEqual(stats.messagesImported, 6, "m1, m2, m3, m4 and two id-less lines")
+                expectEqual(try tokenTotals(db), [6, 60, 65, 12, 6],
+                            "each response counts once, at its final counters")
+                expectEqual(try db.scalar("SELECT message_count FROM token_sessions") as? Int64, 6,
+                            "session totals count responses too")
+                expectEqual(try db.scalar("SELECT total_output_tokens FROM token_sessions") as? Int64, 65,
+                            "session output total counts each response once")
+            } catch {
+                checks += 1
+                failures.append("per-response import test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testTranscriptImportFoldsAcrossImportsAndFiles() {
+        withSelfTestTempDir("token-response-later") { dir in
+            do {
+                let root = dir.appendingPathComponent("projects")
+                let file = root.appendingPathComponent("p/s.jsonl")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let start = Date().addingTimeInterval(-600)
+
+                try writeTranscript(file, lines: [responseLine("a1", "m1", output: 2)], modified: start)
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                try writeTranscript(
+                    file, lines: [responseLine("a1", "m1", output: 2), responseLine("a2", "m1", output: 30)],
+                    modified: start.addingTimeInterval(60))
+                let grown = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                let db = try openDatabase(dbPath)
+                expectEqual(grown.messagesImported, 0, "a later block adds no message")
+                expectEqual(try tokenTotals(db), [1, 10, 30, 2, 1],
+                            "the grown file leaves one row with the final counters")
+
+                // A resumed session replays the message, under the same uuid
+                // and under a new one, with stale counters.
+                try writeTranscript(
+                    root.appendingPathComponent("p/resumed.jsonl"),
+                    lines: [responseLine("a1", "m1", output: 2, session: "resumed"),
+                            responseLine("r1", "m1", output: 2, session: "resumed")],
+                    modified: start.addingTimeInterval(120))
+                let replay = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                expectEqual(replay.filesRead, 1, "only the new file is read")
+                expectEqual(try tokenTotals(db), [1, 10, 30, 2, 1],
+                            "the same message in two files is counted once")
+            } catch {
+                checks += 1
+                failures.append("cross-import response test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testTranscriptImportRecountsPerLineRows() {
+        withSelfTestTempDir("token-recount") { dir in
+            do {
+                let root = dir.appendingPathComponent("projects")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let start = Date().addingTimeInterval(-600)
+                try writeTranscript(
+                    root.appendingPathComponent("p/s1.jsonl"),
+                    lines: [responseLine("a1", "m1", session: "s1"), responseLine("a2", "m1", session: "s1"),
+                            responseLine("a3", "m1", session: "s1"), responseLine("n1", "", session: "s1")],
+                    modified: start)
+                try writeTranscript(
+                    root.appendingPathComponent("p/s2.jsonl"),
+                    lines: [responseLine("b1", "m2", session: "s2"), responseLine("b2", "m2", session: "s2")],
+                    modified: start.addingTimeInterval(60))
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+
+                // Put the database back the way the per-line importer left it:
+                // one row per line, stamps already covering both files, plus a
+                // row whose transcript has since been deleted.
+                let db = try openDatabase(dbPath)
+                try db.run("DELETE FROM token_usage")
+                for (session, uuid) in [("s1", "a1"), ("s1", "a2"), ("s1", "a3"), ("s1", "n1"),
+                                        ("s2", "b1"), ("s2", "b2"), ("s1", "gone1"), ("s1", "gone2")] {
+                    try db.run("""
+                        INSERT INTO token_usage (session_id, timestamp, model, input_tokens, output_tokens,
+                            cache_creation_tokens, cache_read_tokens, message_uuid)
+                        VALUES (?, '2026-09-17T10:00:01.000Z', 'claude-sonnet-5', 10, 5, 2, 1, ?)
+                        """, session, uuid)
+                }
+                try db.run("UPDATE transcript_import_stamps SET counting = 0")
+
+                let first = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual([first.filesRead, first.filesDeferred], [1, 1], "the re-read honors the budget")
+                expectEqual(try tokenTotals(db)[0], 7, "only the newest file is folded so far")
+                let second = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual([second.filesRead, second.filesDeferred], [1, 0], "the next run drains it")
+                expectEqual(first.messagesImported + second.messagesImported, 0,
+                            "folding old rows imports nothing new")
+                expectEqual(try tokenTotals(db), [5, 50, 25, 10, 5],
+                            "m1, m2 and n1 once each, plus the two rows with no transcript")
+                expectEqual(try db.scalar(
+                    "SELECT COUNT(*) FROM token_usage WHERE message_uuid LIKE 'gone%' AND message_id IS NULL"
+                ) as? Int64, 2, "rows whose transcript is gone are kept as they were")
+                let third = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                expectEqual(third.filesRead, 0, "the re-read happens once")
+            } catch {
+                checks += 1
+                failures.append("per-line recount test threw: \(error)")
+            }
+        }
+    }
+
+    /// Older days stored under the per-line rule (2000 tokens/point) followed
+    /// by recounted days (1000) for a constant workload must not alert.
+    private static func testCalibrationAlertIgnoresCountingRuleChange() {
+        withSelfTestTempDir("calibration-counting") { dir in
+            do {
+                let fixture = try calibrationFixture(dir, accounts: 1)
+                let days = calibrationDays(from: "2026-09-01", count: 28)
+                for day in days[0..<14] {
+                    try fixture.db.run("""
+                        INSERT INTO quota_calibration_daily (day, scope, points_consumed, accounts_reporting,
+                            points_per_account, raw_tokens_per_point, weights_version, computed_at)
+                        VALUES (?, 'pool', 10, 1, 10, 2000, 'test', '')
+                        """, day)
+                }
+                try fixture.db.run("""
+                    INSERT INTO token_sessions (session_id, first_message_ts)
+                    VALUES ('s', '2026-09-15T00:00:00Z')
+                    """)
+                for day in days[14...] {
+                    for (second, weekly) in [(3_600, 0.0), (7_200, 10.0)] {
+                        try insertUsageRow(fixture.db, account: "acct-0",
+                                           at: calibrationISO(day: day, secondsIntoDay: second), weekly: weekly)
+                    }
+                    try fixture.db.run("""
+                        INSERT INTO token_usage (session_id, timestamp, model, input_tokens, message_uuid, message_id)
+                        VALUES ('s', ?, 'claude-sonnet-5', 10000, ?, ?)
+                        """, calibrationISO(day: day, secondsIntoDay: 5_000), "u-\(day)", "m-\(day)")
+                }
+                let now = UsageRecord.parseISO("2026-09-28T12:00:00Z") ?? Date()
+                func series() throws -> [QuotaCalibration.DailyRow] {
+                    try QuotaCalibration.recompute(dbPath: fixture.path, days: 14, now: now)
+                    return try QuotaCalibration.loadSeries(
+                        dbPath: fixture.path, days: 30, scope: .pool, now: now)
+                }
+
+                let rows = try series()
+                expectEqual(rows.map(\.tokenCounting),
+                            Array(repeating: .perLine, count: 14) + Array(repeating: .perMessage, count: 14),
+                            "stored rows from before the upgrade read back as per-line")
+                expectEqual(rows.last?.rawTokensPerPoint, 1000.0, "constant recounted workload")
+                expectEqual(QuotaCalibration.evaluateStepChangeAlerts(poolRows: rows).count, 0,
+                            "the upgrade alone raises no alert")
+                // Negative control: the same ratios under one rule do alert.
+                let sameRule = rows.map { row -> QuotaCalibration.DailyRow in
+                    var copy = row
+                    copy.tokenCounting = .perMessage
+                    return copy
+                }
+                expectEqual(QuotaCalibration.evaluateStepChangeAlerts(poolRows: sameRule).count, 1,
+                            "the fixture's drop is large enough to alert")
+
+                // A day still holding a per-line row beside recounted ones.
+                try fixture.db.run("""
+                    INSERT INTO token_usage (session_id, timestamp, model, input_tokens, message_uuid)
+                    VALUES ('s', ?, 'claude-sonnet-5', 1, 'old')
+                    """, calibrationISO(day: days[27], secondsIntoDay: 5_001))
+                expectEqual(try series().last?.tokenCounting, .mixed, "a partly drained day is mixed")
+            } catch {
+                checks += 1
+                failures.append("counting-rule alert test threw: \(error)")
+            }
+        }
     }
 
     /// A user turn — no `message.usage`, and the body is the user's own text.
