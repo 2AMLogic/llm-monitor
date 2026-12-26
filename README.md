@@ -1067,6 +1067,18 @@ systemd user unit, seed accounts — in one idempotent, re-runnable command:
 ./scripts/install-linux.sh --from-release --accounts-env /path/to/accounts.env
 ```
 
+`--from-release` checks the downloaded bytes against the SHA-256 digest GitHub
+publishes for the release asset and refuses to install on a mismatch. It reads
+the release metadata with the `gh` CLI when one is installed and working, and
+otherwise straight from the public GitHub API with `curl`, so neither `gh` nor
+a `gh` login is needed — `jq` is. When the API cannot be reached (an
+unauthenticated rate limit, no network) or the listed Linux asset has no digest,
+the install continues with a warning that names the reason. When you pin a tag,
+the installer stops before downloading if GitHub reports an unknown tag or
+returns metadata for a different tag. It also stops if the metadata omits
+the Linux asset.
+If the asset is still being published, retry once it appears in the release.
+
 Re-running the script upgrades an already-installed daemon in place and
 restarts the unit when the binary changes, even if it has the same version.
 An identical binary skips reinstallation. The installer checks for unresolved
