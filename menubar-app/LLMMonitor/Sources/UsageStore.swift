@@ -788,6 +788,22 @@ class UsageStore: ObservableObject {
         addColumnIfMissing(db, table: "token_sessions",
                            column: "parent_session_id", definition: "TEXT")
 
+        // One `token_usage` row per response, not per transcript line (#486).
+        // NULL marks a row written per line by the old rule; "" one written
+        // for a line that carries no `message.id`. `counting` marks which
+        // rule a file's stamp was written under (0 = read it again), and
+        // `token_counting` which rows a calibration day was computed from
+        // (`QuotaCalibration.TokenCounting`; 0 = per line).
+        addColumnIfMissing(db, table: "token_usage", column: "message_id", definition: "TEXT")
+        try? db.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_token_usage_message_id
+                ON token_usage(message_id) WHERE message_id <> ''
+            """)
+        addColumnIfMissing(db, table: "transcript_import_stamps",
+                           column: "counting", definition: "INTEGER NOT NULL DEFAULT 0")
+        addColumnIfMissing(db, table: "quota_calibration_daily",
+                           column: "token_counting", definition: "INTEGER NOT NULL DEFAULT 0")
+
         // Heal rows whose provider is absent/blank — a database edited by an
         // external tool, or one where an earlier ADD COLUMN raced.
         try? db.run("UPDATE accounts SET provider = ? WHERE provider IS NULL OR TRIM(provider) = ''",

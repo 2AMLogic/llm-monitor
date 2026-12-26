@@ -12,8 +12,21 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-25
+
+- **PR #498**: fix: count each Claude response once in the transcript importer (#486)
+- **Issue #486** (closed): Count each Claude response once in the transcript importer: lines that share a message.id are summed
+- **PR #494**: fix: keep every debug.log line when the app and a CLI command log at once
+- **PR #492**: docs: refresh the roadmap for the December merges and today's tracker
+- **Issue #487** (closed): Stop debug.log losing lines when the app and a CLI command log at the same time
+- **Issue #489** (closed): Refresh docs/ROADMAP.md: five of six Next items are merged and the CodeQL hold list is out of date
+- **PR #485**: Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip
+- **Issue #460** (closed): Put the macOS release steps in .repo/release-policy.md: /repo:release publishes no LLMMonitor.zip, so Update Now would offer nothing
+
 ### 2026-12-24
 
+- **PR #484**: build: add opt-in Developer ID signing and notarization to build-macos-app.sh
+- **Issue #446** (closed): Add an opt-in Developer ID signing and notarization step to build-macos-app.sh so Update Now can install a release
 - **PR #455**: chore: read both bundle version fields from the built executable
 - **Issue #437** (closed): Set both macOS bundle version fields from the built executable
 
@@ -234,8 +247,4 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 - **PR #268**: ci: move build-macos runner from macos-14 to macos-15
 - **Issue #267** (closed): CI: move macos-14 runner pins to macos-15 before the 2026-11-02 image retirement
-
-### 2026-10-25
-
-- **Issue #265** (closed): syncClaudeTokenFiles rewrites accounts.env, fighting external managers (claudeauth)
 

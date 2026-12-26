@@ -33,11 +33,23 @@ import Foundation
 ///   separately (rjwalters/loom#8059); this importer records the key that
 ///   mapping will join on and leaves attribution to a future consumer.
 ///
+/// ## One row per response (#486)
+///
+/// Claude Code writes one assistant response as several lines, one per content
+/// block. Each line has its own `uuid`; all of them share `message.id` and each
+/// repeats the usage of the whole response. `message.id` is therefore the key a
+/// response is counted under, within a file and across imports, keeping the
+/// largest value of each counter. A line without `message.id` is keyed on its
+/// `uuid`. Rows written one per line before this rule have a NULL
+/// `token_usage.message_id` and are folded into one row when their transcript
+/// is read again; rows whose transcript is gone stay as they are.
+///
 /// ## Privacy
 ///
 /// Transcript text is user data and file contents. Nothing here ever reads it
 /// into a persisted or logged value: `TranscriptRecord` decodes **only**
-/// counters, model name, uuid, timestamp and session id — `message.content`
+/// counters, model name, uuid, message id (an opaque identifier), timestamp and
+/// session id — `message.content`
 /// has no representation in the type at all, so there is no path by which a
 /// message body could reach the database or `debug.log`. Log lines carry
 /// counts. Project paths and bare path diagnostics use `redactHomePath(_:)`, free-form
@@ -115,11 +127,11 @@ enum TranscriptImporter {
         /// `token_scan_stamps` rows inserted or updated (#441): files read
         /// successfully that carried no usage-bearing record.
         var usageFreeStampsWritten = 0
-        /// `token_usage` rows actually inserted (the UNIQUE constraint on
-        /// `message_uuid` swallows re-imports, so this is *new* rows only).
+        /// Responses that had no `token_usage` row before this run. A re-read,
+        /// or folding an older per-line row, adds nothing here.
         var messagesImported = 0
-        /// Assistant records carrying `message.usage` that were seen this run,
-        /// whether or not they were new.
+        /// Responses carrying `message.usage` that were seen this run (counted
+        /// once per file, not once per line), whether or not they were new.
         var messagesSeen = 0
 
         /// One-line, identity-free summary for `debug.log` and the CLI.
@@ -296,13 +308,21 @@ enum TranscriptImporter {
 
     // MARK: - Stamps
 
+    /// Stored in `transcript_import_stamps.counting`; 0 is one row per line.
+    private static let countingRule = 1
+
     // Legacy rows contain a project path and basename, but even a single
     // matching candidate could be a replacement for a different nested file.
     // Read each source without a digest once, within the usual file budget.
     // The UUID constraint preserves existing messages during this backfill.
+    //
+    // A stamp written before responses were counted by `message.id` (#486) does
+    // not count either: that file is read once more, newest first and inside
+    // the same budget, so its per-line rows are folded.
     private static func loadStamps(_ db: Connection) throws -> [Data: TimeInterval] {
         var stamps: [Data: TimeInterval] = [:]
-        for row in try db.prepare("SELECT path_digest, modified FROM transcript_import_stamps") {
+        for row in try db.prepare(
+            "SELECT path_digest, modified FROM transcript_import_stamps WHERE counting = \(countingRule)") {
             if let digest = row[0] as? Data, let modified = row[1] as? Double {
                 stamps[digest] = modified
             }
@@ -324,6 +344,7 @@ enum TranscriptImporter {
         let message: Message?
 
         struct Message: Decodable {
+            let id: String?
             let model: String?
             let usage: Usage?
         }
@@ -343,16 +364,29 @@ enum TranscriptImporter {
         }
     }
 
-    /// One usage-bearing assistant record, reduced to the columns
-    /// `token_usage` holds.
+    /// One usage-bearing response, reduced to the columns `token_usage` holds.
     struct MessageRow {
-        let uuid: String
-        let timestamp: String
+        /// `message.id`, or "" for a line that has none.
+        let messageId: String
+        /// Every line of this response in the file, first line first.
+        var uuids: [String]
+        var timestamp: String
         let model: String
-        let inputTokens: Int
-        let outputTokens: Int
-        let cacheCreationTokens: Int
-        let cacheReadTokens: Int
+        var inputTokens: Int
+        var outputTokens: Int
+        var cacheCreationTokens: Int
+        var cacheReadTokens: Int
+
+        /// Folds in another line of the same response: the largest of each
+        /// counter (the final usage) and the earliest timestamp.
+        mutating func merge(_ other: MessageRow) {
+            uuids += other.uuids
+            timestamp = min(timestamp, other.timestamp)
+            inputTokens = max(inputTokens, other.inputTokens)
+            outputTokens = max(outputTokens, other.outputTokens)
+            cacheCreationTokens = max(cacheCreationTokens, other.cacheCreationTokens)
+            cacheReadTokens = max(cacheReadTokens, other.cacheReadTokens)
+        }
     }
 
     struct ParsedFile {
@@ -384,9 +418,7 @@ enum TranscriptImporter {
         let decoder = JSONDecoder()
         var messages: [MessageRow] = []
         var parentSessionId: String?
-        var first: String?
-        var last: String?
-        var totalInput = 0, totalOutput = 0, totalCacheCreation = 0, totalCacheRead = 0
+        var indexByMessageId: [String: Int] = [:]
         var seenUUIDs = Set<String>()
 
         for line in data.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: true) {
@@ -400,9 +432,7 @@ enum TranscriptImporter {
                   let uuid = record.uuid, !uuid.isEmpty,
                   let timestamp = record.timestamp, !timestamp.isEmpty else { continue }
             // A transcript can legitimately repeat a uuid (a resumed session
-            // replays earlier turns); the DB's UNIQUE constraint would ignore
-            // the duplicate anyway, but de-duplicating here keeps the session
-            // totals from double-counting it.
+            // replays earlier turns); a replayed line adds nothing.
             guard seenUUIDs.insert(uuid).inserted else { continue }
 
             if let sessionId = record.sessionId, !sessionId.isEmpty,
@@ -410,32 +440,30 @@ enum TranscriptImporter {
                 parentSessionId = sessionId
             }
 
-            let input = usage.inputTokens ?? 0
-            let output = usage.outputTokens ?? 0
-            let cacheCreation = usage.cacheCreationInputTokens ?? 0
-            let cacheRead = usage.cacheReadInputTokens ?? 0
-            totalInput += input
-            totalOutput += output
-            totalCacheCreation += cacheCreation
-            totalCacheRead += cacheRead
-
-            // ISO 8601 with a fixed `Z` offset sorts lexically, which is how
-            // the legacy importer tracked first/last too.
-            if first == nil || timestamp < first! { first = timestamp }
-            if last == nil || timestamp > last! { last = timestamp }
-
-            messages.append(MessageRow(
-                uuid: uuid,
+            let row = MessageRow(
+                messageId: record.message?.id ?? "",
+                uuids: [uuid],
                 timestamp: timestamp,
                 model: record.message?.model ?? "unknown",
-                inputTokens: input,
-                outputTokens: output,
-                cacheCreationTokens: cacheCreation,
-                cacheReadTokens: cacheRead
-            ))
+                inputTokens: usage.inputTokens ?? 0,
+                outputTokens: usage.outputTokens ?? 0,
+                cacheCreationTokens: usage.cacheCreationInputTokens ?? 0,
+                cacheReadTokens: usage.cacheReadInputTokens ?? 0
+            )
+            if row.messageId.isEmpty {
+                messages.append(row)
+            } else if let index = indexByMessageId[row.messageId] {
+                messages[index].merge(row)
+            } else {
+                indexByMessageId[row.messageId] = messages.count
+                messages.append(row)
+            }
         }
 
-        guard let firstTimestamp = first, let lastTimestamp = last else {
+        // ISO 8601 with a fixed `Z` offset sorts lexically, which is how the
+        // legacy importer tracked first/last too.
+        let timestamps = messages.map(\.timestamp)
+        guard let firstTimestamp = timestamps.min(), let lastTimestamp = timestamps.max() else {
             // No usage-bearing record: still a successful read (so the caller
             // counts it as read, not failed) with nothing to put in
             // `token_sessions` — the caller records a scan stamp for the
@@ -453,10 +481,10 @@ enum TranscriptImporter {
             messages: messages,
             firstTimestamp: firstTimestamp,
             lastTimestamp: lastTimestamp,
-            totalInput: totalInput,
-            totalOutput: totalOutput,
-            totalCacheCreation: totalCacheCreation,
-            totalCacheRead: totalCacheRead
+            totalInput: messages.reduce(0) { $0 + $1.inputTokens },
+            totalOutput: messages.reduce(0) { $0 + $1.outputTokens },
+            totalCacheCreation: messages.reduce(0) { $0 + $1.cacheCreationTokens },
+            totalCacheRead: messages.reduce(0) { $0 + $1.cacheReadTokens }
         )
     }
 
@@ -499,20 +527,12 @@ enum TranscriptImporter {
                     last_import_ts = excluded.last_import_ts,
                     parent_session_id = excluded.parent_session_id
             """)
-            // `OR IGNORE` on the `message_uuid` UNIQUE constraint is the
-            // idempotency key: re-importing a file that grew by one record
-            // inserts exactly that record and silently drops the rest.
-            let insertMessage = try db.prepare("""
-                INSERT OR IGNORE INTO token_usage (
-                    session_id, timestamp, model, input_tokens, output_tokens,
-                    cache_creation_tokens, cache_read_tokens, message_uuid
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """)
-            let countMessages = try db.prepare(
-                "SELECT COUNT(*) FROM token_usage WHERE session_id = ?")
+            let writer = try MessageWriter(db)
             let stampFile = try db.prepare("""
-                INSERT INTO transcript_import_stamps (session_id, path_digest, modified) VALUES (?, ?, ?)
-                ON CONFLICT(session_id, path_digest) DO UPDATE SET modified = excluded.modified
+                INSERT INTO transcript_import_stamps (session_id, path_digest, modified, counting)
+                VALUES (?, ?, ?, \(countingRule))
+                ON CONFLICT(session_id, path_digest) DO UPDATE SET
+                    modified = excluded.modified, counting = excluded.counting
                 """)
 
             for file in batch {
@@ -531,8 +551,6 @@ enum TranscriptImporter {
                     continue
                 }
 
-                let before = scalarCount(countMessages, key)
-
                 try runStatement(upsertSession, [
                     key,
                     file.candidate.projectPath,
@@ -548,19 +566,9 @@ enum TranscriptImporter {
                 ])
                 sessionsWritten += 1
 
-                for message in file.messages {
-                    try runStatement(insertMessage, [
-                        key,
-                        message.timestamp,
-                        message.model,
-                        message.inputTokens,
-                        message.outputTokens,
-                        message.cacheCreationTokens,
-                        message.cacheReadTokens,
-                        message.uuid
-                    ])
+                for message in file.messages where try writer.write(message, session: key) {
+                    messagesImported += 1
                 }
-                messagesImported += max(0, scalarCount(countMessages, key) - before)
             }
 
             try db.execute("COMMIT")
@@ -580,11 +588,101 @@ enum TranscriptImporter {
         try statement.bind(values: bindings).run()
     }
 
-    private static func scalarCount(_ statement: Statement, _ sessionKey: String) -> Int {
-        for row in statement.bind(sessionKey) {
-            if let count = row[0] as? Int64 { return Int(count) }
+    /// The `token_usage` statements for one batch.
+    private struct MessageWriter {
+        let findResponse: Statement
+        let findPerLine: Statement
+        let findUUID: Statement
+        let fold: Statement
+        let delete: Statement
+        let insert: Statement
+
+        init(_ db: Connection) throws {
+            // The `<> ''` term lets SQLite use the partial index.
+            findResponse = try db.prepare(
+                "SELECT id FROM token_usage WHERE message_id = ? AND message_id <> ''")
+            // A row that is not yet keyed on a response: written per line by
+            // the old rule (NULL), or for a line without `message.id` ('').
+            findPerLine = try db.prepare("""
+                SELECT id, timestamp, input_tokens, output_tokens,
+                       cache_creation_tokens, cache_read_tokens
+                FROM token_usage WHERE message_uuid = ? AND IFNULL(message_id, '') = ''
+                """)
+            findUUID = try db.prepare("SELECT id FROM token_usage WHERE message_uuid = ?")
+            fold = try db.prepare("""
+                UPDATE token_usage SET
+                    message_id = ?, timestamp = MIN(timestamp, ?),
+                    input_tokens = MAX(IFNULL(input_tokens, 0), ?),
+                    output_tokens = MAX(IFNULL(output_tokens, 0), ?),
+                    cache_creation_tokens = MAX(IFNULL(cache_creation_tokens, 0), ?),
+                    cache_read_tokens = MAX(IFNULL(cache_read_tokens, 0), ?)
+                WHERE id = ?
+                """)
+            delete = try db.prepare("DELETE FROM token_usage WHERE id = ?")
+            insert = try db.prepare("""
+                INSERT OR IGNORE INTO token_usage (
+                    session_id, timestamp, model, input_tokens, output_tokens,
+                    cache_creation_tokens, cache_read_tokens, message_uuid, message_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """)
         }
-        return 0
+
+        /// Writes one response so that it ends up as exactly one row, however
+        /// many of its lines, files or imports came before. Returns true when
+        /// the response is new to the database.
+        func write(_ message: MessageRow, session: String) throws -> Bool {
+            var merged = message
+            var perLine: [Int64] = []
+            for uuid in message.uuids {
+                for row in findPerLine.bind(uuid) {
+                    guard let id = row[0] as? Int64 else { continue }
+                    perLine.append(id)
+                    merged.merge(MessageRow(
+                        messageId: message.messageId, uuids: [],
+                        timestamp: row[1] as? String ?? message.timestamp,
+                        model: message.model,
+                        inputTokens: Int(row[2] as? Int64 ?? 0),
+                        outputTokens: Int(row[3] as? Int64 ?? 0),
+                        cacheCreationTokens: Int(row[4] as? Int64 ?? 0),
+                        cacheReadTokens: Int(row[5] as? Int64 ?? 0)))
+                }
+            }
+
+            // The row the response already has; else adopt one of its
+            // per-line rows, which keeps that row's session.
+            var target = message.messageId.isEmpty ? nil : firstID(findResponse, message.messageId)
+            target = target ?? perLine.first
+
+            guard let target else {
+                // A line without `message.id` whose uuid already belongs to a
+                // response row is a replay of it.
+                guard firstID(findUUID, message.uuids[0]) == nil else { return false }
+                try runStatement(insert, [
+                    session, merged.timestamp, merged.model,
+                    merged.inputTokens, merged.outputTokens,
+                    merged.cacheCreationTokens, merged.cacheReadTokens,
+                    merged.uuids[0], merged.messageId
+                ])
+                return true
+            }
+
+            for id in perLine where id != target {
+                try runStatement(delete, [id])
+            }
+            try runStatement(fold, [
+                merged.messageId, merged.timestamp,
+                merged.inputTokens, merged.outputTokens,
+                merged.cacheCreationTokens, merged.cacheReadTokens,
+                target
+            ])
+            return false
+        }
+
+        private func firstID(_ statement: Statement, _ key: String) -> Int64? {
+            var found: Int64?
+            for row in statement.bind(key) { found = row[0] as? Int64 }
+            return found
+        }
     }
 
     // MARK: - Helpers

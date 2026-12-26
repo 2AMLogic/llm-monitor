@@ -79,6 +79,11 @@ jobs:
       - name: Test macOS packaging script (stubbed build)
         run: bash scripts/test-build-macos-app.sh
 
+      # check-release.sh runs on the maintainer's Mac, so it is exercised
+      # here under /bin/bash 3.2 as well as on Linux below.
+      - name: Test the release check script
+        run: bash scripts/test-check-release.sh
+
       # Package.swift passes `-swift-version 6`, which Swift 5.x compilers
       # (e.g. Xcode 15.x) reject (`error: invalid value '6'`). Don't rely on
       # the runner image's default Xcode: explicitly select the newest
@@ -135,6 +140,10 @@ jobs:
 
       - name: Check CLAUDE.md line length
         run: bash scripts/check-claude-md-lines.sh
+
+      # The stubbed `gh` hands the script's --jq filters to the real jq.
+      - name: Test the release check script
+        run: bash scripts/test-check-release.sh
 
       - name: Build (Linux headless)
         run: |

@@ -143,6 +143,12 @@ enum SelfTest {
         ("CodexAppServerMapping", { testCodexAppServerMapping() }),
         ("CodexAppServerRedaction", { testCodexAppServerRedaction() }),
         ("CodexSnapshotOfflinePathWritesNoLog", { testCodexSnapshotOfflinePathWritesNoLog() }),
+        ("FileLoggerInterleavedWritersLoseNoLine", { testFileLoggerInterleavedWritersLoseNoLine() }),
+        ("FileLoggerAdoptsRotatedLog", { testFileLoggerAdoptsRotatedLog() }),
+        ("FileLoggerOversizedLogRotatesOnce", { testFileLoggerOversizedLogRotatesOnce() }),
+        ("FileLoggerConcurrentWritersRotateOnce", { testFileLoggerConcurrentWritersRotateOnce() }),
+        ("FileLoggerFailedWriteDropsLine", { testFileLoggerFailedWriteDropsLine() }),
+        ("FileLoggerSingleWriterRotation", { testFileLoggerSingleWriterRotation() }),
         ("CodexBinaryResolution", { testCodexBinaryResolution() }),
         ("HelperBinaryResolution", { testHelperBinaryResolution() }),
         ("CodexProvisionArgParsing", { testCodexProvisionArgParsing() }),
@@ -182,6 +188,10 @@ enum SelfTest {
         ("UnattributedTokenDataFallsBackToHostTotal", { testUnattributedTokenDataFallsBackToHostTotal() }),
         ("TranscriptSchemaMatchesLegacyShape", { testTranscriptSchemaMatchesLegacyShape() }),
         ("TranscriptSchemaPreservesLegacyRows", { testTranscriptSchemaPreservesLegacyRows() }),
+        ("TranscriptImportCountsEachResponseOnce", { testTranscriptImportCountsEachResponseOnce() }),
+        ("TranscriptImportFoldsAcrossImportsAndFiles", { testTranscriptImportFoldsAcrossImportsAndFiles() }),
+        ("TranscriptImportRecountsPerLineRows", { testTranscriptImportRecountsPerLineRows() }),
+        ("CalibrationAlertIgnoresCountingRuleChange", { testCalibrationAlertIgnoresCountingRuleChange() }),
         ("TranscriptImportOverFixtureTree", { testTranscriptImportOverFixtureTree() }),
         ("TranscriptImportIsIncrementalAndIdempotent", { testTranscriptImportIsIncrementalAndIdempotent() }),
         ("TranscriptImportDistinguishesSources", { testTranscriptImportDistinguishesSources() }),
@@ -10274,6 +10284,232 @@ enum SelfTest {
                     "snapshot() must stay free of I/O — the offline selftest path must never write to debug.log")
     }
 
+    // MARK: - debug.log with several writers (#487)
+
+    /// `debug.log` has one writer per process — the app or the headless
+    /// daemon, plus any one-shot CLI run beside it — and nothing arbitrates
+    /// between them. These checks stand in for those processes with two
+    /// `FileLogger` instances on one temporary path, each with its own serial
+    /// queue, and read the file back the way an operator would.
+    private static let fileLoggerCategory = "FileLoggerTest"
+
+    /// Runs `body` against a temporary directory and proves the user's real
+    /// `debug.log` did not grow: `FileLogger.shared` takes its path from
+    /// `AppPaths.dataDirectory`, so the checks below construct their own
+    /// loggers through `FileLogger(logPath:)` and never touch it (#116).
+    private static func withFileLoggerScratch<T>(
+        _ suffix: String, _ body: @MainActor (URL) throws -> T
+    ) rethrows -> T {
+        let realLog = AppPaths.path("debug.log")
+        FileLogger.shared.sync()
+        let before = FileManager.default.contents(atPath: realLog)?.count ?? 0
+        let result = try withSelfTestTempDir("file-logger-\(suffix)", body)
+        FileLogger.shared.sync()
+        let after = FileManager.default.contents(atPath: realLog)?.count ?? 0
+        expectEqual(after, before, "file-logger-\(suffix): the real debug.log is left unchanged")
+        return result
+    }
+
+    /// Every line of the log at `path` as the message it carries, in file
+    /// order, or nil for the element when the line is torn or not a line this
+    /// logger wrote. nil for the whole file when it cannot be read or does not
+    /// end with a newline.
+    private static func fileLoggerMessages(at path: String) -> [String?]? {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8),
+              text.isEmpty || text.hasSuffix("\n") else { return nil }
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.last == "" { lines.removeLast() }
+        return lines.map { fileLoggerMessage(in: $0) }
+    }
+
+    /// The message of one line, with its `yyyy-MM-dd HH:mm:ss.SSS` timestamp,
+    /// level and category removed.
+    private static func fileLoggerMessage(in line: String) -> String? {
+        let parts = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[0].count == 10, parts[1].count == 12, parts[1].contains("."),
+              ["[INFO]", "[WARN]", "[ERROR]"].contains(parts[2]),
+              parts[3] == "[\(fileLoggerCategory)]" else { return nil }
+        return String(parts[4])
+    }
+
+    /// Asserts `messages` is exactly `expected`: every line present once, and
+    /// none torn or duplicated.
+    private static func expectFileLoggerMessages(
+        _ messages: [String?], expected: [String], _ label: String
+    ) {
+        expectEqual(messages.filter { $0 == nil }.count, 0, "\(label): torn lines")
+        let whole = messages.compactMap { $0 }
+        expect(Set(whole).count == whole.count, "\(label): no line is duplicated")
+        let missing = Set(expected).subtracting(whole)
+        expect(missing.isEmpty,
+               "\(label): \(missing.count) of \(expected.count) line(s) missing, e.g. \(missing.sorted().prefix(3))")
+        let unexpected = Set(whole).subtracting(expected)
+        expect(unexpected.isEmpty, "\(label): unexpected line(s): \(unexpected.sorted().prefix(3))")
+    }
+
+    /// Both writers used to remember their own offset from the moment they
+    /// opened the file, so whichever wrote second wrote over the other's
+    /// lines. Every line from both must be present and whole.
+    private static func testFileLoggerInterleavedWritersLoseNoLine() {
+        withFileLoggerScratch("interleaved") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            let first = FileLogger(logPath: path)
+            let second = FileLogger(logPath: path)
+            // No `sync()` between the calls: the two queues drain on two
+            // threads at once, the way two processes write.
+            let count = 300
+            for i in 0..<count {
+                first.info("from A #\(i)", category: fileLoggerCategory)
+                second.info("from B #\(i)", category: fileLoggerCategory)
+            }
+            first.sync()
+            second.sync()
+            expectFileLoggerMessages(fileLoggerMessages(at: path) ?? [],
+                                     expected: (0..<count).flatMap { ["from A #\($0)", "from B #\($0)"] },
+                                     "interleaved writers")
+        }
+    }
+
+    /// Only the process that rotates used to reopen its handle; another one
+    /// kept writing into the renamed `debug.log.1`, over whatever was there.
+    /// A line written after another logger rotated must land in the new
+    /// `debug.log`, and the backup must not change.
+    private static func testFileLoggerAdoptsRotatedLog() {
+        withFileLoggerScratch("adopt") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            // Eight lines of 58-59 bytes: the sixth crosses the limit, so the
+            // last two are written to the new log, which stays under it.
+            let limit: UInt64 = 300
+            let rotating = FileLogger(logPath: path, maxBytes: limit)
+            let bystander = FileLogger(logPath: path, maxBytes: limit)
+            for i in 0..<8 { rotating.info("from A #\(i)", category: fileLoggerCategory) }
+            rotating.sync()
+
+            let backup = FileManager.default.contents(atPath: path + ".1")
+            let current = fileLoggerMessages(at: path) ?? []
+            let restarted = current.first ?? nil
+            expect((backup?.count ?? 0) > Int(limit), "A's own writes rotate the log: the backup is oversized")
+            expect(restarted?.hasPrefix("from A #") == true && restarted != "from A #0",
+                   "and the new debug.log starts at a later line")
+            expectFileLoggerMessages(current + (fileLoggerMessages(at: path + ".1") ?? []),
+                                     expected: (0..<8).map { "from A #\($0)" }, "after A's rotation")
+
+            bystander.info("from B after A rotated", category: fileLoggerCategory)
+            bystander.sync()
+            expectEqual(fileLoggerMessages(at: path)?.last, "from B after A rotated",
+                        "B's next line lands in the new debug.log")
+            expectEqual(FileManager.default.contents(atPath: path + ".1"), backup,
+                        "and leaves the backup exactly as A wrote it")
+        }
+    }
+
+    /// Two processes that both hold the same oversized file must rotate it
+    /// once: the second rotation would replace the large `debug.log.1` with
+    /// the nearly empty file the first one had just created.
+    private static func testFileLoggerOversizedLogRotatesOnce() {
+        withFileLoggerScratch("rotate-once") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            // Oversized before either logger opens it, so both hold the same
+            // too-large file and both find it too large.
+            let oversized = Data(String(repeating: "old line\n", count: 40).utf8)
+            expect(FileManager.default.createFile(atPath: path, contents: oversized),
+                   "an oversized log is in place before either logger opens it")
+            let a = FileLogger(logPath: path, maxBytes: 200)
+            let b = FileLogger(logPath: path, maxBytes: 200)
+            a.info("from A", category: fileLoggerCategory)
+            a.sync()
+            b.info("from B", category: fileLoggerCategory)
+            b.sync()
+            expectEqual(fileLoggerMessages(at: path), ["from A", "from B"],
+                        "one rotation: both lines land in the new debug.log")
+            expectEqual(FileManager.default.contents(atPath: path + ".1"), oversized,
+                        "the large file is the backup, and stays so")
+            expect(!FileManager.default.fileExists(atPath: path + ".2"), "one backup is kept")
+        }
+    }
+
+    /// The same race while both writers are still writing, not only one
+    /// after the other: the log crosses the limit with both attached to it.
+    /// One rotation must follow, so `debug.log.1` is the oversized file.
+    private static func testFileLoggerConcurrentWritersRotateOnce() {
+        withFileLoggerScratch("concurrent") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            let limit: UInt64 = 4096
+            let a = FileLogger(logPath: path, maxBytes: limit)
+            let b = FileLogger(logPath: path, maxBytes: limit)
+            // About 7 KB through a 4 KB limit: too much for one file and too
+            // little for a second rotation of the remainder.
+            let count = 60
+            for i in 0..<count {
+                a.info("from A #\(i)", category: fileLoggerCategory)
+                b.info("from B #\(i)", category: fileLoggerCategory)
+            }
+            a.sync()
+            b.sync()
+            let backup = FileManager.default.contents(atPath: path + ".1")?.count ?? 0
+            let current = FileManager.default.contents(atPath: path)?.count ?? 0
+            expect(backup > Int(limit), "the backup is the oversized file, not a nearly empty one")
+            expect(current <= Int(limit), "the remainder stays in the new debug.log")
+            expect(!FileManager.default.fileExists(atPath: path + ".2"), "one backup is kept")
+            expectFileLoggerMessages((fileLoggerMessages(at: path) ?? [])
+                                     + (fileLoggerMessages(at: path + ".1") ?? []),
+                                     expected: (0..<count).flatMap { ["from A #\($0)", "from B #\($0)"] },
+                                     "concurrent writers across the limit")
+        }
+    }
+
+    /// A logging failure must cost the line, never the process: the old
+    /// non-throwing `write(_:)` raised an exception instead.
+    private static func testFileLoggerFailedWriteDropsLine() {
+        withFileLoggerScratch("failed-write") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            let readOnly = FileLogger(logPath: path, openFlags: O_RDONLY | O_CREAT)
+            readOnly.info("dropped: the log is open read-only", category: fileLoggerCategory)
+            readOnly.sync()
+            expectEqual(FileManager.default.contents(atPath: path)?.count, 0,
+                        "a write that fails leaves nothing in the log, and the process running")
+
+            let writer = FileLogger(logPath: path)
+            writer.info("written", category: fileLoggerCategory)
+            writer.sync()
+            expectEqual(fileLoggerMessages(at: path), ["written"], "the log is still written afterwards")
+        }
+    }
+
+    /// Negative control: with a single writer the log still rotates past the
+    /// 1 MB limit and keeps exactly one backup.
+    private static func testFileLoggerSingleWriterRotation() {
+        withFileLoggerScratch("single-writer") { dir in
+            let path = dir.appendingPathComponent("debug.log").path
+            let logger = FileLogger(logPath: path)
+            let limit = Int(FileLogger.defaultMaxBytes)
+            // About 1.2 MB of lines per batch: one rotation each.
+            let count = 20_000
+            for i in 0..<count { logger.info("line #\(i)", category: fileLoggerCategory) }
+            logger.sync()
+            expect((FileManager.default.contents(atPath: path + ".1")?.count ?? 0) > limit,
+                   "the log rotated past 1 MB")
+            let carried = fileLoggerMessages(at: path) ?? []
+            expect(carried.count < count, "the new log holds only the lines written after the rotation")
+            expectFileLoggerMessages(carried + (fileLoggerMessages(at: path + ".1") ?? []),
+                                     expected: (0..<count).map { "line #\($0)" }, "single writer, first rotation")
+
+            // The next oversized log replaces that backup instead of stacking
+            // a second one, so the lines of the first backup are gone by design.
+            for i in 0..<count { logger.info("again #\(i)", category: fileLoggerCategory) }
+            logger.sync()
+            expect((FileManager.default.contents(atPath: path + ".1")?.count ?? 0) > limit,
+                   "the second oversized log rotates too")
+            expect(!FileManager.default.fileExists(atPath: path + ".2"), "still one backup")
+            expectFileLoggerMessages((fileLoggerMessages(at: path) ?? [])
+                                     + (fileLoggerMessages(at: path + ".1") ?? []),
+                                     expected: carried.compactMap { $0 } + (0..<count).map { "again #\($0)" },
+                                     "single writer, second rotation")
+            expect(!(fileLoggerMessages(at: path + ".1") ?? []).contains("line #0"),
+                   "the backup was replaced, not stacked")
+        }
+    }
+
     /// A Finder-launched `.app` inherits launchd's minimal `PATH`, so
     /// `/usr/bin/env codex` resolves during development and fails in the bundle.
     /// Resolution therefore walks an explicit candidate list and returns an
@@ -12425,8 +12661,8 @@ enum SelfTest {
                 expectEqual(orderedColumns(db, "token_sessions"),
                             legacyTokenSessionColumns + ["parent_session_id"],
                             "token_sessions keeps the legacy column order, plus parent_session_id")
-                expectEqual(orderedColumns(db, "token_usage"), legacyTokenUsageColumns,
-                            "token_usage matches the legacy column list exactly")
+                expectEqual(orderedColumns(db, "token_usage"), legacyTokenUsageColumns + ["message_id"],
+                            "token_usage keeps the legacy column order, plus message_id")
 
                 // The UNIQUE constraint on message_uuid *is* the idempotency
                 // key — a schema that dropped it would let re-imports double
@@ -12491,8 +12727,8 @@ enum SelfTest {
                 expectEqual(try db.scalar(
                     "SELECT message_uuid FROM token_usage WHERE session_id = 'legacy-sess'"
                 ) as? String, "legacy-uuid", "legacy message rows keep their idempotency key")
-                expectEqual(orderedColumns(db, "token_usage"), legacyTokenUsageColumns,
-                            "migration does not reshape a legacy token_usage table")
+                expectEqual(orderedColumns(db, "token_usage"), legacyTokenUsageColumns + ["message_id"],
+                            "migration only appends to a legacy token_usage table")
                 expectEqual(orderedColumns(db, "token_sessions"),
                             legacyTokenSessionColumns + ["parent_session_id"],
                             "migration only appends to a legacy token_sessions table")
@@ -12522,19 +12758,231 @@ enum SelfTest {
         cacheCreation: Int = 2,
         cacheRead: Int = 1,
         isSidechain: Bool = false,
-        model: String = "claude-sonnet-5"
+        model: String = "claude-sonnet-5",
+        messageId: String? = nil
     ) -> String {
-        """
+        // nil: an id of this line's own. "": no `message.id` at all.
+        let id = messageId ?? "msg_\(uuid)"
+        let idMember = id.isEmpty ? "" : "\"id\":\"\(id)\","
+        return """
         {"type":"assistant","uuid":"\(uuid)","timestamp":"\(timestamp)",\
         "sessionId":"\(sessionId)","isSidechain":\(isSidechain),\
         "cwd":"/home/fixture/project","gitBranch":"main","version":"2.0.0",\
-        "message":{"id":"msg_\(uuid)","role":"assistant","model":"\(model)",\
+        "message":{\(idMember)"role":"assistant","model":"\(model)",\
         "content":[{"type":"text","text":"\(transcriptContentMarker)"}],\
         "usage":{"input_tokens":\(input),"output_tokens":\(output),\
         "cache_creation_input_tokens":\(cacheCreation),"cache_read_input_tokens":\(cacheRead),\
         "service_tier":"standard","cache_creation":{"ephemeral_5m_input_tokens":\(cacheCreation),\
         "ephemeral_1h_input_tokens":0},"server_tool_use":{"web_search_requests":0}}}}
         """
+    }
+
+    // MARK: One row per response (#486)
+
+    /// One line of the response `id`: its own `uuid`, the shared `message.id`.
+    private static func responseLine(
+        _ uuid: String, _ id: String, output: Int = 5, second: Int = 1, session: String = "s"
+    ) -> String {
+        assistantLine(uuid: uuid, timestamp: "2026-09-17T10:00:0\(second).000Z",
+                      sessionId: session, output: output, messageId: id)
+    }
+
+    private static func tokenTotals(_ db: Connection) throws -> [Int64] {
+        for row in try db.prepare("""
+            SELECT COUNT(*), IFNULL(SUM(input_tokens), 0), IFNULL(SUM(output_tokens), 0),
+                   IFNULL(SUM(cache_creation_tokens), 0), IFNULL(SUM(cache_read_tokens), 0)
+            FROM token_usage
+            """) {
+            return row.map { $0 as? Int64 ?? -1 }
+        }
+        return []
+    }
+
+    private static func testTranscriptImportCountsEachResponseOnce() {
+        withSelfTestTempDir("token-response") { dir in
+            do {
+                let root = dir.appendingPathComponent("projects")
+                let file = root.appendingPathComponent("p/s.jsonl")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                try writeTranscript(file, lines: [
+                    // Three content blocks of one response.
+                    responseLine("a1", "m1"), responseLine("a2", "m1"), responseLine("a3", "m1"),
+                    // Growing output: the final value counts.
+                    responseLine("b1", "m2", output: 1), responseLine("b2", "m2", output: 40),
+                    // Two responses with identical counters stay two.
+                    responseLine("c1", "m3"), responseLine("d1", "m4"),
+                    // No `message.id`: keyed on the uuid, as before.
+                    responseLine("e1", ""), responseLine("e2", ""), responseLine("e2", ""),
+                ], modified: Date().addingTimeInterval(-60))
+
+                let stats = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                let db = try openDatabase(dbPath)
+                expectEqual(stats.messagesImported, 6, "m1, m2, m3, m4 and two id-less lines")
+                expectEqual(try tokenTotals(db), [6, 60, 65, 12, 6],
+                            "each response counts once, at its final counters")
+                expectEqual(try db.scalar("SELECT message_count FROM token_sessions") as? Int64, 6,
+                            "session totals count responses too")
+                expectEqual(try db.scalar("SELECT total_output_tokens FROM token_sessions") as? Int64, 65,
+                            "session output total counts each response once")
+            } catch {
+                checks += 1
+                failures.append("per-response import test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testTranscriptImportFoldsAcrossImportsAndFiles() {
+        withSelfTestTempDir("token-response-later") { dir in
+            do {
+                let root = dir.appendingPathComponent("projects")
+                let file = root.appendingPathComponent("p/s.jsonl")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let start = Date().addingTimeInterval(-600)
+
+                try writeTranscript(file, lines: [responseLine("a1", "m1", output: 2)], modified: start)
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                try writeTranscript(
+                    file, lines: [responseLine("a1", "m1", output: 2), responseLine("a2", "m1", output: 30)],
+                    modified: start.addingTimeInterval(60))
+                let grown = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                let db = try openDatabase(dbPath)
+                expectEqual(grown.messagesImported, 0, "a later block adds no message")
+                expectEqual(try tokenTotals(db), [1, 10, 30, 2, 1],
+                            "the grown file leaves one row with the final counters")
+
+                // A resumed session replays the message, under the same uuid
+                // and under a new one, with stale counters.
+                try writeTranscript(
+                    root.appendingPathComponent("p/resumed.jsonl"),
+                    lines: [responseLine("a1", "m1", output: 2, session: "resumed"),
+                            responseLine("r1", "m1", output: 2, session: "resumed")],
+                    modified: start.addingTimeInterval(120))
+                let replay = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                expectEqual(replay.filesRead, 1, "only the new file is read")
+                expectEqual(try tokenTotals(db), [1, 10, 30, 2, 1],
+                            "the same message in two files is counted once")
+            } catch {
+                checks += 1
+                failures.append("cross-import response test threw: \(error)")
+            }
+        }
+    }
+
+    private static func testTranscriptImportRecountsPerLineRows() {
+        withSelfTestTempDir("token-recount") { dir in
+            do {
+                let root = dir.appendingPathComponent("projects")
+                let dbPath = dir.appendingPathComponent("usage.db").path
+                let start = Date().addingTimeInterval(-600)
+                try writeTranscript(
+                    root.appendingPathComponent("p/s1.jsonl"),
+                    lines: [responseLine("a1", "m1", session: "s1"), responseLine("a2", "m1", session: "s1"),
+                            responseLine("a3", "m1", session: "s1"), responseLine("n1", "", session: "s1")],
+                    modified: start)
+                try writeTranscript(
+                    root.appendingPathComponent("p/s2.jsonl"),
+                    lines: [responseLine("b1", "m2", session: "s2"), responseLine("b2", "m2", session: "s2")],
+                    modified: start.addingTimeInterval(60))
+                try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+
+                // Put the database back the way the per-line importer left it:
+                // one row per line, stamps already covering both files, plus a
+                // row whose transcript has since been deleted.
+                let db = try openDatabase(dbPath)
+                try db.run("DELETE FROM token_usage")
+                for (session, uuid) in [("s1", "a1"), ("s1", "a2"), ("s1", "a3"), ("s1", "n1"),
+                                        ("s2", "b1"), ("s2", "b2"), ("s1", "gone1"), ("s1", "gone2")] {
+                    try db.run("""
+                        INSERT INTO token_usage (session_id, timestamp, model, input_tokens, output_tokens,
+                            cache_creation_tokens, cache_read_tokens, message_uuid)
+                        VALUES (?, '2026-09-17T10:00:01.000Z', 'claude-sonnet-5', 10, 5, 2, 1, ?)
+                        """, session, uuid)
+                }
+                try db.run("UPDATE transcript_import_stamps SET counting = 0")
+
+                let first = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual([first.filesRead, first.filesDeferred], [1, 1], "the re-read honors the budget")
+                expectEqual(try tokenTotals(db)[0], 7, "only the newest file is folded so far")
+                let second = try TranscriptImporter.sync(dbPath: dbPath, root: root.path, fileBudget: 1)
+                expectEqual([second.filesRead, second.filesDeferred], [1, 0], "the next run drains it")
+                expectEqual(first.messagesImported + second.messagesImported, 0,
+                            "folding old rows imports nothing new")
+                expectEqual(try tokenTotals(db), [5, 50, 25, 10, 5],
+                            "m1, m2 and n1 once each, plus the two rows with no transcript")
+                expectEqual(try db.scalar(
+                    "SELECT COUNT(*) FROM token_usage WHERE message_uuid LIKE 'gone%' AND message_id IS NULL"
+                ) as? Int64, 2, "rows whose transcript is gone are kept as they were")
+                let third = try TranscriptImporter.sync(dbPath: dbPath, root: root.path)
+                expectEqual(third.filesRead, 0, "the re-read happens once")
+            } catch {
+                checks += 1
+                failures.append("per-line recount test threw: \(error)")
+            }
+        }
+    }
+
+    /// Older days stored under the per-line rule (2000 tokens/point) followed
+    /// by recounted days (1000) for a constant workload must not alert.
+    private static func testCalibrationAlertIgnoresCountingRuleChange() {
+        withSelfTestTempDir("calibration-counting") { dir in
+            do {
+                let fixture = try calibrationFixture(dir, accounts: 1)
+                let days = calibrationDays(from: "2026-09-01", count: 28)
+                for day in days[0..<14] {
+                    try fixture.db.run("""
+                        INSERT INTO quota_calibration_daily (day, scope, points_consumed, accounts_reporting,
+                            points_per_account, raw_tokens_per_point, weights_version, computed_at)
+                        VALUES (?, 'pool', 10, 1, 10, 2000, 'test', '')
+                        """, day)
+                }
+                try fixture.db.run("""
+                    INSERT INTO token_sessions (session_id, first_message_ts)
+                    VALUES ('s', '2026-09-15T00:00:00Z')
+                    """)
+                for day in days[14...] {
+                    for (second, weekly) in [(3_600, 0.0), (7_200, 10.0)] {
+                        try insertUsageRow(fixture.db, account: "acct-0",
+                                           at: calibrationISO(day: day, secondsIntoDay: second), weekly: weekly)
+                    }
+                    try fixture.db.run("""
+                        INSERT INTO token_usage (session_id, timestamp, model, input_tokens, message_uuid, message_id)
+                        VALUES ('s', ?, 'claude-sonnet-5', 10000, ?, ?)
+                        """, calibrationISO(day: day, secondsIntoDay: 5_000), "u-\(day)", "m-\(day)")
+                }
+                let now = UsageRecord.parseISO("2026-09-28T12:00:00Z") ?? Date()
+                func series() throws -> [QuotaCalibration.DailyRow] {
+                    try QuotaCalibration.recompute(dbPath: fixture.path, days: 14, now: now)
+                    return try QuotaCalibration.loadSeries(
+                        dbPath: fixture.path, days: 30, scope: .pool, now: now)
+                }
+
+                let rows = try series()
+                expectEqual(rows.map(\.tokenCounting),
+                            Array(repeating: .perLine, count: 14) + Array(repeating: .perMessage, count: 14),
+                            "stored rows from before the upgrade read back as per-line")
+                expectEqual(rows.last?.rawTokensPerPoint, 1000.0, "constant recounted workload")
+                expectEqual(QuotaCalibration.evaluateStepChangeAlerts(poolRows: rows).count, 0,
+                            "the upgrade alone raises no alert")
+                // Negative control: the same ratios under one rule do alert.
+                let sameRule = rows.map { row -> QuotaCalibration.DailyRow in
+                    var copy = row
+                    copy.tokenCounting = .perMessage
+                    return copy
+                }
+                expectEqual(QuotaCalibration.evaluateStepChangeAlerts(poolRows: sameRule).count, 1,
+                            "the fixture's drop is large enough to alert")
+
+                // A day still holding a per-line row beside recounted ones.
+                try fixture.db.run("""
+                    INSERT INTO token_usage (session_id, timestamp, model, input_tokens, message_uuid)
+                    VALUES ('s', ?, 'claude-sonnet-5', 1, 'old')
+                    """, calibrationISO(day: days[27], secondsIntoDay: 5_001))
+                expectEqual(try series().last?.tokenCounting, .mixed, "a partly drained day is mixed")
+            } catch {
+                checks += 1
+                failures.append("counting-rule alert test threw: \(error)")
+            }
+        }
     }
 
     /// A user turn — no `message.usage`, and the body is the user's own text.

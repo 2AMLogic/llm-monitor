@@ -63,6 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Token totals drop after this upgrade: each Claude response is now counted
+  once** (#486). Claude Code writes a response as one transcript line per content
+  block, each repeating the whole usage, and the importer added every line
+  (about 2x on measured fleet transcripts). Transcripts still on disk are re-read
+  once, within the normal per-run budget; rows whose transcript is gone are
+  kept as they were. The calibration step-change alert does not compare days
+  counted under the old rule with days counted under the new one.
 - **`accounts list` and `ranking.json` now count a 100%-used Codex window as
   exhausted** (#367, #370). A Codex snapshot whose weekly window reached 100%
   without an explicit status string was exported as `available` and tallied

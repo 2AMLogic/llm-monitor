@@ -994,6 +994,14 @@ install: the gate compares the release's team with the running app's, and the
 published v2.1.0 app has none. Installs of the signed release update in place
 from then on.
 
+A release is cut with `/repo:release`. Its steps for this repository are in
+[`.repo/release-policy.md`](.repo/release-policy.md): the changelog's format,
+a local build of `LLMMonitor.zip` from the tagged commit before the tag is
+pushed, and publication with the archive attached — Update Now offers nothing
+for a release without it. After publishing, `scripts/check-release.sh vX.Y.Z`
+reads the release the way the app does and waits for
+`llm-monitor-linux-x64` to be attached.
+
 When replacing `/Applications/LLMMonitor.app`, you must `rm -rf` the old
 bundle before copying — `cp -R` over a running app does not replace the
 binary. See `CLAUDE.md` for the exact sequence.
@@ -1473,8 +1481,11 @@ host carry a large share of the real spend. Override the root with
 `--root <dir>`, `$CLAUDE_CONFIG_DIR` (Claude Code's own variable), or
 `$LLM_MONITOR_TRANSCRIPT_ROOT`.
 
-**What it stores.** Per message: uuid, timestamp, model name and the four
-token counters. **Never the message content.** Transcripts contain user data
+**What it stores.** Per response: uuid, message id, timestamp, model name and
+the four token counters. Claude Code writes one response as several transcript
+lines that each repeat its usage, so responses are counted once per
+`message.id` (the largest value of each counter), and per line `uuid` only when
+a line has no id. **Never the message content.** Transcripts contain user data
 and file contents; the importer decodes only counters, so nothing else can
 reach the database or `debug.log`.
 
@@ -1488,9 +1499,21 @@ unstamped file once within the normal budget to establish its source identity.
 A user-only or empty transcript also gets a stamp, so a
 budgeted run can advance past it to older spend. Each run opens at most 2000 files,
 newest first, and reports how many it deferred; re-run (or pass `--all`) to
-drain a backlog. Imports are idempotent — `token_usage.message_uuid` is
-UNIQUE, so re-importing a file that grew by one record inserts exactly that
-one record.
+drain a backlog. Imports are idempotent — a response is one row however often
+it is read: a file that grew by another block of the same response, or a
+resumed session that replays it in another file, updates that row.
+
+**Upgrading from per-line counting.** Earlier versions added a response once
+per line, which roughly doubled token totals. After the upgrade every
+transcript is read once more, within the same per-run budget, and its rows are
+folded, so **token totals drop**. Rows whose transcript has since been deleted
+are kept and stay counted per line. Calibration days record which rule they
+were summed under: the step-change alert compares per-line days only with
+per-line days and corrected days only with corrected days, and skips days that
+still mix the two. It is therefore quiet until enough corrected days exist,
+and a real step that coincides with the upgrade is not reported. Stored
+calibration days older than the recompute window keep their old values, so
+their tokens per point run about twice as high as later ones.
 
 **Attribution is deliberately absent.** `inferred_account_id` is left NULL.
 Transcripts carry no account identity at all, and the pre-v2.0 importer's
@@ -1868,6 +1891,12 @@ required even for a static build (already present on Ubuntu 24.04).
 ```
 ~/.llm-monitor/debug.log
 ```
+
+The log is written by more than one process at once — the poll loop (or the
+app) and any CLI command run beside it — so each line is appended to the file
+as it stands rather than written at a position remembered when the file was
+opened. Past 1 MB the log is renamed to `debug.log.1` (one backup is kept),
+and a process that was already writing continues in the new file.
 
 ### Database
 
