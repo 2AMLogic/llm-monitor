@@ -1072,9 +1072,10 @@ publishes for the release asset and refuses to install on a mismatch. It reads
 the release metadata with the `gh` CLI when one is installed and working, and
 otherwise straight from the public GitHub API with `curl`, so neither `gh` nor
 a `gh` login is needed — `jq` is. When the API cannot be reached (an
-unauthenticated rate limit, no network) or the release publishes no digest,
-the install continues with a warning that names the reason; an unknown tag
-stops it.
+unauthenticated rate limit, no network) or the listed Linux asset has no digest,
+the install continues with a warning that names the reason. An unknown tag
+or metadata that omits the Linux asset stops the install before downloading.
+If the asset is still being published, retry once it appears in the release.
 
 Re-running the script upgrades an already-installed daemon in place and
 restarts the unit when the binary changes, even if it has the same version.

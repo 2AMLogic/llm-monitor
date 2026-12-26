@@ -477,17 +477,35 @@ grep -Fxq "https://api.github.com/repos/$repo/releases/latest" "$release_home/cu
 grep -Fxq "https://github.com/$repo/releases/download/v2.1.0/$asset_name" "$release_home/curl.log"
 
 # No gh, wrong bytes: stop before installing anything.
-build_candidate "release-build-tampered"
+build_candidate "release-build-next"
 cp "$fixture/candidate" "$release_asset"
 run_release_install_expect_fail
 grep -Fq 'Checksum mismatch' "$release_output"
 expect_unverified
 cmp "$fixture/release-good" "$release_bin"
-cp "$fixture/release-good" "$release_asset"
+
+# During publication the download can already serve new bytes while the
+# metadata still lists only the macOS archive. Both clients must wait.
+echo '{"tag_name":"v2.1.0","assets":[{"name":"LLMMonitor.zip","digest":null}]}' > "$release_home/api.json"
+for installer_path in "$path_no_gh" "$path_gh"; do
+    : > "$release_home/gh.log"
+    : > "$release_home/curl.log"
+    run_release_install_expect_fail
+    grep -Fq "$asset_name is not yet available" "$release_output"
+    cmp "$fixture/release-good" "$release_bin"
+    if grep -Fq "$asset_name" "$release_home/gh.log" "$release_home/curl.log"; then
+        echo "Attempted to download an unlisted asset" >&2
+        exit 1
+    fi
+done
+
+# Once the metadata lists the new bytes, the retry can verify and install them.
+set_release_metadata "\"sha256:$(sha256sum "$release_asset" | awk '{print $1}')\"" v2.1.0
 
 # gh present but failing: curl supplies the metadata and the download, verified.
 touch "$release_home/gh-down"
 installer_path="$path_gh"
+: > "$release_home/gh.log"
 : > "$release_home/curl.log"
 run_release_install
 grep -Fq 'Checksum verified' "$release_output"

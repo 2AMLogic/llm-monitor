@@ -52,11 +52,12 @@ Binary source (exactly one required):
                           publishes; a mismatch stops the install. The
                           metadata comes from the 'gh' CLI when that works,
                           otherwise from the public GitHub API via curl (no
-                          gh login needed); needs jq. Unreachable metadata
-                          or a release without a digest installs with a
-                          warning. The asset is x86_64-only: other
-                          architectures (aarch64/arm64) are refused before
-                          any download.
+                          gh login needed); needs jq. If the metadata omits
+                          the Linux asset, retry once it is listed. Unreachable
+                          metadata or a listed asset without a digest allows
+                          installation with a warning. The asset is x86_64-only:
+                          other architectures (aarch64/arm64) are refused
+                          before any download.
   --from-source           Build inside the swift:6.1 Docker image (SQLite
                           headers preinstalled) as the invoking user, with
                           --static-swift-stdlib (requires docker, no local
@@ -220,8 +221,10 @@ acquire_from_release() {
         resolved_tag="$(printf '%s' "$release_json" | jq -r '.tag_name // empty')" \
             || fail "Could not read the release metadata for '$api_path' as JSON."
         [[ -n "$resolved_tag" ]] || fail "No release found at '$api_path'."
-        digest="$(printf '%s' "$release_json" | jq -r --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .digest // empty')" \
-            || fail "Could not read the release metadata for '$api_path' as JSON."
+        # jq -e fails if the filter emits nothing. A listed asset with no
+        # digest emits an empty string and succeeds.
+        digest="$(jq -er --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .digest // ""' <<< "$release_json")" \
+            || fail "$ASSET_NAME is not yet available in release $resolved_tag. Retry once the asset is listed."
         log "Release $resolved_tag (metadata via $metadata_source)."
     else
         # Unverified, as before: the pinned tag, if any, still names the release.
