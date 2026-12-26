@@ -49,8 +49,9 @@ Binary source (exactly one required):
   --from-release [TAG]   Download the llm-monitor-linux-x64 asset from a
                           GitHub Release (latest if TAG is omitted) and
                           verify its checksum against the digest the release
-                          publishes; a mismatch stops the install. The
-                          metadata comes from the 'gh' CLI when that works,
+                          publishes. A digest mismatch stops the install.
+                          With TAG, the metadata must name that exact tag.
+                          Metadata comes from the 'gh' CLI when that works,
                           otherwise from the public GitHub API via curl (no
                           gh login needed); needs jq. If the metadata omits
                           the Linux asset, retry once it is listed. Unreachable
@@ -171,6 +172,10 @@ require_x64_for_release() {
     esac
 }
 
+release_tag_path_segment() {
+    jq -nr --arg tag "$1" '$tag | @uri'
+}
+
 acquire_from_release() {
     local api_path api_url resolved_tag digest release_json metadata_source
     local http_status="" curl_status=0 metadata_reason url
@@ -178,7 +183,7 @@ acquire_from_release() {
     command -v jq >/dev/null 2>&1 \
         || fail "--from-release needs 'jq' to read the release metadata — install the jq package, or use --from-source/--binary instead."
     if [[ -n "$RELEASE_TAG" ]]; then
-        api_path="repos/$REPO/releases/tags/$RELEASE_TAG"
+        api_path="repos/$REPO/releases/tags/$(release_tag_path_segment "$RELEASE_TAG")"
     else
         api_path="repos/$REPO/releases/latest"
     fi
@@ -218,9 +223,12 @@ acquire_from_release() {
 
     resolved_tag="" digest=""
     if [[ -n "$metadata_source" ]]; then
-        resolved_tag="$(printf '%s' "$release_json" | jq -r '.tag_name // empty')" \
+        resolved_tag="$(jq -r '.tag_name | strings' <<< "$release_json")" \
             || fail "Could not read the release metadata for '$api_path' as JSON."
         [[ -n "$resolved_tag" ]] || fail "No release found at '$api_path'."
+        if [[ -n "$RELEASE_TAG" && "$resolved_tag" != "$RELEASE_TAG" ]]; then
+            fail "Requested tag '$RELEASE_TAG' but release metadata names '$resolved_tag'."
+        fi
         # jq -e fails if the filter emits nothing. A listed asset with no
         # digest emits an empty string and succeeds.
         digest="$(jq -er --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .digest // ""' <<< "$release_json")" \
@@ -248,7 +256,7 @@ acquire_from_release() {
             command -v curl >/dev/null 2>&1 \
                 || fail "Neither a working 'gh' nor 'curl' is available to download the release asset."
             if [[ -n "$resolved_tag" ]]; then
-                url="https://github.com/$REPO/releases/download/$resolved_tag/$ASSET_NAME"
+                url="https://github.com/$REPO/releases/download/$(release_tag_path_segment "$resolved_tag")/$ASSET_NAME"
             else
                 url="https://github.com/$REPO/releases/latest/download/$ASSET_NAME"
             fi

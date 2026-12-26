@@ -459,10 +459,28 @@ set_release_metadata() {
 JSON
 }
 
+# A metadata refusal must leave the working install intact, even if the
+# download stub could serve a replacement.
+expect_metadata_refusal() {
+    local message="$1"
+    shift
+    : > "$release_home/gh.log"
+    : > "$release_home/curl.log"
+    run_release_install_expect_fail "$@"
+    grep -Fq "$message" "$release_output"
+    cmp "$fixture/release-good" "$release_bin"
+    if grep -Fq "$asset_name" "$release_home/gh.log" "$release_home/curl.log"; then
+        echo "Requested a release asset after rejecting metadata" >&2
+        exit 1
+    fi
+}
+
 build_candidate "release-build"
 cp "$fixture/candidate" "$release_asset"
 cp "$release_asset" "$fixture/release-good"
 good_digest="\"sha256:$(sha256sum "$release_asset" | awk '{print $1}')\""
+pinned_tag='v2.1.0#candidate/1%2F2'
+encoded_tag='v2.1.0%23candidate%2F1%252F2'
 touch "$release_home/api-redirect"
 
 # No gh: the public API supplies the tag and the digest (the request follows
@@ -488,19 +506,15 @@ cmp "$fixture/release-good" "$release_bin"
 # metadata still lists only the macOS archive. Both clients must wait.
 echo '{"tag_name":"v2.1.0","assets":[{"name":"LLMMonitor.zip","digest":null}]}' > "$release_home/api.json"
 for installer_path in "$path_no_gh" "$path_gh"; do
-    : > "$release_home/gh.log"
-    : > "$release_home/curl.log"
-    run_release_install_expect_fail
-    grep -Fq "$asset_name is not yet available" "$release_output"
-    cmp "$fixture/release-good" "$release_bin"
-    if grep -Fq "$asset_name" "$release_home/gh.log" "$release_home/curl.log"; then
-        echo "Attempted to download an unlisted asset" >&2
-        exit 1
-    fi
+    expect_metadata_refusal "$asset_name is not yet available"
 done
 
-# Once the metadata lists the new bytes, the retry can verify and install them.
-set_release_metadata "\"sha256:$(sha256sum "$release_asset" | awk '{print $1}')\"" v2.1.0
+# The Linux asset and digest are valid, but belong to a different tag.
+next_digest="\"sha256:$(sha256sum "$release_asset" | awk '{print $1}')\""
+set_release_metadata "$next_digest" v2.1.0
+for installer_path in "$path_no_gh" "$path_gh"; do
+    expect_metadata_refusal "Requested tag '$pinned_tag' but release metadata names 'v2.1.0'" "$pinned_tag"
+done
 
 # gh present but failing: curl supplies the metadata and the download, verified.
 touch "$release_home/gh-down"
@@ -524,20 +538,24 @@ grep -Fxq "api repos/$repo/releases/latest" "$release_home/gh.log"
 grep -Eq "^release download v2\.1\.0 --repo $repo --pattern $asset_name --dir .+ --clobber$" "$release_home/gh.log"
 test ! -s "$release_home/curl.log"
 
-# A pinned tag names that tag on both paths.
-run_release_install v2.1.0
-grep -Fxq "api repos/$repo/releases/tags/v2.1.0" "$release_home/gh.log"
-grep -Eq '^release download v2\.1\.0 ' "$release_home/gh.log"
+# Encode tags inside URLs and pass the literal tag as the gh download argument.
+set_release_metadata "$next_digest" "$pinned_tag"
+run_release_install "$pinned_tag"
+grep -Fxq "api repos/$repo/releases/tags/$encoded_tag" "$release_home/gh.log"
+grep -Fq "release download $pinned_tag --repo " "$release_home/gh.log"
 touch "$release_home/gh-down"
-run_release_install v2.1.0
-grep -Fxq "https://api.github.com/repos/$repo/releases/tags/v2.1.0" "$release_home/curl.log"
+run_release_install "$pinned_tag"
+grep -Fxq "https://api.github.com/repos/$repo/releases/tags/$encoded_tag" "$release_home/curl.log"
+grep -Fxq "https://github.com/$repo/releases/download/$encoded_tag/$asset_name" "$release_home/curl.log"
 
 # A release without a digest warns and installs, as before.
-set_release_metadata null v2.1.0
+set_release_metadata null "$pinned_tag"
 installer_path="$path_no_gh"
+: > "$release_home/curl.log"
 run_release_install
 expect_unverified
 grep -Fq 'no published checksum digest' "$release_output"
+grep -Fxq "https://github.com/$repo/releases/download/$encoded_tag/$asset_name" "$release_home/curl.log"
 
 # An API that refuses (rate limited) or cannot be reached: warn with the
 # reason, still download, and never claim a verification.
@@ -559,8 +577,8 @@ if grep -Fq 'HTTP 000' "$release_output"; then
     cat "$release_output" >&2
     exit 1
 fi
-run_release_install v2.1.0
-grep -Fxq "https://github.com/$repo/releases/download/v2.1.0/$asset_name" "$release_home/curl.log"
+run_release_install "$pinned_tag"
+grep -Fxq "https://github.com/$repo/releases/download/$encoded_tag/$asset_name" "$release_home/curl.log"
 
 # An unknown release stops rather than downloading something unverified.
 rm "$release_home/api-down"
