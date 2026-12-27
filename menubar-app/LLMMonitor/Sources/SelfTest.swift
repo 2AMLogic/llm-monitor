@@ -143,6 +143,7 @@ enum SelfTest {
         ("CodexAppServerMapping", { testCodexAppServerMapping() }),
         ("CodexAppServerRedaction", { testCodexAppServerRedaction() }),
         ("CodexSnapshotOfflinePathWritesNoLog", { testCodexSnapshotOfflinePathWritesNoLog() }),
+        ("DataDirectoryIsPrivate", { testDataDirectoryIsPrivate() }),
         ("FileLoggerInterleavedWritersLoseNoLine", { testFileLoggerInterleavedWritersLoseNoLine() }),
         ("FileLoggerAdoptsRotatedLog", { testFileLoggerAdoptsRotatedLog() }),
         ("FileLoggerOversizedLogRotatesOnce", { testFileLoggerOversizedLogRotatesOnce() }),
@@ -8391,6 +8392,59 @@ enum SelfTest {
         }
     }
 
+
+    // MARK: Data directory permissions
+
+    /// An install an older build left world-readable is repaired, and the
+    /// database and log are created private.
+    @MainActor
+    private static func testDataDirectoryIsPrivate() {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent("llm-monitor-selftest-private-\(UUID().uuidString)").path
+        defer { try? fm.removeItem(atPath: root) }
+        func join(_ base: String, _ name: String) -> String { (base as NSString).appendingPathComponent(name) }
+        func mode(_ path: String) -> Int? {
+            ((try? fm.attributesOfItem(atPath: path))?[.posixPermissions] as? NSNumber)?.intValue
+        }
+        let old = join(root, "old")
+        try? fm.createDirectory(atPath: old, withIntermediateDirectories: true)
+        let names = ["usage.db", "usage.db-wal", "usage.db-shm", "debug.log", "accounts.env"]
+        for name in names {
+            try? name.write(toFile: join(old, name), atomically: true, encoding: .utf8)
+            chmod(join(old, name), 0o644)
+        }
+        let outside = join(root, "outside")
+        try? "x".write(toFile: outside, atomically: true, encoding: .utf8)
+        chmod(outside, 0o644)
+        try? fm.createSymbolicLink(atPath: join(old, "link"), withDestinationPath: outside)
+        chmod(old, 0o755)
+
+        expectEqual(AppPaths.makePrivate(directory: old), [], "an existing install is repaired without complaint")
+        expectEqual(mode(old), 0o700, "the data directory is owner-only")
+        for name in names {
+            expectEqual(mode(join(old, name)), 0o600, "\(name) is owner-only")
+            expectEqual(try? String(contentsOfFile: join(old, name), encoding: .utf8), name, "\(name) is untouched")
+        }
+        expectEqual(mode(outside), 0o644, "a symlink's target outside the directory is left alone")
+
+        let db = join(root, "new.db")
+        UsageStore(dbPath: db).ensureDatabase()
+        expectEqual(mode(db), 0o600, "a new database is created owner-only")
+        // Holding a connection open keeps the sidecars on disk to look at.
+        if let connection = try? Connection(db) {
+            try? connection.execute("CREATE TABLE permission_probe (x); INSERT INTO permission_probe VALUES (1)")
+            expectEqual(mode(db + "-wal"), 0o600, "SQLite gives the WAL the database's mode")
+            expectEqual(mode(db + "-shm"), 0o600, "SQLite gives the shared index the database's mode")
+        } else {
+            expect(false, "the new database opens")
+        }
+        let log = join(root, "new.log")
+        let logger = FileLogger(logPath: log)
+        logger.info("line")
+        logger.sync()
+        expectEqual(mode(log), 0o600, "a new log is created owner-only")
+    }
 
     // MARK: Data directory rename (2.0)
 

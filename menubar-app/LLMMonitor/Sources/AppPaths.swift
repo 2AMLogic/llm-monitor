@@ -35,7 +35,11 @@ enum AppPaths {
         if case .conflict(let message) = outcome {
             FileHandle.standardError.write(Data("llm-monitor: \(message)\n".utf8))
         }
-        return (home as NSString).appendingPathComponent(directoryName)
+        let directory = (home as NSString).appendingPathComponent(directoryName)
+        for problem in makePrivate(directory: directory) {
+            FileHandle.standardError.write(Data("llm-monitor: \(problem)\n".utf8))
+        }
+        return directory
     }()
 
     /// A file inside the data directory, e.g. `path("usage.db")`.
@@ -75,6 +79,37 @@ enum AppPaths {
         guard let home = environment["HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
               !home.isEmpty else { return nil }
         return (home as NSString).appendingPathComponent(String(path.dropFirst(2)))
+    }
+
+    // MARK: - Permissions
+
+    /// Make the data directory `0700` and the files directly in it `0600`.
+    /// `usage.db` and the accounts files hold live credentials, and builds
+    /// before this one created them readable by every local account, so an
+    /// existing install is repaired on its next launch.
+    ///
+    /// The directory is what protects everything inside it, including
+    /// subdirectories, which are not walked, and files a rename replaces
+    /// later. Symlinks are skipped: their target may be outside the directory.
+    /// Returns one message per path that could not be changed.
+    static func makePrivate(directory: String) -> [String] {
+        let fm = FileManager.default
+        var problems: [String] = []
+        func restrict(_ path: String, to mode: mode_t) {
+            if chmod(path, mode) != 0, errno != ENOENT {
+                problems.append("could not make \(path) private: \(String(cString: strerror(errno)))")
+            }
+        }
+        restrict(directory, to: 0o700)
+        for name in (try? fm.contentsOfDirectory(atPath: directory)) ?? [] {
+            let path = (directory as NSString).appendingPathComponent(name)
+            guard let attributes = try? fm.attributesOfItem(atPath: path),
+                  attributes[.type] as? FileAttributeType == .typeRegular,
+                  let mode = (attributes[.posixPermissions] as? NSNumber)?.uint16Value,
+                  mode & 0o077 != 0 else { continue }
+            restrict(path, to: 0o600)
+        }
+        return problems
     }
 
     // MARK: - Migration

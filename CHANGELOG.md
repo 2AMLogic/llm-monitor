@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The data directory is private to its owner.** `~/.llm-monitor` is now
+  `0700` and the files in it, including `usage.db` and its WAL, are `0600`.
+  They hold live tokens and were created readable by other local accounts. An
+  existing install is repaired the next time the app or CLI runs.
+
 ### Added
 
 - **Per-provider tabs in the popover, and `llm-monitor accounts list`** (#297,
