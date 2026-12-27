@@ -12,6 +12,10 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-27
+
+- **Issue #500** (closed): Turn code scanning back on
+
 ### 2026-12-25
 
 - **PR #498**: fix: count each Claude response once in the transcript importer (#486)
