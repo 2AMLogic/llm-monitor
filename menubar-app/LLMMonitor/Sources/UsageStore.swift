@@ -474,6 +474,11 @@ class UsageStore: ObservableObject {
         if !fm.fileExists(atPath: dir) {
             try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
         }
+        // The database holds live tokens. SQLite would create it 0644, and
+        // gives `-wal` and `-shm` the database's own mode. `O_EXCL` touches
+        // only a file that did not exist, so no SQLite lock can be dropped.
+        let created = open(dbPath, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        if created >= 0 { close(created) }
         do {
             let db = try openDatabase(dbPath)
             try db.execute("PRAGMA journal_mode=WAL")

@@ -72,7 +72,7 @@ OAuth tokens you provide, and renders the data locally on your Mac.
   by a built-in step-change alert (pool-wide tokens/point) that shows a one-line
   notice in the popover footer and is logged in headless mode. See
   [Quota Calibration](#quota-calibration-calibrate).
-- **All data stored locally** in SQLite at `~/.llm-monitor/usage.db`.
+- **All data stored locally** in SQLite at `~/.llm-monitor/usage.db`, in a directory only your account can read.
 
 ## Quick Install
 

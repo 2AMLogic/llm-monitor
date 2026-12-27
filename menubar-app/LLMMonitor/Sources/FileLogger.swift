@@ -211,7 +211,7 @@ final class FileLogger: @unchecked Sendable {
         // O_CLOEXEC: a child we spawn (ssh, codex, docker) must not inherit
         // the descriptor. An inherited copy keeps the rotated file open — and
         // the rotation lock with it — after this process has let go of it.
-        open(logPath, openFlags | O_CLOEXEC, 0o644)
+        open(logPath, openFlags | O_CLOEXEC, 0o600)
     }
 
     private func closeLog() {
