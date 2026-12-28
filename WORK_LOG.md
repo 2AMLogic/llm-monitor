@@ -14,6 +14,7 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ### 2026-12-27
 
+- **PR #501**: Keep the data directory private to its owner
 - **Issue #500** (closed): Turn code scanning back on
 
 ### 2026-12-25
