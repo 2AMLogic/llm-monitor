@@ -12,6 +12,11 @@ Chronological record of merged PRs and closed issues, newest first. Maintained a
 
 ## Entries
 
+### 2026-12-28
+
+- **PR #491**: fix: verify the Linux release download without gh, and fall back when gh is not logged in
+- **Issue #488** (closed): Verify the Linux release download without gh, and fall back when gh is not logged in
+
 ### 2026-12-27
 
 - **PR #501**: Keep the data directory private to its owner
