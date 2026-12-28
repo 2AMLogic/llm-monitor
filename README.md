@@ -1071,9 +1071,11 @@ systemd user unit, seed accounts — in one idempotent, re-runnable command:
 publishes for the release asset and refuses to install on a mismatch. It reads
 the release metadata with the `gh` CLI when one is installed and working, and
 otherwise straight from the public GitHub API with `curl`, so neither `gh` nor
-a `gh` login is needed — `jq` is. When the API cannot be reached (an
-unauthenticated rate limit, no network) or the listed Linux asset has no digest,
-the install continues with a warning that names the reason. When you pin a tag,
+a `gh` login is needed — `jq` is. A download that cannot be verified is never
+installed: when the API cannot be reached (an unauthenticated rate limit, no
+network) or the listed Linux asset has no SHA-256 digest, the installer exits
+with an error that names the reason and leaves any installed version alone.
+There is no flag to skip the check. When you pin a tag,
 the installer stops before downloading if GitHub reports an unknown tag or
 returns metadata for a different tag. It also stops if the metadata omits
 the Linux asset.

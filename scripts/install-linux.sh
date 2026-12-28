@@ -49,16 +49,17 @@ Binary source (exactly one required):
   --from-release [TAG]   Download the llm-monitor-linux-x64 asset from a
                           GitHub Release (latest if TAG is omitted) and
                           verify its checksum against the digest the release
-                          publishes. A digest mismatch stops the install.
+                          publishes. Anything that cannot be verified stops
+                          the install and leaves the installed binary alone:
+                          unreachable metadata, a missing or non-SHA-256
+                          digest, or a mismatch.
                           With TAG, the metadata must name that exact tag.
                           Metadata comes from the 'gh' CLI when that works,
                           otherwise from the public GitHub API via curl (no
                           gh login needed); needs jq. If the metadata omits
-                          the Linux asset, retry once it is listed. Unreachable
-                          metadata or a listed asset without a digest allows
-                          installation with a warning. The asset is x86_64-only:
-                          other architectures (aarch64/arm64) are refused
-                          before any download.
+                          the Linux asset, retry once it is listed. The asset
+                          is x86_64-only: other architectures (aarch64/arm64)
+                          are refused before any download.
   --from-source           Build inside the swift:6.1 Docker image (SQLite
                           headers preinstalled) as the invoking user, with
                           --static-swift-stdlib (requires docker, no local
@@ -145,15 +146,11 @@ STAGE_BIN="$STAGE_DIR/llm-monitor"
 
 # --- Step 1: acquire a candidate binary into $STAGE_BIN -------------------
 
+# $2 is a 'sha256:<hex>' digest; the caller has already checked the prefix.
 verify_digest() {
-    local file="$1" digest="$2" algo expected actual
-    algo="${digest%%:*}"
-    expected="${digest#*:}"
-    if [[ "$algo" != "sha256" ]]; then
-        warn "Unsupported digest algorithm '$algo' on release asset — skipping checksum verification."
-        return
-    fi
-    actual="$(sha256sum "$file" | awk '{print $1}')"
+    local file="$1" expected="${2#sha256:}" actual
+    actual="$(sha256sum "$file" | awk '{print $1}')" \
+        || fail "Could not compute the SHA-256 of the download, so it could not be verified. Refusing to install."
     if [[ "$actual" != "$expected" ]]; then
         fail "Checksum mismatch for downloaded binary: expected sha256:$expected, got sha256:$actual. Refusing to install a corrupted/tampered download."
     fi
@@ -221,29 +218,28 @@ acquire_from_release() {
         fi
     fi
 
-    resolved_tag="" digest=""
-    if [[ -n "$metadata_source" ]]; then
-        resolved_tag="$(jq -r '.tag_name | strings' <<< "$release_json")" \
-            || fail "Could not read the release metadata for '$api_path' as JSON."
-        [[ -n "$resolved_tag" ]] || fail "No release found at '$api_path'."
-        if [[ -n "$RELEASE_TAG" && "$resolved_tag" != "$RELEASE_TAG" ]]; then
-            fail "Requested tag '$RELEASE_TAG' but release metadata names '$resolved_tag'."
-        fi
-        # jq -e fails if the filter emits nothing. A listed asset with no
-        # digest emits an empty string and succeeds.
-        digest="$(jq -er --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .digest // ""' <<< "$release_json")" \
-            || fail "$ASSET_NAME is not yet available in release $resolved_tag. Retry once the asset is listed."
-        log "Release $resolved_tag (metadata via $metadata_source)."
-    else
-        # Unverified, as before: the pinned tag, if any, still names the release.
-        resolved_tag="$RELEASE_TAG"
+    if [[ -z "$metadata_source" ]]; then
         if [[ -n "$http_status" ]]; then
             metadata_reason="the GitHub API answered HTTP $http_status for $api_url"
         else
             metadata_reason="curl exit $curl_status reaching $api_url"
         fi
-        warn "Could not fetch release metadata ($metadata_reason) — downloading without checksum verification."
+        fail "Could not fetch release metadata ($metadata_reason), so the download could not be verified. Refusing to install; retry later, log in with 'gh', or use --from-source/--binary."
     fi
+
+    resolved_tag="$(jq -r '.tag_name | strings' <<< "$release_json")" \
+        || fail "Could not read the release metadata for '$api_path' as JSON."
+    [[ -n "$resolved_tag" ]] || fail "No release found at '$api_path'."
+    if [[ -n "$RELEASE_TAG" && "$resolved_tag" != "$RELEASE_TAG" ]]; then
+        fail "Requested tag '$RELEASE_TAG' but release metadata names '$resolved_tag'."
+    fi
+    # jq -e fails if the filter emits nothing. A listed asset with no
+    # digest emits an empty string and succeeds.
+    digest="$(jq -er --arg name "$ASSET_NAME" '.assets[] | select(.name == $name) | .digest // ""' <<< "$release_json")" \
+        || fail "$ASSET_NAME is not yet available in release $resolved_tag. Retry once the asset is listed."
+    [[ "$digest" == sha256:?* ]] \
+        || fail "Release $resolved_tag publishes no SHA-256 checksum digest for $ASSET_NAME (got '${digest:-none}'), so the download could not be verified. Refusing to install."
+    log "Release $resolved_tag (metadata via $metadata_source)."
 
     case "$metadata_source" in
         gh)
@@ -253,23 +249,13 @@ acquire_from_release() {
             mv "$STAGE_DIR/$ASSET_NAME" "$STAGE_BIN"
             ;;
         *)
-            command -v curl >/dev/null 2>&1 \
-                || fail "Neither a working 'gh' nor 'curl' is available to download the release asset."
-            if [[ -n "$resolved_tag" ]]; then
-                url="https://github.com/$REPO/releases/download/$(release_tag_path_segment "$resolved_tag")/$ASSET_NAME"
-            else
-                url="https://github.com/$REPO/releases/latest/download/$ASSET_NAME"
-            fi
+            url="https://github.com/$REPO/releases/download/$(release_tag_path_segment "$resolved_tag")/$ASSET_NAME"
             log "Downloading $ASSET_NAME from $url..."
             curl -fsSL -o "$STAGE_BIN" "$url" || fail "Download failed: $url"
             ;;
     esac
 
-    if [[ -n "$digest" ]]; then
-        verify_digest "$STAGE_BIN" "$digest"
-    elif [[ -n "$metadata_source" ]]; then
-        warn "Release asset has no published checksum digest — skipping checksum verification."
-    fi
+    verify_digest "$STAGE_BIN" "$digest"
 }
 
 acquire_from_source() {

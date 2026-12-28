@@ -446,7 +446,7 @@ run_release_install_expect_fail() {
 
 expect_unverified() {
     if grep -Fq 'Checksum verified' "$release_output"; then
-        echo 'An unverified install logged "Checksum verified":' >&2
+        echo 'An unverified download logged "Checksum verified":' >&2
         cat "$release_output" >&2
         exit 1
     fi
@@ -548,43 +548,48 @@ run_release_install "$pinned_tag"
 grep -Fxq "https://api.github.com/repos/$repo/releases/tags/$encoded_tag" "$release_home/curl.log"
 grep -Fxq "https://github.com/$repo/releases/download/$encoded_tag/$asset_name" "$release_home/curl.log"
 
-# A release without a digest warns and installs, as before.
-set_release_metadata null "$pinned_tag"
-installer_path="$path_no_gh"
-: > "$release_home/curl.log"
-run_release_install
-expect_unverified
-grep -Fq 'no published checksum digest' "$release_output"
-grep -Fxq "https://github.com/$repo/releases/download/$encoded_tag/$asset_name" "$release_home/curl.log"
-
-# An API that refuses (rate limited) or cannot be reached: warn with the
-# reason, still download, and never claim a verification.
-echo 403 > "$release_home/api-status"
-: > "$release_home/curl.log"
-run_release_install
-expect_unverified
-grep -Fq 'HTTP 403' "$release_output"
-grep -Fq 'without checksum verification' "$release_output"
-grep -Fxq "https://github.com/$repo/releases/latest/download/$asset_name" "$release_home/curl.log"
-rm "$release_home/api-status"
-touch "$release_home/api-down"
-: > "$release_home/curl.log"
-run_release_install
-expect_unverified
-grep -Fq 'curl exit 7' "$release_output"
-if grep -Fq 'HTTP 000' "$release_output"; then
-    echo 'A failed transfer was reported as an HTTP answer:' >&2
-    cat "$release_output" >&2
+# Anything that cannot be verified is refused: the installed binary stays and
+# no asset is requested, although the download stub could serve a new one.
+cp "$release_bin" "$fixture/release-good"
+build_candidate "release-build-unverifiable"
+cp "$fixture/candidate" "$release_asset"
+if cmp -s "$release_asset" "$release_bin"; then
+    echo 'The unverifiable candidate must differ from the installed binary' >&2
     exit 1
 fi
-run_release_install "$pinned_tag"
-grep -Fxq "https://github.com/$repo/releases/download/$encoded_tag/$asset_name" "$release_home/curl.log"
 
-# An unknown release stops rather than downloading something unverified.
+# No digest, or one this script cannot check, through either client.
+rm "$release_home/gh-down"
+for digest in null '"md5:0123456789abcdef0123456789abcdef"' '"sha256:"'; do
+    set_release_metadata "$digest" "$pinned_tag"
+    for installer_path in "$path_no_gh" "$path_gh"; do
+        expect_metadata_refusal 'publishes no SHA-256 checksum digest'
+        expect_unverified
+    done
+done
+
+# An API that refuses (rate limited) or cannot be reached: name the reason.
+set_release_metadata "$good_digest" "$pinned_tag"
+installer_path="$path_no_gh"
+echo 403 > "$release_home/api-status"
+expect_metadata_refusal 'HTTP 403'
+grep -Fq 'could not be verified' "$release_output"
+rm "$release_home/api-status"
+touch "$release_home/api-down"
+for tag in "" "$pinned_tag"; do
+    expect_metadata_refusal 'curl exit 7' ${tag:+"$tag"}
+    grep -Fq 'could not be verified' "$release_output"
+    if grep -Fq 'HTTP 000' "$release_output"; then
+        echo 'A failed transfer was reported as an HTTP answer:' >&2
+        cat "$release_output" >&2
+        exit 1
+    fi
+done
+
+# An unknown release stops too.
 rm "$release_home/api-down"
 echo 404 > "$release_home/api-status"
-run_release_install_expect_fail
-grep -Fq 'No release found' "$release_output"
+expect_metadata_refusal 'No release found'
 
 # No jq: stop before any network access, whichever tools are present.
 rm "$release_home/api-status"
