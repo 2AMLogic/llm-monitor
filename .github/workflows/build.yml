@@ -123,6 +123,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The swift:6.1 image ships neither jq nor a compiler: the installer's
+      # --from-release path reads the release metadata with jq (its stubbed
+      # gh/curl keep the test offline), and the build below needs the headers.
+      - name: Install jq and SQLite dev headers
+        run: apt-get update && apt-get install -y jq libsqlite3-dev
+
       - name: Test Linux installer upgrades
         run: bash scripts/test-install-linux.sh
 
@@ -137,13 +143,7 @@ jobs:
 
       # The stubbed `gh` hands the script's --jq filters to the real jq.
       - name: Test the release check script
-        run: |
-          apt-get update
-          apt-get install -y jq
-          bash scripts/test-check-release.sh
-
-      - name: Install SQLite dev headers
-        run: apt-get update && apt-get install -y libsqlite3-dev
+        run: bash scripts/test-check-release.sh
 
       - name: Build (Linux headless)
         run: |
