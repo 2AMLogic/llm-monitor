@@ -8,12 +8,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-27T03:23:21Z (snapshot; compare against live labels)_
+_Generated: 2026-12-28T15:12:23Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-- **#491**: fix: verify the Linux release download without gh, and fall back when gh is not logged in *(held: champion merge-risk hold)*
+- **#491**: fix: verify the Linux release download without gh, and fall back when gh is not logged in *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -49,13 +49,13 @@ Issues currently being built (`loom:building`).
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#501**: Keep the data directory private to its owner
+_None._
 
 ## Approved (Awaiting Merge)
 
-PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
+PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides), and PRs marked `*(draft: not queued)*` are drafts the Champion queue skips.
 
-- **#491**: fix: verify the Linux release download without gh, and fall back when gh is not logged in — closes #488 *(held: champion merge-risk hold)*
+- **#491**: fix: verify the Linux release download without gh, and fall back when gh is not logged in — closes #488 *(held: champion critical-file hold)*
 
 ## Proposed
 
@@ -82,7 +82,7 @@ _None._
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 1 |
 | Held, no other bucket | 2 |
-| PRs awaiting review | 1 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 1 |
 | Curated | 2 |
 | Architect / Hermit proposals | 0 |
